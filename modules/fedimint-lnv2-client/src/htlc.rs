@@ -551,7 +551,8 @@ impl LightningClientModule {
             | LightningOperationMeta::CancelHtlc(meta) => meta.change_outpoint_range,
             LightningOperationMeta::Send(..)
             | LightningOperationMeta::Receive(..)
-            | LightningOperationMeta::LnurlReceive(..) => {
+            | LightningOperationMeta::LnurlReceive(..)
+            | LightningOperationMeta::RecoveredReceive(..) => {
                 return Err(HtlcError::NotAnHtlcOperation);
             }
         };
@@ -599,7 +600,8 @@ impl LightningClientModule {
             LightningOperationMeta::CreateHtlc(..)
             | LightningOperationMeta::Send(..)
             | LightningOperationMeta::Receive(..)
-            | LightningOperationMeta::LnurlReceive(..) => {
+            | LightningOperationMeta::LnurlReceive(..)
+            | LightningOperationMeta::RecoveredReceive(..) => {
                 return Err(HtlcError::NotAnHtlcOperation);
             }
         };

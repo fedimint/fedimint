@@ -73,7 +73,7 @@ use serde_json::Value;
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
 use tpe::{AggregateDecryptionKey, AggregatePublicKey, derive_agg_dk};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::api::LightningFederationApi;
 use crate::events::SendPaymentEvent;
@@ -105,6 +105,7 @@ pub enum LightningOperationMeta {
     ClaimHtlc(SpendHtlcOperationMeta),
     RefundHtlc(SpendHtlcOperationMeta),
     CancelHtlc(SpendHtlcOperationMeta),
+    RecoveredReceive(RecoveredReceiveOperationMeta),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +150,19 @@ impl ReceiveOperationMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LnurlReceiveOperationMeta {
+    pub contract: IncomingContract,
+    pub custom_meta: Value,
+}
+
+/// Operation meta of a direct receive rediscovered by the incoming contract
+/// scan rather than driven by a locally created invoice, e.g. after a restore
+/// from seed where the original operation was lost with the database.
+///
+/// The invoice is unavailable on this client, so the gateway fee cannot be
+/// recovered; the receive payment event reports the contract amount with a
+/// zero fee.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveredReceiveOperationMeta {
     pub contract: IncomingContract,
     pub custom_meta: Value,
 }
@@ -210,6 +224,7 @@ pub type SendResult = Result<OperationId, SendPaymentError>;
 ///     Pending -- invoice expires --> Expired
 ///     Claiming -- ecash is minted --> Claimed
 ///     Claiming -- the claim is rejected or minting ecash fails --> Failure
+///     Pending -- the claim cannot be funded --> Uneconomical
 /// ```
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ReceiveOperationState {
@@ -227,8 +242,9 @@ pub enum ReceiveOperationState {
     /// seed claimed it first - the operation can be re-driven with
     /// [`LightningClientModule::reclaim_receive`].
     Failure,
-    /// The contract is worth less than the federation charges to claim it, so
-    /// it was left unclaimed. Reachable without any payment request of ours:
+    /// The claim could not be funded: it costs more than the contract is worth
+    /// and the wallet held too little to cover the difference, so the contract
+    /// was left unclaimed. Reachable without any payment request of ours:
     /// anyone can address an incoming contract to a published lnurl key.
     Uneconomical,
 }
@@ -246,8 +262,9 @@ pub enum FinalReceiveOperationState {
     /// seed claimed it first - the operation can be re-driven with
     /// [`LightningClientModule::reclaim_receive`].
     Failure,
-    /// The contract is worth less than the federation charges to claim it, so
-    /// it was left unclaimed.
+    /// The claim could not be funded: it costs more than the contract is worth
+    /// and the wallet held too little to cover the difference, so the contract
+    /// was left unclaimed.
     Uneconomical,
 }
 
@@ -1185,7 +1202,12 @@ impl LightningClientModule {
         // Quoting the claim against this federation's fee consensus is exact, where a
         // fixed floor is either too permissive or too strict depending on how the
         // federation is configured.
-        if !self.is_worth_claiming(account, contract_amount).await {
+        // An unavailable quote also prevents invoice creation.
+        if !self
+            .claim_verdict(account, contract_amount)
+            .await
+            .unwrap_or(false)
+        {
             return Err(ReceiveError::AmountTooSmall);
         }
 
@@ -1330,21 +1352,27 @@ impl LightningClientModule {
             .await
     }
 
-    /// Whether an incoming contract worth `amount` is worth claiming, i.e.
-    /// whether claiming it would leave the wallet better off than leaving it.
+    /// Quotes whether a claim would increase this account's balance.
     ///
-    /// This is the computed counterpart of a fixed dust limit: it prices the
-    /// actual claim - the lightning input fee at this federation's fee
-    /// consensus, the change the primary module has to mint, and the
-    /// sub-denomination remainder that cannot be minted at all - rather than
-    /// assuming a floor. A quote that fails outright is the same verdict: the
-    /// claim spends the contract as the transaction's only input, so a fee
-    /// larger than the contract leaves a transaction that cannot be balanced.
-    async fn is_worth_claiming(&self, account: Account, amount: Amount) -> bool {
-        match self.receive_fee_quote(account, amount).await {
-            Ok(quote) => quote.total().get_bitcoin() < amount,
-            Err(_) => false,
+    /// The Lightning input fee is a lower bound on the total. Check it first
+    /// so the scan can skip dust even if the primary module cannot quote it.
+    /// After that, a quote error must hold the cursor so the scan can retry
+    /// once the primary module becomes available.
+    async fn claim_verdict(
+        &self,
+        account: Account,
+        amount: Amount,
+    ) -> Result<bool, TransactionSubmitError> {
+        if amount <= self.cfg.fee_consensus.fee(amount) {
+            return Ok(false);
         }
+
+        Ok(self
+            .receive_fee_quote(account, amount)
+            .await?
+            .total()
+            .get_bitcoin()
+            < amount)
     }
 
     /// Computes the federation fee a `send` funding an outgoing contract worth
@@ -1465,7 +1493,7 @@ impl LightningClientModule {
         contract: IncomingContract,
         operation_meta: LightningOperationMeta,
     ) -> Option<OperationId> {
-        let operation_id = OperationId::from_encodable(&contract.clone());
+        let operation_id = OperationId::from_encodable(&contract);
 
         let tpe_agg_pk = self.cfg.tpe_agg_pk;
 
@@ -1486,8 +1514,9 @@ impl LightningClientModule {
             state: ReceiveSMState::Pending,
         });
 
-        // this may only fail if the operation id is already in use, in which case we
-        // ignore the error such that the method is idempotent
+        // Ignore operation-start errors to keep the method idempotent. Callers
+        // that advance persistent progress after this call must verify that the
+        // operation exists, since this also ignores database commit errors.
         let _ = self
             .client_ctx
             .manual_operation_start(
@@ -1628,10 +1657,9 @@ impl LightningClientModule {
     /// receive operation reports [`ReceiveOperationState::Failure`], this
     /// method can retry claiming a contract that is still unspent with the
     /// keys recorded in the original state machine. The retry still has to
-    /// cover the claim fees, and ends [`ReceiveOperationState::Uneconomical`]
-    /// if it cannot. If another client derived from the same seed already
-    /// claimed the contract, the new claim is rejected and the new operation
-    /// fails the same way. Current clients
+    /// cover the claim fees at the time of the retry. If another client derived
+    /// from the same seed already claimed the contract, the new claim is
+    /// rejected and the new operation fails the same way. Current clients
     /// fail the receive visibly when the claim is rejected; clients from
     /// before the claim transaction was watched parked such operations
     /// permanently instead. This method re-drives both: it verifies the
@@ -1660,8 +1688,10 @@ impl LightningClientModule {
     /// lightning receive, if its receive state machine is still active, if it
     /// did not fail with a rejected claim transaction, if its state-machine
     /// history is unavailable, or if the recorded claim transaction cannot be
-    /// verified from its transaction history. If the recorded claim is still
-    /// actively submitting, this waits for its decision.
+    /// verified from its transaction history. A reclaim also requires a fee
+    /// quote that shows the contract's amount still covers the claim fee.
+    /// If the recorded claim is still actively submitting, this waits for
+    /// its decision.
     pub async fn reclaim_receive(
         &self,
         original_operation_id: OperationId,
@@ -1732,6 +1762,13 @@ impl LightningClientModule {
             }
         }
 
+        let account = self
+            .reclaim_account(
+                original_operation_id,
+                receive_sm.common.contract.commitment.amount,
+            )
+            .await?;
+
         // The original operation meta is reused such that the fee reported by
         // the receive payment event stays correct for the reclaimed contract.
         let operation_meta = operation
@@ -1748,10 +1785,7 @@ impl LightningClientModule {
             state: ReceiveSMState::Pending,
         });
 
-        // The claim keys were derived for the original operation's account, so
-        // the reclaim acts on that account too.
-        let db = self.client_ctx.module_db();
-        let mut dbtx = db.begin_transaction().await;
+        let mut dbtx = self.client_ctx.module_db().begin_transaction().await;
 
         if legacy_claim
             || dbtx
@@ -1762,11 +1796,6 @@ impl LightningClientModule {
             dbtx.insert_new_entry(&LegacyReceiveEventKey(reclaim_operation_id), &())
                 .await;
         }
-
-        let account = self
-            .client_ctx
-            .operation_account_dbtx(&mut dbtx.to_ref_nc(), original_operation_id)
-            .await;
 
         self.client_ctx
             .manual_operation_start_dbtx(
@@ -1782,6 +1811,31 @@ impl LightningClientModule {
         dbtx.commit_tx_result().await?;
 
         Ok(reclaim_operation_id)
+    }
+
+    /// Find the original account and check that its reclaim is worth the fees.
+    async fn reclaim_account(
+        &self,
+        operation_id: OperationId,
+        amount: Amount,
+    ) -> Result<Account, ReclaimReceiveError> {
+        let account = self
+            .client_ctx
+            .operation_account_dbtx(
+                &mut self.client_ctx.module_db().begin_transaction_nc().await,
+                operation_id,
+            )
+            .await;
+
+        if self
+            .claim_verdict(account, amount)
+            .await
+            .map_err(ReclaimReceiveError::ClaimQuote)?
+        {
+            Ok(account)
+        } else {
+            Err(ReclaimReceiveError::UneconomicalClaim)
+        }
     }
 
     /// Generate an lnurl for the client. You can optionally specify a gateway
@@ -1854,6 +1908,260 @@ impl LightningClientModule {
         );
     }
 
+    /// Rescans the incoming contract stream below the persisted scan cursor
+    /// for direct receives locked to the static module key. Returns recovery
+    /// operation ids that became recorded while the call ran, so callers can
+    /// subscribe to them.
+    ///
+    /// This is only needed by a wallet that restored from seed before direct
+    /// receives were recovered by the scan: its cursor has already advanced
+    /// past its historical contracts and the tail scan, which only ever moves
+    /// forward, never revisits them.
+    ///
+    /// This checks only the static module key. An lnurl contract left behind
+    /// the cursor by an older client is not covered.
+    ///
+    /// The rescan keeps no state of its own and does not move the scan
+    /// cursor. It is idempotent - recoveries are recorded under
+    /// contract-derived operation ids - so an interrupted run is simply
+    /// re-run.
+    ///
+    /// The stream endpoint returns the first remaining entries at or after
+    /// the queried index, and claimed contracts are removed from the stream,
+    /// so on a sparse stream the final batch may also include contracts at
+    /// or above the captured cursor. That overlap with the tail scan is
+    /// harmless: whichever caller records the operation first wins and the
+    /// other skips it.
+    ///
+    /// If a run errors or is cancelled, ids collected before the interruption
+    /// are not returned; those operations remain in the operation log and
+    /// their state machines keep claiming. A re-run reports only recoveries
+    /// that were still missing.
+    ///
+    /// A recovered receive whose claim transaction is rejected fails
+    /// terminally, as any other receive does, and is re-driven manually with
+    /// [`LightningClientModule::reclaim_receive`]; rerunning the rescan does
+    /// not retry it, since its operation is already recorded.
+    ///
+    /// Contracts whose amount no longer covers the claim fee are skipped and
+    /// not reported, as they are by the tail scan. Claiming one is not merely
+    /// pointless: the contract is the transaction's only input, so the primary
+    /// module tops the shortfall up out of the existing balance whenever the
+    /// wallet can afford it, and the recovery costs more than it returns.
+    pub async fn rescan_incoming_contracts(
+        &self,
+        custom_meta: Value,
+    ) -> Result<Vec<OperationId>, RescanIncomingContractsError> {
+        let cursor = self
+            .client_ctx
+            .module_db()
+            .begin_transaction_nc()
+            .await
+            .get_value(&IncomingContractStreamIndexKey)
+            .await
+            .unwrap_or(0);
+
+        let mut operation_ids = Vec::new();
+        let mut failed_contracts = 0_usize;
+        let mut index = 0;
+
+        // Every queried index lies below the cursor and therefore below the
+        // federation's stream tip, so the long-polling endpoint returns
+        // immediately. The batch size is capped to the size of the remaining
+        // range, but since the endpoint returns the first remaining entries
+        // at or after the queried index and claimed contracts are removed
+        // from the stream, a batch on a sparse stream may still include
+        // contracts at or above the cursor. Recovering those overlaps with
+        // the tail scan and is harmless: recording is idempotent and
+        // whichever caller records the operation first wins.
+        while index < cursor {
+            let batch_size =
+                usize::try_from((cursor - index).min(128)).expect("Bounded by the batch size");
+
+            let (contracts, next_index) = self
+                .module_api
+                .await_incoming_contracts(index, batch_size)
+                .await;
+
+            for contract in &contracts {
+                match self
+                    .try_recover_direct_receive(contract, custom_meta.clone())
+                    .await
+                {
+                    DirectReceiveRecovery::Recorded(operation_id) => {
+                        operation_ids.push(operation_id);
+                    }
+                    DirectReceiveRecovery::NotNeeded => {}
+                    DirectReceiveRecovery::Failed => failed_contracts += 1,
+                }
+            }
+
+            index = next_index;
+        }
+
+        // Erroring out instead of skipping keeps the caller from mistaking an
+        // incomplete rescan for a complete one. The whole range is processed
+        // first so one failing contract does not hide later recoverable ones:
+        // the recoveries recorded by this run are already durable, and
+        // re-running the rescan retries only the failed contracts.
+        if failed_contracts != 0 {
+            return Err(RescanIncomingContractsError {
+                recorded: operation_ids.len(),
+                failed: failed_contracts,
+            });
+        }
+
+        Ok(operation_ids)
+    }
+
+    /// Whether this id belongs to a recorded lnv2 operation. The module-kind
+    /// check avoids treating a cross-module operation-id collision as a
+    /// successfully recorded recovery.
+    async fn operation_recorded(&self, operation_id: OperationId) -> bool {
+        self.client_ctx.get_operation(operation_id).await.is_ok()
+    }
+
+    /// Finds the account that owns the contract using the selected receive key
+    /// for each account.
+    async fn incoming_contract_account(
+        &self,
+        contract: &IncomingContract,
+        receive_key: impl FnMut(AccountKeys) -> SecretKey,
+    ) -> Option<Account> {
+        runtime::spawn_blocking({
+            let keys = self.keys.map(receive_key);
+            let tpe_agg_pk = self.cfg.tpe_agg_pk;
+            let contract = contract.clone();
+
+            move || {
+                Account::ALL.into_iter().find(|account| {
+                    recover_contract_keys(
+                        keys[usize::from(account.index())],
+                        &tpe_agg_pk,
+                        &contract,
+                    )
+                    .is_some()
+                })
+            }
+        })
+        .await
+    }
+
+    /// Rediscovers a direct receive for a contract locked to the static
+    /// module key, e.g. after a restore from seed, unless the operation is
+    /// already known to this client.
+    ///
+    /// Seed recovery cannot distinguish a restored replacement device from a
+    /// second live client on the same seed, so - as for lnurl receives - a
+    /// concurrent same-seed client now races the invoice creator for the
+    /// claim; the loser's operation fails even though the payment settled on
+    /// the other device. Concurrent same-seed clients are unsupported.
+    async fn try_recover_direct_receive(
+        &self,
+        contract: &IncomingContract,
+        custom_meta: Value,
+    ) -> DirectReceiveRecovery {
+        // Ownership first, and it is the cheapest of the three checks for the
+        // case that dominates: the stream carries every incoming contract the
+        // federation funded, so almost all of them are other clients', and a
+        // foreign one fails the claim key comparison after purely local
+        // arithmetic. The operation-log read below is a database transaction
+        // and the quote reads the wallet - paying either for every payment the
+        // federation makes would cost every client a lookup per payment.
+        let Some(account) = self
+            .incoming_contract_account(contract, |keys| keys.keypair.secret_key())
+            .await
+        else {
+            return DirectReceiveRecovery::NotNeeded;
+        };
+
+        // Matches the operation id derivation in `receive_incoming_contract`,
+        // so contracts of receives this client already tracks are skipped
+        // before it is asked to start a second state machine for them.
+        let operation_id = OperationId::from_encodable(contract);
+
+        if self.operation_recorded(operation_id).await {
+            return DirectReceiveRecovery::NotNeeded;
+        }
+
+        match self
+            .claim_verdict(account, contract.commitment.amount)
+            .await
+        {
+            Ok(true) => {}
+            // Nobody else can address a contract to the static key - only the
+            // tweaked claim key leaves this client - so this is not the lnurl
+            // branch's unsolicited-dust case but our own invoice repriced by a
+            // fee consensus that rose after it was created. Claim it anyway and
+            // the primary module tops the shortfall up out of the existing
+            // balance, costing more than the contract returns.
+            Ok(false) => {
+                warn!(
+                    target: LOG_CLIENT_MODULE_LNV2,
+                    contract_id = ?contract.contract_id(),
+                    amount = %contract.commitment.amount,
+                    "Not recovering incoming contract, its amount does not cover the claim fee"
+                );
+
+                return DirectReceiveRecovery::NotNeeded;
+            }
+            // An unavailable quote is not a verdict. Reporting `NotNeeded` here
+            // would let the caller advance its cursor past a contract that was
+            // never priced, and the scan never comes back.
+            Err(err) => {
+                warn!(
+                    target: LOG_CLIENT_MODULE_LNV2,
+                    err = %err.fmt_compact(),
+                    contract_id = ?contract.contract_id(),
+                    "Cannot price the claim of an incoming contract, not advancing past it"
+                );
+
+                return DirectReceiveRecovery::Failed;
+            }
+        }
+
+        if self
+            .receive_incoming_contract(
+                account,
+                self.keys(account).keypair.secret_key(),
+                contract.clone(),
+                LightningOperationMeta::RecoveredReceive(RecoveredReceiveOperationMeta {
+                    contract: contract.clone(),
+                    custom_meta,
+                }),
+            )
+            .await
+            .is_none()
+        {
+            // The contract is not locked to the static module key; there is
+            // nothing to recover.
+            return DirectReceiveRecovery::NotNeeded;
+        }
+
+        // `receive_incoming_contract` swallows every `manual_operation_start`
+        // error for idempotency, including a failed commit, so whether the
+        // recovery was actually recorded has to be verified before the tail
+        // scan advances past the contract: the scan only ever moves forward
+        // and never revisits it.
+        if self.operation_recorded(operation_id).await {
+            debug!(
+                target: LOG_CLIENT_MODULE_LNV2,
+                contract_id = ?contract.contract_id(),
+                "Discovered incoming contract locked to the static module key"
+            );
+
+            DirectReceiveRecovery::Recorded(operation_id)
+        } else {
+            warn!(
+                target: LOG_CLIENT_MODULE_LNV2,
+                contract_id = ?contract.contract_id(),
+                "Failed to record the recovery of an incoming contract"
+            );
+
+            DirectReceiveRecovery::Failed
+        }
+    }
+
     async fn receive_lnurl(&self, custom_meta: Value) {
         // Read the stream cursor with a short-lived transaction. It must NOT stay open
         // across the long-poll below: RocksDB's optimistic transactions validate a
@@ -1879,49 +2187,58 @@ impl LightningClientModule {
             .await_incoming_contracts(stream_index, 128)
             .await;
 
+        let mut batch_handled = true;
+
         for contract in &contracts {
             // The stream carries every incoming contract the federation funded, and
-            // anyone can address one to a published lnurl key. Trialling each account's
-            // key both finds the one the contract is locked to and establishes that it
-            // is ours at all, before quoting - recovering the keys is local arithmetic,
-            // the quote reads the wallet. The stream and its cursor are shared, so an
-            // extra account costs one more trial decryption per contract rather than
-            // another sweep.
-            let account = runtime::spawn_blocking({
-                let keys = self.keys.map(|keys| keys.lnurl_keypair.secret_key());
-                let tpe_agg_pk = self.cfg.tpe_agg_pk;
-                let contract = contract.clone();
-
-                move || {
-                    Account::ALL.into_iter().find(|account| {
-                        recover_contract_keys(
-                            keys[usize::from(account.index())],
-                            &tpe_agg_pk,
-                            &contract,
-                        )
-                        .is_some()
-                    })
-                }
-            })
-            .await;
-
-            let Some(account) = account else {
-                continue;
-            };
-
-            // Skip the contracts the claim fee would swallow, so that unsolicited dust
-            // never becomes an operation in the first place.
-            if !self
-                .is_worth_claiming(account, contract.commitment.amount)
+            // Checking ownership is local. Only quote the claim and access the
+            // operation log for contracts addressed to one of our accounts.
+            let Some(account) = self
+                .incoming_contract_account(contract, |keys| keys.lnurl_keypair.secret_key())
                 .await
-            {
-                warn!(
-                    target: LOG_CLIENT_MODULE_LNV2,
-                    amount = %contract.commitment.amount,
-                    "Ignoring incoming contract, its amount does not cover the claim fee"
+            else {
+                // A direct recovery records a state machine that claims independently.
+                batch_handled &= !matches!(
+                    self.try_recover_direct_receive(contract, custom_meta.clone())
+                        .await,
+                    DirectReceiveRecovery::Failed
                 );
 
                 continue;
+            };
+
+            // Skip the contracts the claim fee would swallow, so that unsolicited
+            // dust never becomes an operation in the first place. Anyone can
+            // address one to a published lnurl key, which is why this gate exists
+            // on this branch.
+            match self
+                .claim_verdict(account, contract.commitment.amount)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(
+                        target: LOG_CLIENT_MODULE_LNV2,
+                        amount = %contract.commitment.amount,
+                        "Ignoring incoming contract, its amount does not cover the claim fee"
+                    );
+
+                    continue;
+                }
+                // Hold the cursor rather than skip: an unavailable quote is not
+                // a verdict, and the scan only ever moves forward.
+                Err(err) => {
+                    warn!(
+                        target: LOG_CLIENT_MODULE_LNV2,
+                        err = %err.fmt_compact(),
+                        contract_id = ?contract.contract_id(),
+                        "Cannot price the claim of an incoming contract, not advancing past it"
+                    );
+
+                    batch_handled = false;
+
+                    continue;
+                }
             }
 
             if let Some(operation_id) = self
@@ -1936,8 +2253,29 @@ impl LightningClientModule {
                 )
                 .await
             {
-                let _ = self.await_final_receive_operation_state(operation_id).await;
+                if self.operation_recorded(operation_id).await {
+                    let _ = self.await_final_receive_operation_state(operation_id).await;
+                } else {
+                    warn!(
+                        target: LOG_CLIENT_MODULE_LNV2,
+                        contract_id = ?contract.contract_id(),
+                        "Failed to record an lnurl receive operation"
+                    );
+
+                    batch_handled = false;
+                }
             }
+        }
+
+        // A receive that failed to commit must not be skipped: the scan only
+        // ever moves forward, so nothing revisits a contract once the cursor
+        // is past it. Leaving the cursor in place re-fetches and re-processes
+        // the batch - idempotently, thanks to the contract-derived operation
+        // ids - on the next iteration.
+        if !batch_handled {
+            runtime::sleep(Duration::from_secs(10)).await;
+
+            return;
         }
 
         // Advance the cursor in its own short transaction. This is the only writer of
@@ -1955,6 +2293,30 @@ impl LightningClientModule {
 
         dbtx.commit_tx().await;
     }
+}
+
+/// A rescan completed with some contracts still needing recovery.
+#[derive(Debug, Error)]
+#[error("Recorded {recorded} recoveries but failed to recover {failed}; rerun the rescan")]
+pub struct RescanIncomingContractsError {
+    recorded: usize,
+    failed: usize,
+}
+
+/// The outcome of attempting to recover a direct receive from a single
+/// incoming contract.
+#[derive(Debug)]
+enum DirectReceiveRecovery {
+    /// A recovery operation was recorded for the contract and verified to
+    /// exist.
+    Recorded(OperationId),
+    /// There is nothing to recover: the contract is not locked to the static
+    /// module key, the operation already exists, or the claim fee would
+    /// swallow the contract's amount.
+    NotNeeded,
+    /// The recovery failed to be recorded, so a scan must not advance past
+    /// the contract.
+    Failed,
 }
 
 #[derive(Error, Debug, Clone, Eq, PartialEq)]
@@ -2098,6 +2460,12 @@ pub enum ReclaimReceiveError {
     /// The recorded claim transaction was accepted, so the receive settled.
     #[error("The recorded claim transaction was accepted; there is nothing to reclaim")]
     ClaimAccepted,
+    /// The original account could not quote the claim fee.
+    #[error("Cannot price the claim of the recorded contract")]
+    ClaimQuote(#[source] TransactionSubmitError),
+    /// The contract amount no longer covers the claim fee.
+    #[error("The contract's amount no longer covers the claim fee")]
+    UneconomicalClaim,
     /// The original operation's metadata could not be read.
     #[error("Invalid lightning operation metadata")]
     Meta(#[source] serde_json::Error),
