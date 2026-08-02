@@ -953,6 +953,22 @@ where
             .await
     }
 
+    /// The account `operation_id` acts on. See
+    /// `Client::operation_account_dbtx`.
+    pub async fn operation_account_dbtx(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        operation_id: OperationId,
+    ) -> Account {
+        self.client
+            .get()
+            .operation_account_dbtx(
+                &mut dbtx.global_dbtx(self.global_dbtx_access_token),
+                operation_id,
+            )
+            .await
+    }
+
     /// Records the account for an operation started without an operation log
     /// entry, such as the state machines a recovery adds. See
     /// `Client::set_operation_account_dbtx`.
