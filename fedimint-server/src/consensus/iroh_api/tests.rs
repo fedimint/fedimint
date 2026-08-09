@@ -1,16 +1,184 @@
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 
+use anyhow::Context as _;
+use bytes::Bytes;
 use fedimint_metrics::prometheus::core::Collector;
 use fedimint_metrics::prometheus::proto::Metric;
 use futures::future::pending;
 use futures::{pin_mut, poll};
+use iroh_next::endpoint::presets::Minimal;
+use iroh_next::{EndpointAddr, RelayMode, TransportAddr};
 
 use super::{
     ApiError, ApiMethod, Arc, BTreeMap, Duration, IROH_API_REQUEST_DURATION_SECONDS,
-    IROH_API_REQUEST_RESPONSE_CODE, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
-    acquire_iroh_api_permit, metric_method, record_request_metrics, run_handler,
+    IROH_API_REQUEST_RESPONSE_CODE, IrohApiListener, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
+    acquire_iroh_api_permit, cancel_on_connection_close, handle_accept_bi_error, metric_method,
+    record_request_metrics, run_handler, write_iroh_api_response,
 };
 use crate::net::api::API_ENDPOINT_TIMEOUT;
+
+const TEST_ALPN: &[u8] = b"fedimint-iroh-api-adapter-test";
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ConnectedPair {
+    _server_endpoint: iroh_next::Endpoint,
+    _client_endpoint: iroh_next::Endpoint,
+    server: iroh_next::endpoint::Connection,
+    client: iroh_next::endpoint::Connection,
+}
+
+async fn connected_pair() -> anyhow::Result<ConnectedPair> {
+    let server_endpoint = iroh_next::Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![TEST_ALPN.to_vec()])
+        .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))?
+        .bind()
+        .await?;
+    let client_endpoint = iroh_next::Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await?;
+    let server_addr = EndpointAddr::from_parts(
+        server_endpoint.id(),
+        server_endpoint
+            .bound_sockets()
+            .into_iter()
+            .map(TransportAddr::Ip),
+    );
+
+    let (server, client) = tokio::time::timeout(
+        TEST_TIMEOUT,
+        futures::future::try_join(
+            async {
+                let incoming = server_endpoint
+                    .accept()
+                    .await
+                    .context("server endpoint closed")?;
+
+                anyhow::Ok(incoming.accept()?.await?)
+            },
+            async { anyhow::Ok(client_endpoint.connect(server_addr, TEST_ALPN).await?) },
+        ),
+    )
+    .await
+    .context("connecting the test endpoints timed out")??;
+
+    Ok(ConnectedPair {
+        _server_endpoint: server_endpoint,
+        _client_endpoint: client_endpoint,
+        server,
+        client,
+    })
+}
+
+#[tokio::test]
+async fn parked_handler_is_dropped_when_the_connection_closes() -> anyhow::Result<()> {
+    let pair = connected_pair().await?;
+    let (mut client_send, _client_recv) = pair.client.open_bi().await?;
+    client_send.write_all(b"request").await?;
+    client_send.finish()?;
+    let (send_stream, _recv_stream) = pair.server.accept_bi().await?;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let handler = write_iroh_api_response(send_stream, async move {
+        started_tx.send(()).expect("test is still waiting");
+        std::future::pending::<anyhow::Result<Vec<u8>>>().await
+    });
+    let server_connection = pair.server.clone();
+    let server_task =
+        fedimint_core::runtime::spawn("test-iroh-connection-cancellation", async move {
+            cancel_on_connection_close(&server_connection, handler).await
+        });
+    tokio::time::timeout(TEST_TIMEOUT, started_rx).await??;
+
+    pair.client
+        .close(iroh_next::endpoint::VarInt::from_u32(0), b"done");
+    let result = tokio::time::timeout(TEST_TIMEOUT, server_task).await??;
+    assert!(result.is_none(), "handler won the connection-close race");
+    Ok(())
+}
+
+#[tokio::test]
+async fn parked_handler_is_dropped_when_its_own_request_is_abandoned() -> anyhow::Result<()> {
+    let pair = connected_pair().await?;
+    let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
+    client_send.write_all(b"request").await?;
+    client_send.finish()?;
+    let (send_stream, _recv_stream) = pair.server.accept_bi().await?;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let handler_task = fedimint_core::runtime::spawn(
+        "test-iroh-request-cancellation",
+        write_iroh_api_response(send_stream, async move {
+            started_tx.send(()).expect("test is still waiting");
+            std::future::pending::<anyhow::Result<Vec<u8>>>().await
+        }),
+    );
+    tokio::time::timeout(TEST_TIMEOUT, started_rx).await??;
+
+    client_recv.stop(iroh_next::endpoint::VarInt::from_u32(0))?;
+    tokio::time::timeout(TEST_TIMEOUT, handler_task)
+        .await
+        .expect("handler remained parked after STOP_SENDING")??;
+    assert!(pair.server.close_reason().is_none());
+    Ok(())
+}
+
+#[test]
+fn benign_connection_errors_end_the_accept_loop_without_hiding_transport_faults() {
+    use iroh_next::endpoint::{
+        ApplicationClose, ConnectionError, TransportError, TransportErrorCode, VarInt,
+    };
+
+    for error in [
+        ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: VarInt::from_u32(1),
+            reason: Bytes::default(),
+        }),
+        ConnectionError::LocallyClosed,
+        ConnectionError::TimedOut,
+        ConnectionError::Reset,
+    ] {
+        assert!(handle_accept_bi_error(error.into(), IrohApiListener::Default).is_ok());
+    }
+    // `iroh-next`'s `ConnectionClose` has an unnameable `frame_type`, so
+    // build it from a `TransportError` instead of a struct literal.
+    assert!(
+        handle_accept_bi_error(
+            ConnectionError::ConnectionClosed(
+                TransportError::new(TransportErrorCode::PROTOCOL_VIOLATION, String::new()).into()
+            )
+            .into(),
+            IrohApiListener::Default,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn normal_request_completes_and_writes_its_response() -> anyhow::Result<()> {
+    let pair = connected_pair().await?;
+    let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
+    client_send.write_all(b"request").await?;
+    client_send.finish()?;
+    let (send_stream, mut recv_stream) = pair.server.accept_bi().await?;
+    assert_eq!(recv_stream.read_to_end(100_000).await?, b"request");
+
+    write_iroh_api_response(send_stream, async move {
+        // Give `stopped()` a deterministic chance to cancel the handler if
+        // it were to resolve before the client actually abandoned it.
+        tokio::task::yield_now().await;
+        Ok(b"response".to_vec())
+    })
+    .await?;
+
+    let response = tokio::time::timeout(TEST_TIMEOUT, client_recv.read_to_end(100_000))
+        .await
+        .context("client never received the response")??;
+    assert_eq!(response, b"response");
+    Ok(())
+}
 
 fn has_method_label(metric: &Metric, method: &str) -> bool {
     metric
@@ -152,6 +320,7 @@ async fn bounds_method_labels_for_all_iroh_request_metrics() {
         .expect_err("unregistered request is rejected");
     }
 
+    let unknown_duration_before_cancel = duration_count(UNKNOWN_METHOD);
     {
         let cancelled_method = ApiMethod::Core("metrics_test_cancelled_attacker_input".to_owned());
         let cancelled = record_request_metrics(
@@ -164,12 +333,21 @@ async fn bounds_method_labels_for_all_iroh_request_metrics() {
         pin_mut!(cancelled);
         assert!(poll!(cancelled.as_mut()).is_pending());
     }
+    // The cancelled request contributes nothing to the duration histogram.
+    assert_eq!(
+        duration_count(UNKNOWN_METHOD),
+        unknown_duration_before_cancel
+    );
 
     assert_eq!(duration_count(CORE_METHOD) - duration_before[0], 1);
     assert_eq!(duration_count(MODULE_LABEL) - duration_before[1], 1);
+    // No `+ 1` for the cancelled request: it is dropped at its await point, so
+    // the manual `Instant` timing never observes. A `HistogramTimer` observed on
+    // drop instead, filing the time the request sat parked as served latency
+    // with no matching response code.
     assert_eq!(
         duration_count(UNKNOWN_METHOD) - duration_before[2],
-        hostile_methods.len() as u64 + 1
+        hostile_methods.len() as u64
     );
     assert_eq!(response_count(CORE_METHOD) - response_before[0], 1);
     assert_eq!(response_count(MODULE_LABEL) - response_before[1], 1);
