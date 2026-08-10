@@ -15,8 +15,9 @@ use super::{
     ApiError, ApiMethod, Arc, BTreeMap, Duration, IROH_API_REQUEST_DURATION_SECONDS,
     IROH_API_REQUEST_RESPONSE_CODE, IrohApiListener, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
     acquire_iroh_api_permit, cancel_on_connection_close, handle_iroh_api_connection,
-    is_client_hang_up, log_client_hang_up_or_propagate, metric_method, read_iroh_api_request,
-    record_request_metrics, run_handler, write_iroh_api_response,
+    handle_iroh_api_stream, is_benign_connection_end, log_benign_connection_end_or_propagate,
+    metric_method, read_iroh_api_request, record_request_metrics, run_handler,
+    write_iroh_api_response,
 };
 use crate::net::api::API_ENDPOINT_TIMEOUT;
 
@@ -98,14 +99,16 @@ async fn connection_loop_cancels_request_and_releases_permit_when_connection_clo
                 server_connection,
                 connection_permit,
                 request_limit_for_server,
+                MAX_REQUESTS,
                 IrohApiListener::Default,
                 move |send_stream, mut recv_stream, permit| {
                     let request_started = request_started_for_handler.clone();
                     async move {
                         recv_stream.read_to_end(100_000).await?;
                         request_started.notify_one();
+                        // Held so only the connection close can free them.
+                        let _keep = (send_stream, permit);
                         std::future::pending::<()>().await;
-                        drop((send_stream, permit));
                         Ok(())
                     }
                 },
@@ -138,7 +141,6 @@ async fn connection_loop_cancels_request_and_releases_permit_when_connection_clo
     .await
     .context("request permit remained held after the connection closed")?;
 
-    assert_eq!(request_limit.available_permits(), MAX_REQUESTS);
     Ok(())
 }
 
@@ -264,10 +266,12 @@ fn benign_connection_errors_end_the_accept_loop_without_hiding_transport_faults(
         ConnectionError::TimedOut,
         ConnectionError::Reset,
     ] {
-        assert!(log_client_hang_up_or_propagate(error.into(), IrohApiListener::Default).is_ok());
+        assert!(
+            log_benign_connection_end_or_propagate(error.into(), IrohApiListener::Default).is_ok()
+        );
     }
     assert!(
-        log_client_hang_up_or_propagate(transport_fault().into(), IrohApiListener::Default)
+        log_benign_connection_end_or_propagate(transport_fault().into(), IrohApiListener::Default)
             .is_err()
     );
 }
@@ -290,7 +294,10 @@ fn wrapped_client_hang_ups_are_benign_but_wrapped_transport_faults_are_not() {
         // `ConnectingError`, never as a bare `ConnectionError`.
         anyhow::Error::from(ConnectingError::from(ConnectionError::TimedOut)),
     ] {
-        assert!(is_client_hang_up(&error), "{error:?} was not demoted");
+        assert!(
+            is_benign_connection_end(&error),
+            "{error:?} was not demoted"
+        );
     }
 
     for error in [
@@ -301,7 +308,7 @@ fn wrapped_client_hang_ups_are_benign_but_wrapped_transport_faults_are_not() {
         ))),
         anyhow::Error::from(ConnectingError::from(transport_fault())),
     ] {
-        assert!(!is_client_hang_up(&error), "{error:?} was demoted");
+        assert!(!is_benign_connection_end(&error), "{error:?} was demoted");
     }
 }
 
@@ -330,6 +337,46 @@ async fn normal_request_completes_and_writes_its_response() -> anyhow::Result<()
         .await
         .context("client never received the response")??;
     assert_eq!(response, b"response");
+    Ok(())
+}
+
+/// The tests above cover the read and the write in isolation.
+/// `handle_iroh_api_stream` is where they compose - the read's `stopped()`
+/// future is dropped and the write builds a fresh one - so drive that
+/// sequence once against a real client, with a real permit to release.
+#[tokio::test]
+async fn iroh_api_stream_answers_a_request_and_releases_its_permit() -> anyhow::Result<()> {
+    const MAX_REQUESTS: usize = 1;
+
+    let pair = connected_pair().await?;
+    let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
+    client_send.write_all(b"request").await?;
+    client_send.finish()?;
+    let (send_stream, recv_stream) = pair.server.accept_bi().await?;
+    let request_limit = Arc::new(Semaphore::new(MAX_REQUESTS));
+    let permit = request_limit
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("test semaphore is open");
+
+    handle_iroh_api_stream(
+        send_stream,
+        recv_stream,
+        permit,
+        IrohApiListener::Default,
+        |request| async move {
+            assert_eq!(request, b"request");
+            Ok(b"response".to_vec())
+        },
+    )
+    .await?;
+
+    let response = tokio::time::timeout(TEST_TIMEOUT, client_recv.read_to_end(100_000))
+        .await
+        .context("client never received the response")??;
+    assert_eq!(response, b"response");
+    assert_eq!(request_limit.available_permits(), MAX_REQUESTS);
     Ok(())
 }
 
