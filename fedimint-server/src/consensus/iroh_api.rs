@@ -343,13 +343,18 @@ fn log_benign_connection_end_or_propagate(
 
 /// Resolves once the client stops waiting for this request: dropping its
 /// `RecvStream` makes the peer send `STOP_SENDING`, which surfaces here.
+/// `noq` does this unless the stream was already read to the end.
 ///
 /// This cannot fire spuriously before a response is written. It can also
 /// resolve when the connection is lost, which cancels the request just as
 /// legitimately. Local completion cannot happen before anything is written,
-/// and 0-RTT rejection is impossible because the server does not create
-/// 0-RTT streams. The outcome is therefore deliberately discarded: every
-/// way this resolves here means the response has nowhere left to go.
+/// and 0-RTT rejection cannot reach a server: `check_0rtt` returns `Ok`
+/// unconditionally on the server side, so `ZeroRttRejected` is only ever
+/// produced for a client. (Accepted streams *are* flagged 0-RTT while the
+/// handshake is in flight, so the guarantee comes from `check_0rtt`, not
+/// from the server declining to create such streams.) The outcome is
+/// therefore deliberately discarded: every way this resolves here means the
+/// response has nowhere left to go.
 async fn stopped(send_stream: &mut SendStream) {
     let _ = send_stream.stopped().await;
 }

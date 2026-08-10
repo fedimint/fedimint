@@ -13,7 +13,8 @@ use iroh_next::{EndpointAddr, RelayMode, TransportAddr};
 
 use super::{
     ApiError, ApiMethod, Arc, BTreeMap, ConnectionRequestLimit, Duration,
-    IROH_API_CONNECTION_IDLE_TIMEOUT, IROH_API_REQUEST_DURATION_SECONDS,
+    IROH_API_CONNECTION_IDLE_TIMEOUT, IROH_API_CONNECTION_IDLE_TIMEOUT_ERROR_CODE,
+    IROH_API_CONNECTION_IDLE_TIMEOUT_ERROR_REASON, IROH_API_REQUEST_DURATION_SECONDS,
     IROH_API_REQUEST_RESPONSE_CODE, IrohApiListener, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
     acquire_iroh_api_permit, cancel_on_connection_close, handle_iroh_api_connection,
     handle_iroh_api_stream, is_benign_connection_end, log_benign_connection_end_or_propagate,
@@ -187,12 +188,18 @@ async fn accept_timeout_reaps_an_idle_connection_but_spares_a_busy_one() -> anyh
     let close_reason = tokio::time::timeout(TEST_TIMEOUT, pair.client.closed())
         .await
         .context("idle connection was never reaped")?;
-    assert!(
-        matches!(
-            close_reason,
-            iroh_next::endpoint::ConnectionError::ApplicationClosed(_)
-        ),
-        "connection ended with {close_reason:?} rather than the idle reap"
+    // Match the reap's own code and reason, not just "some application
+    // close": an implicit drop-close also closes with code 0.
+    let iroh_next::endpoint::ConnectionError::ApplicationClosed(close) = &close_reason else {
+        panic!("connection ended with {close_reason:?} rather than the idle reap");
+    };
+    assert_eq!(
+        close.error_code.into_inner(),
+        u64::from(IROH_API_CONNECTION_IDLE_TIMEOUT_ERROR_CODE)
+    );
+    assert_eq!(
+        close.reason.as_ref(),
+        IROH_API_CONNECTION_IDLE_TIMEOUT_ERROR_REASON
     );
     tokio::time::timeout(TEST_TIMEOUT, server_task)
         .await
@@ -337,6 +344,7 @@ fn wrapped_client_hang_ups_are_benign_but_wrapped_transport_faults_are_not() {
     };
 
     for error in [
+        anyhow::Error::from(WriteError::Stopped(VarInt::from_u32(1))),
         anyhow::Error::from(WriteError::ConnectionLost(ConnectionError::TimedOut)),
         anyhow::Error::from(ReadError::Reset(VarInt::from_u32(1))),
         anyhow::Error::from(ReadToEndError::Read(ReadError::ConnectionLost(
