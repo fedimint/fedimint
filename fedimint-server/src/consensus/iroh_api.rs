@@ -164,6 +164,45 @@ async fn acquire_iroh_api_permit(
         .expect("semaphore should not be closed")
 }
 
+/// A per-connection request limit: a semaphore plus the capacity it was built
+/// with, so the two can never disagree. Not `Clone` outside tests - sharing one
+/// across connections would leak connection slots, because an idle connection
+/// would never be reaped while another still has work outstanding.
+#[cfg_attr(test, derive(Clone))]
+struct ConnectionRequestLimit {
+    semaphore: Arc<Semaphore>,
+    capacity: usize,
+}
+
+impl ConnectionRequestLimit {
+    fn new(capacity: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(capacity)),
+            capacity,
+        }
+    }
+
+    fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    fn has_in_flight_requests(&self) -> bool {
+        self.available_permits() < self.capacity
+    }
+
+    async fn acquire(&self, listener: IrohApiListener) -> tokio::sync::OwnedSemaphorePermit {
+        acquire_iroh_api_permit(&self.semaphore, self.capacity, listener.label(), "request").await
+    }
+
+    #[cfg(test)]
+    async fn acquire_many(
+        &self,
+        permits: u32,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        self.semaphore.clone().acquire_many_owned(permits).await
+    }
+}
+
 struct ActiveIrohApiConnection {
     _duration: HistogramTimer,
 }
@@ -199,13 +238,12 @@ async fn handle_incoming(
         Ok(connection) => connection,
         Err(err) => return log_benign_connection_end_or_propagate(err.into(), listener),
     };
-    let parallel_requests_limit = Arc::new(Semaphore::new(iroh_api_max_requests_per_connection));
+    let request_limit = ConnectionRequestLimit::new(iroh_api_max_requests_per_connection);
     handle_iroh_api_connection(
         task_group,
         connection,
         connection_permit,
-        parallel_requests_limit,
-        iroh_api_max_requests_per_connection,
+        request_limit,
         listener,
         move |send_stream, recv_stream, permit| {
             let api = api.clone();
@@ -328,15 +366,14 @@ async fn cancel_on_connection_close(
 
 /// Serves requests off one Iroh API connection until it goes away.
 ///
-/// `parallel_requests_limit` must be a semaphore built for this connection
-/// alone, holding `max_requests` permits: the idle reap below reads any
-/// outstanding permit as a request of this connection still in flight.
+/// `request_limit` must be built for this connection alone: the idle reap below
+/// reads any outstanding permit as a request of this connection still in
+/// flight.
 async fn handle_iroh_api_connection<Handler, HandlerFuture>(
     task_group: TaskGroup,
     connection: Connection,
     _connection_permit: tokio::sync::OwnedSemaphorePermit,
-    parallel_requests_limit: Arc<Semaphore>,
-    max_requests: usize,
+    request_limit: ConnectionRequestLimit,
     listener: IrohApiListener,
     handle_stream: Handler,
 ) -> anyhow::Result<()>
@@ -359,7 +396,7 @@ where
         let (send_stream, recv_stream) = match accept_result {
             Ok(Ok(streams)) => streams,
             Ok(Err(err)) => return log_benign_connection_end_or_propagate(err.into(), listener),
-            Err(_) if parallel_requests_limit.available_permits() < max_requests => continue,
+            Err(_) if request_limit.has_in_flight_requests() => continue,
             Err(_) => {
                 IROH_API_CONNECTION_IDLE_TIMEOUT_TOTAL.inc();
                 tracing::debug!(
@@ -376,13 +413,7 @@ where
             }
         };
 
-        let permit = acquire_iroh_api_permit(
-            &parallel_requests_limit,
-            max_requests,
-            listener.label(),
-            "request",
-        )
-        .await;
+        let permit = request_limit.acquire(listener).await;
         let connection_for_request = connection.clone();
         let handle_stream = handle_stream.clone();
         task_group.spawn_cancellable_silent("handle-iroh-request", async move {

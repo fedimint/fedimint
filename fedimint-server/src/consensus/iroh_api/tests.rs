@@ -12,12 +12,12 @@ use iroh_next::endpoint::presets::Minimal;
 use iroh_next::{EndpointAddr, RelayMode, TransportAddr};
 
 use super::{
-    ApiError, ApiMethod, Arc, BTreeMap, Duration, IROH_API_REQUEST_DURATION_SECONDS,
-    IROH_API_REQUEST_RESPONSE_CODE, IrohApiListener, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
-    acquire_iroh_api_permit, cancel_on_connection_close, handle_iroh_api_connection,
-    handle_iroh_api_stream, is_benign_connection_end, log_benign_connection_end_or_propagate,
-    metric_method, read_iroh_api_request, record_request_metrics, run_handler,
-    write_iroh_api_response,
+    ApiError, ApiMethod, Arc, BTreeMap, ConnectionRequestLimit, Duration,
+    IROH_API_REQUEST_DURATION_SECONDS, IROH_API_REQUEST_RESPONSE_CODE, IrohApiListener,
+    ModuleInstanceId, Semaphore, UNKNOWN_METHOD, acquire_iroh_api_permit,
+    cancel_on_connection_close, handle_iroh_api_connection, handle_iroh_api_stream,
+    is_benign_connection_end, log_benign_connection_end_or_propagate, metric_method,
+    read_iroh_api_request, record_request_metrics, run_handler, write_iroh_api_response,
 };
 use crate::net::api::API_ENDPOINT_TIMEOUT;
 
@@ -86,7 +86,7 @@ async fn connection_loop_cancels_request_and_releases_permit_when_connection_clo
         .acquire_owned()
         .await
         .expect("test semaphore is open");
-    let request_limit = Arc::new(Semaphore::new(MAX_REQUESTS));
+    let request_limit = ConnectionRequestLimit::new(MAX_REQUESTS);
     let request_started = Arc::new(tokio::sync::Notify::new());
     let request_started_for_handler = request_started.clone();
     let server_connection = pair.server.clone();
@@ -99,7 +99,6 @@ async fn connection_loop_cancels_request_and_releases_permit_when_connection_clo
                 server_connection,
                 connection_permit,
                 request_limit_for_server,
-                MAX_REQUESTS,
                 IrohApiListener::Default,
                 move |send_stream, mut recv_stream, permit| {
                     let request_started = request_started_for_handler.clone();
@@ -133,13 +132,13 @@ async fn connection_loop_cancels_request_and_releases_permit_when_connection_clo
         connection_result.is_ok(),
         "connection task returned {connection_result:?}"
     );
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while request_limit.available_permits() != MAX_REQUESTS {
-            tokio::task::yield_now().await;
-        }
-    })
+    let _all_request_permits = tokio::time::timeout(
+        TEST_TIMEOUT,
+        request_limit.acquire_many(MAX_REQUESTS as u32),
+    )
     .await
-    .context("request permit remained held after the connection closed")?;
+    .context("request permit remained held after the connection closed")?
+    .context("request limit was closed")?;
 
     Ok(())
 }
@@ -152,12 +151,8 @@ async fn partial_request_is_dropped_when_its_response_is_abandoned() -> anyhow::
     let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
     client_send.write_all(b"partial request").await?;
     let (mut send_stream, mut recv_stream) = pair.server.accept_bi().await?;
-    let request_limit = Arc::new(Semaphore::new(MAX_REQUESTS));
-    let permit = request_limit
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("test semaphore is open");
+    let request_limit = ConnectionRequestLimit::new(MAX_REQUESTS);
+    let permit = request_limit.acquire(IrohApiListener::Default).await;
     let handler_task =
         fedimint_core::runtime::spawn("test-iroh-partial-request-cancellation", async move {
             let result =
@@ -353,12 +348,8 @@ async fn iroh_api_stream_answers_a_request_and_releases_its_permit() -> anyhow::
     client_send.write_all(b"request").await?;
     client_send.finish()?;
     let (send_stream, recv_stream) = pair.server.accept_bi().await?;
-    let request_limit = Arc::new(Semaphore::new(MAX_REQUESTS));
-    let permit = request_limit
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("test semaphore is open");
+    let request_limit = ConnectionRequestLimit::new(MAX_REQUESTS);
+    let permit = request_limit.acquire(IrohApiListener::Default).await;
 
     handle_iroh_api_stream(
         send_stream,
