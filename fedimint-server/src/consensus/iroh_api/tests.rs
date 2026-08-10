@@ -13,11 +13,12 @@ use iroh_next::{EndpointAddr, RelayMode, TransportAddr};
 
 use super::{
     ApiError, ApiMethod, Arc, BTreeMap, ConnectionRequestLimit, Duration,
-    IROH_API_REQUEST_DURATION_SECONDS, IROH_API_REQUEST_RESPONSE_CODE, IrohApiListener,
-    ModuleInstanceId, Semaphore, UNKNOWN_METHOD, acquire_iroh_api_permit,
-    cancel_on_connection_close, handle_iroh_api_connection, handle_iroh_api_stream,
-    is_benign_connection_end, log_benign_connection_end_or_propagate, metric_method,
-    read_iroh_api_request, record_request_metrics, run_handler, write_iroh_api_response,
+    IROH_API_CONNECTION_IDLE_TIMEOUT, IROH_API_REQUEST_DURATION_SECONDS,
+    IROH_API_REQUEST_RESPONSE_CODE, IrohApiListener, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
+    acquire_iroh_api_permit, cancel_on_connection_close, handle_iroh_api_connection,
+    handle_iroh_api_stream, is_benign_connection_end, log_benign_connection_end_or_propagate,
+    metric_method, read_iroh_api_request, record_request_metrics, run_handler,
+    write_iroh_api_response,
 };
 use crate::net::api::API_ENDPOINT_TIMEOUT;
 
@@ -99,6 +100,7 @@ async fn connection_loop_cancels_request_and_releases_permit_when_connection_clo
                 server_connection,
                 connection_permit,
                 request_limit_for_server,
+                IROH_API_CONNECTION_IDLE_TIMEOUT,
                 IrohApiListener::Default,
                 move |send_stream, mut recv_stream, permit| {
                     let request_started = request_started_for_handler.clone();
@@ -140,6 +142,61 @@ async fn connection_loop_cancels_request_and_releases_permit_when_connection_clo
     .context("request permit remained held after the connection closed")?
     .context("request limit was closed")?;
 
+    Ok(())
+}
+
+/// The accept timeout reaps a connection nobody is using, but a connection
+/// with a request still in flight must survive it - reaping that one would
+/// cancel the request under the client. Both arms run against the same
+/// connection, with a short injected timeout standing in for the production
+/// five minutes.
+#[tokio::test]
+async fn accept_timeout_reaps_an_idle_connection_but_spares_a_busy_one() -> anyhow::Result<()> {
+    const TEST_IDLE_TIMEOUT: Duration = Duration::from_millis(50);
+
+    let pair = connected_pair().await?;
+    let request_limit = ConnectionRequestLimit::new(1);
+    let in_flight = request_limit.acquire(IrohApiListener::Default).await;
+    let connection_permit = Arc::new(Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .expect("test semaphore is open");
+    let server_connection = pair.server.clone();
+    let request_limit_for_server = request_limit.clone();
+    let server_task = fedimint_core::runtime::spawn("test-iroh-idle-reap", async move {
+        handle_iroh_api_connection(
+            TaskGroup::new(),
+            server_connection,
+            connection_permit,
+            request_limit_for_server,
+            TEST_IDLE_TIMEOUT,
+            IrohApiListener::Default,
+            |_send_stream, _recv_stream, _permit| async { Ok(()) },
+        )
+        .await
+    });
+
+    assert!(
+        tokio::time::timeout(TEST_IDLE_TIMEOUT * 5, pair.client.closed())
+            .await
+            .is_err(),
+        "a connection with a request in flight was reaped"
+    );
+
+    drop(in_flight);
+    let close_reason = tokio::time::timeout(TEST_TIMEOUT, pair.client.closed())
+        .await
+        .context("idle connection was never reaped")?;
+    assert!(
+        matches!(
+            close_reason,
+            iroh_next::endpoint::ConnectionError::ApplicationClosed(_)
+        ),
+        "connection ended with {close_reason:?} rather than the idle reap"
+    );
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .context("connection task did not stop after the idle reap")???;
     Ok(())
 }
 

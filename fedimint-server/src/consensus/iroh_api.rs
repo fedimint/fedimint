@@ -244,6 +244,7 @@ async fn handle_incoming(
         connection,
         connection_permit,
         request_limit,
+        IROH_API_CONNECTION_IDLE_TIMEOUT,
         listener,
         move |send_stream, recv_stream, permit| {
             let api = api.clone();
@@ -368,12 +369,14 @@ async fn cancel_on_connection_close(
 ///
 /// `request_limit` must be built for this connection alone: the idle reap below
 /// reads any outstanding permit as a request of this connection still in
-/// flight.
+/// flight. `idle_timeout` is `IROH_API_CONNECTION_IDLE_TIMEOUT` in production;
+/// tests inject a short one to drive the reap.
 async fn handle_iroh_api_connection<Handler, HandlerFuture>(
     task_group: TaskGroup,
     connection: Connection,
     _connection_permit: tokio::sync::OwnedSemaphorePermit,
     request_limit: ConnectionRequestLimit,
+    idle_timeout: Duration,
     listener: IrohApiListener,
     handle_stream: Handler,
 ) -> anyhow::Result<()>
@@ -387,11 +390,8 @@ where
     let _metrics = ActiveIrohApiConnection::new();
 
     loop {
-        let accept_result = fedimint_core::runtime::timeout(
-            IROH_API_CONNECTION_IDLE_TIMEOUT,
-            connection.accept_bi(),
-        )
-        .await;
+        let accept_result =
+            fedimint_core::runtime::timeout(idle_timeout, connection.accept_bi()).await;
 
         let (send_stream, recv_stream) = match accept_result {
             Ok(Ok(streams)) => streams,
@@ -402,7 +402,7 @@ where
                 tracing::debug!(
                     target: LOG_NET_API,
                     listener = listener.label(),
-                    idle_timeout_secs = IROH_API_CONNECTION_IDLE_TIMEOUT.as_secs(),
+                    idle_timeout_secs = idle_timeout.as_secs(),
                     "Closing idle Iroh API connection"
                 );
                 connection.close(
@@ -432,12 +432,34 @@ where
             // straight through `commit_tx_result`, and the LN module's gateway
             // register and remove endpoints have the same shape.
             // Where a write HAS committed the client sees a failed request and
-            // may retry, which is equivalent - not literally identical, since a
-            // retried `sign_api_announcement` bumps its nonce and a retried meta
-            // submit draws a fresh salt - and is already what happens when a
-            // connection drops mid-response. The threshold-quorum `upload_backup`
-            // and `register_gateway` writes land on at least `threshold()` peers
-            // but may leave slower peers unchanged; those APIs tolerate that.
+            // may retry, as already happens when a connection drops
+            // mid-response. The retry is not always equivalent: a retried
+            // `sign_api_announcement` bumps its nonce, a retried meta submit
+            // draws a fresh salt, and a replayed backup upload is rejected as
+            // "timestamp too small" although the first one was stored. A
+            // successful threshold-quorum write (`upload_backup`,
+            // `register_gateway`, `submit_transaction`) lands on at least
+            // `threshold()` peers but may leave slower ones unchanged; those
+            // APIs tolerate that.
+            //
+            // `submit_transaction` is the one writing endpoint whose side effect
+            // is a resubmission loop rather than a single dbtx: it re-sends the
+            // transaction into consensus at every session boundary (the
+            // `session_completed` resubmission in `consensus/api.rs`'s
+            // `submit_transaction`), and cancelling the request ends that
+            // server-side safety net. This fires on the ORDINARY path, not just
+            // on timeout: `request_with_strategy_retry` returns as soon as
+            // `ThresholdConsensus` sees a quorum of matching answers and drops
+            // the losing futures, so the slowest peers are cancelled the moment
+            // a quorum answers. The client's 60s budget
+            // (`request_timeout_for_method` grants the long-poll hour only to
+            // `await_` / `wait_` methods) can also cancel an attempt on its
+            // own.
+            // Neither risks funds: a quorum of acceptances means at least
+            // `threshold()` peers accepted the transaction, a quorum of
+            // rejections means it is invalid, and the endpoint is reached
+            // through `request_current_consensus_retry`, which keeps retrying
+            // client-side while the query is pending.
             //
             // This outer race ties the whole handler lifetime to the connection,
             // including any state not currently polling a stream-local signal.
