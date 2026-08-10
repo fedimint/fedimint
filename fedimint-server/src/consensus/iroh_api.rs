@@ -14,7 +14,7 @@ use fedimint_metrics::prometheus::HistogramTimer;
 use fedimint_server_core::DynServerModule;
 use futures::FutureExt as _;
 use iroh_next::Endpoint;
-use iroh_next::endpoint::{Connection, Incoming, SendStream, VarInt};
+use iroh_next::endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tracing::{error, warn};
@@ -191,39 +191,91 @@ async fn handle_incoming(
     iroh_api_max_requests_per_connection: usize,
     listener: IrohApiListener,
 ) -> anyhow::Result<()> {
-    let connection = incoming.accept()?.await?;
+    let accepting = match incoming.accept() {
+        Ok(accepting) => accepting,
+        Err(err) => return log_client_hang_up_or_propagate(err.into(), listener),
+    };
+    let connection = match accepting.await {
+        Ok(connection) => connection,
+        Err(err) => return log_client_hang_up_or_propagate(err.into(), listener),
+    };
+    let parallel_requests_limit = Arc::new(Semaphore::new(iroh_api_max_requests_per_connection));
     handle_iroh_api_connection(
-        api,
         task_group,
         connection,
         connection_permit,
-        iroh_api_max_requests_per_connection,
+        parallel_requests_limit,
         listener,
+        move |send_stream, recv_stream, permit| {
+            handle_iroh_api_stream(api.clone(), send_stream, recv_stream, permit, listener)
+        },
     )
     .await
 }
 
-/// Whether a connection error is an ordinary client hang-up rather than a fault
-/// an operator should be told about.
+/// Whether an Iroh error is an ordinary client hang-up rather than a fault an
+/// operator should be told about.
 ///
 /// Clients close a connection whose request budget elapsed, which is routine
 /// for a long-poll refresh, and abrupt client death surfaces as the idle
 /// timeout or a reset. `ConnectionClosed` is deliberately excluded: it means
 /// the peer's QUIC stack aborted the connection, which is a transport fault
 /// rather than a client hanging up.
+///
+/// Errors that merely wrap a `ConnectionError` are classified by what they
+/// wrap, so a transport fault keeps its `warn!` however deep it is buried:
+/// the stream-level `ConnectionLost`, and the handshake `ConnectingError`.
 fn is_client_hang_up(error: &anyhow::Error) -> bool {
+    use iroh_next::endpoint::{
+        ConnectingError, ConnectionError, ReadError, ReadToEndError, WriteError,
+    };
+
+    fn connection(error: &ConnectionError) -> bool {
+        matches!(
+            error,
+            ConnectionError::ApplicationClosed(_)
+                | ConnectionError::LocallyClosed
+                | ConnectionError::TimedOut
+                | ConnectionError::Reset
+        )
+    }
+    fn write(error: &WriteError) -> bool {
+        match error {
+            WriteError::Stopped(_) => true,
+            WriteError::ConnectionLost(error) => connection(error),
+            _ => false,
+        }
+    }
+    fn read(error: &ReadError) -> bool {
+        match error {
+            ReadError::Reset(_) => true,
+            ReadError::ConnectionLost(error) => connection(error),
+            _ => false,
+        }
+    }
+
     error
-        .downcast_ref::<iroh_next::endpoint::ConnectionError>()
-        .is_some_and(|error| {
-            use iroh_next::endpoint::ConnectionError as E;
-            matches!(
-                error,
-                E::ApplicationClosed(_) | E::LocallyClosed | E::TimedOut | E::Reset
-            )
+        .downcast_ref::<ConnectionError>()
+        .is_some_and(connection)
+        || error.downcast_ref::<WriteError>().is_some_and(write)
+        || error.downcast_ref::<ReadError>().is_some_and(read)
+        || error
+            .downcast_ref::<ReadToEndError>()
+            .is_some_and(|error| matches!(error, ReadToEndError::Read(error) if read(error)))
+        || error.downcast_ref::<ConnectingError>().is_some_and(|error| {
+            matches!(error, ConnectingError::ConnectionError { source, .. } if connection(source))
         })
 }
 
-fn handle_accept_bi_error(error: anyhow::Error, listener: IrohApiListener) -> anyhow::Result<()> {
+/// Demotes a client hang-up to `debug` and hands every other error back to the
+/// caller, which decides how loudly to report a genuine fault.
+///
+/// Shared by the three places an Iroh error surfaces: connection
+/// establishment, `accept_bi`, and a per-request handler.
+fn log_client_hang_up_or_propagate(
+    error: anyhow::Error,
+    listener: IrohApiListener,
+) -> anyhow::Result<()> {
     if !is_client_hang_up(&error) {
         return Err(error);
     }
@@ -240,12 +292,12 @@ fn handle_accept_bi_error(error: anyhow::Error, listener: IrohApiListener) -> an
 /// Resolves once the client stops waiting for this request: dropping its
 /// `RecvStream` makes the peer send `STOP_SENDING`, which surfaces here.
 ///
-/// This cannot fire spuriously before a response is written. The only other
-/// ways it resolves are the local side finishing the stream, which has not
-/// happened since nothing has been written yet, and the connection being
-/// lost, which cancels the request just as legitimately. The outcome is
-/// therefore deliberately discarded: every way this resolves means the
-/// response has nowhere left to go.
+/// This cannot fire spuriously before a response is written. It can also
+/// resolve when the connection is lost, which cancels the request just as
+/// legitimately. Local completion cannot happen before anything is written,
+/// and 0-RTT rejection is impossible because the server does not create
+/// 0-RTT streams. The outcome is therefore deliberately discarded: every
+/// way this resolves here means the response has nowhere left to go.
 async fn stopped(send_stream: &mut SendStream) {
     let _ = send_stream.stopped().await;
 }
@@ -261,15 +313,27 @@ async fn cancel_on_connection_close(
     }
 }
 
-async fn handle_iroh_api_connection(
-    api: Arc<IrohApiState>,
+/// Serves requests off one Iroh API connection until it goes away.
+///
+/// `parallel_requests_limit` must be a semaphore built for this connection
+/// alone and not yet acquired from: its initial permit count is this
+/// connection's request budget, which the idle reap below compares against.
+async fn handle_iroh_api_connection<Handler, HandlerFuture>(
     task_group: TaskGroup,
     connection: Connection,
     _connection_permit: tokio::sync::OwnedSemaphorePermit,
-    max_requests: usize,
+    parallel_requests_limit: Arc<Semaphore>,
     listener: IrohApiListener,
-) -> anyhow::Result<()> {
-    let parallel_requests_limit = Arc::new(Semaphore::new(max_requests));
+    handle_stream: Handler,
+) -> anyhow::Result<()>
+where
+    Handler: Fn(SendStream, RecvStream, tokio::sync::OwnedSemaphorePermit) -> HandlerFuture
+        + Clone
+        + Send
+        + 'static,
+    HandlerFuture: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let max_requests = parallel_requests_limit.available_permits();
     let _metrics = ActiveIrohApiConnection::new();
 
     loop {
@@ -281,7 +345,7 @@ async fn handle_iroh_api_connection(
 
         let (send_stream, recv_stream) = match accept_result {
             Ok(Ok(streams)) => streams,
-            Ok(Err(err)) => return handle_accept_bi_error(err.into(), listener),
+            Ok(Err(err)) => return log_client_hang_up_or_propagate(err.into(), listener),
             Err(_) if parallel_requests_limit.available_permits() < max_requests => continue,
             Err(_) => {
                 IROH_API_CONNECTION_IDLE_TIMEOUT_TOTAL.inc();
@@ -306,32 +370,41 @@ async fn handle_iroh_api_connection(
             "request",
         )
         .await;
-        let api = api.clone();
         let connection_for_request = connection.clone();
+        let handle_stream = handle_stream.clone();
         task_group.spawn_cancellable_silent("handle-iroh-request", async move {
             // Cancelling an in-flight request once the client is gone is safe:
             // the response can no longer be delivered, and a dbtx that has not
-            // committed is dropped atomically. Where a write HAS committed the
-            // client sees a failed request and may retry, which is equivalent -
-            // not literally identical, since a retried `sign_api_announcement`
-            // bumps its nonce and a retried meta submit draws a fresh salt -
-            // and is already what happens when a connection drops mid-response.
-            // A quorum write or best-effort cleanup may instead leave a slow
-            // peer unchanged; those APIs already tolerate incomplete coverage.
+            // committed is dropped atomically. A dirty uncommitted dbtx emits the
+            // standard warning and captures a backtrace when cancellation drops
+            // it (`submit_transaction` is exempt via `ignore_uncommitted()`).
+            // Where a write HAS committed the client sees a failed request and
+            // may retry, which is equivalent - not literally identical, since a
+            // retried `sign_api_announcement` bumps its nonce and a retried meta
+            // submit draws a fresh salt - and is already what happens when a
+            // connection drops mid-response. The threshold-quorum `upload_backup`
+            // and `register_gateway` writes land on at least `threshold()` peers
+            // but may leave slower peers unchanged; those APIs tolerate that.
             //
-            // This outer race also covers a handler still parked in
-            // `read_to_end()` when the connection goes away, since `stopped()`
-            // is only polled once the request has been read in full.
+            // This outer race ties the whole handler lifetime to the connection,
+            // including any state not currently polling a stream-local signal.
             let result = cancel_on_connection_close(
                 &connection_for_request,
-                handle_iroh_api_stream(api, send_stream, recv_stream, permit, listener.label()),
+                handle_stream(send_stream, recv_stream, permit),
             )
             .await;
 
             match result {
                 Some(Ok(())) => {}
                 Some(Err(err)) => {
-                    warn!(target: LOG_NET_API, err = %err.fmt_compact(), "Failed to handle Iroh API request");
+                    if let Err(err) = log_client_hang_up_or_propagate(err, listener) {
+                        warn!(
+                            target: LOG_NET_API,
+                            listener = listener.label(),
+                            err = %err.fmt_compact(),
+                            "Failed to handle Iroh API request"
+                        );
+                    }
                 }
                 None => tracing::debug!(
                     target: LOG_NET_API,
@@ -345,22 +418,46 @@ async fn handle_iroh_api_connection(
 
 async fn handle_iroh_api_stream(
     api: Arc<IrohApiState>,
-    send_stream: SendStream,
-    mut recv_stream: iroh_next::endpoint::RecvStream,
+    mut send_stream: SendStream,
+    mut recv_stream: RecvStream,
     _request_permit: tokio::sync::OwnedSemaphorePermit,
-    listener_label: &'static str,
+    listener: IrohApiListener,
 ) -> anyhow::Result<()> {
-    let request = recv_stream.read_to_end(100_000).await?;
+    let Some(request) = read_iroh_api_request(&mut send_stream, &mut recv_stream, listener).await?
+    else {
+        return Ok(());
+    };
     write_iroh_api_response(
         send_stream,
-        handle_iroh_api_request(&api, &request, listener_label),
+        handle_iroh_api_request(&api, &request, listener.label()),
+        listener,
     )
     .await
+}
+
+async fn read_iroh_api_request(
+    send_stream: &mut SendStream,
+    recv_stream: &mut RecvStream,
+    listener: IrohApiListener,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    tokio::select! {
+        biased;
+        () = stopped(send_stream) => {
+            tracing::debug!(
+                target: LOG_NET_API,
+                listener = listener.label(),
+                "Cancelling in-flight Iroh API request while reading, client is no longer waiting for it"
+            );
+            Ok(None)
+        },
+        request = recv_stream.read_to_end(100_000) => Ok(Some(request?)),
+    }
 }
 
 async fn write_iroh_api_response(
     mut send_stream: SendStream,
     response: impl Future<Output = anyhow::Result<Vec<u8>>>,
+    listener: IrohApiListener,
 ) -> anyhow::Result<()> {
     // A client that gives up on this one request while keeping the connection
     // for its others drops its `RecvStream`, which arrives here as `stopped()`.
@@ -369,6 +466,7 @@ async fn write_iroh_api_response(
         () = stopped(&mut send_stream) => {
             tracing::debug!(
                 target: LOG_NET_API,
+                listener = listener.label(),
                 "Cancelling in-flight Iroh API request, client is no longer waiting for it"
             );
             return Ok(());

@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 
 use anyhow::Context as _;
 use bytes::Bytes;
+use fedimint_core::task::TaskGroup;
 use fedimint_metrics::prometheus::core::Collector;
 use fedimint_metrics::prometheus::proto::Metric;
 use futures::future::pending;
@@ -13,7 +14,8 @@ use iroh_next::{EndpointAddr, RelayMode, TransportAddr};
 use super::{
     ApiError, ApiMethod, Arc, BTreeMap, Duration, IROH_API_REQUEST_DURATION_SECONDS,
     IROH_API_REQUEST_RESPONSE_CODE, IrohApiListener, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
-    acquire_iroh_api_permit, cancel_on_connection_close, handle_accept_bi_error, metric_method,
+    acquire_iroh_api_permit, cancel_on_connection_close, handle_iroh_api_connection,
+    is_client_hang_up, log_client_hang_up_or_propagate, metric_method, read_iroh_api_request,
     record_request_metrics, run_handler, write_iroh_api_response,
 };
 use crate::net::api::API_ENDPOINT_TIMEOUT;
@@ -73,6 +75,107 @@ async fn connected_pair() -> anyhow::Result<ConnectedPair> {
 }
 
 #[tokio::test]
+async fn connection_loop_cancels_request_and_releases_permit_when_connection_closes()
+-> anyhow::Result<()> {
+    const MAX_REQUESTS: usize = 1;
+
+    let pair = connected_pair().await?;
+    let task_group = TaskGroup::new();
+    let connection_permit = Arc::new(Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .expect("test semaphore is open");
+    let request_limit = Arc::new(Semaphore::new(MAX_REQUESTS));
+    let request_started = Arc::new(tokio::sync::Notify::new());
+    let request_started_for_handler = request_started.clone();
+    let server_connection = pair.server.clone();
+    let request_limit_for_server = request_limit.clone();
+    let task_group_for_server = task_group.clone();
+    let server_task =
+        fedimint_core::runtime::spawn("test-iroh-production-connection-cancellation", async move {
+            handle_iroh_api_connection(
+                task_group_for_server,
+                server_connection,
+                connection_permit,
+                request_limit_for_server,
+                IrohApiListener::Default,
+                move |send_stream, mut recv_stream, permit| {
+                    let request_started = request_started_for_handler.clone();
+                    async move {
+                        recv_stream.read_to_end(100_000).await?;
+                        request_started.notify_one();
+                        std::future::pending::<()>().await;
+                        drop((send_stream, permit));
+                        Ok(())
+                    }
+                },
+            )
+            .await
+        });
+
+    let (mut client_send, _client_recv) = pair.client.open_bi().await?;
+    client_send.write_all(b"request").await?;
+    client_send.finish()?;
+    tokio::time::timeout(TEST_TIMEOUT, request_started.notified())
+        .await
+        .context("request handler did not start")?;
+    assert_eq!(request_limit.available_permits(), 0);
+
+    pair.client
+        .close(iroh_next::endpoint::VarInt::from_u32(0), b"done");
+    let connection_result = tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .context("connection task did not stop after the client closed")??;
+    assert!(
+        connection_result.is_ok(),
+        "connection task returned {connection_result:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while request_limit.available_permits() != MAX_REQUESTS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("request permit remained held after the connection closed")?;
+
+    assert_eq!(request_limit.available_permits(), MAX_REQUESTS);
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_request_is_dropped_when_its_response_is_abandoned() -> anyhow::Result<()> {
+    const MAX_REQUESTS: usize = 1;
+
+    let pair = connected_pair().await?;
+    let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
+    client_send.write_all(b"partial request").await?;
+    let (mut send_stream, mut recv_stream) = pair.server.accept_bi().await?;
+    let request_limit = Arc::new(Semaphore::new(MAX_REQUESTS));
+    let permit = request_limit
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("test semaphore is open");
+    let handler_task =
+        fedimint_core::runtime::spawn("test-iroh-partial-request-cancellation", async move {
+            let result =
+                read_iroh_api_request(&mut send_stream, &mut recv_stream, IrohApiListener::Default)
+                    .await;
+            drop(permit);
+            result
+        });
+
+    client_recv.stop(iroh_next::endpoint::VarInt::from_u32(0))?;
+    let handler_result = tokio::time::timeout(TEST_TIMEOUT, handler_task)
+        .await
+        .context("handler remained parked on the partial request after STOP_SENDING")??;
+    assert!(handler_result?.is_none());
+    assert_eq!(request_limit.available_permits(), MAX_REQUESTS);
+    assert!(pair.server.close_reason().is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn parked_handler_is_dropped_when_the_connection_closes() -> anyhow::Result<()> {
     let pair = connected_pair().await?;
     let (mut client_send, _client_recv) = pair.client.open_bi().await?;
@@ -81,10 +184,14 @@ async fn parked_handler_is_dropped_when_the_connection_closes() -> anyhow::Resul
     let (send_stream, _recv_stream) = pair.server.accept_bi().await?;
 
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let handler = write_iroh_api_response(send_stream, async move {
-        started_tx.send(()).expect("test is still waiting");
-        std::future::pending::<anyhow::Result<Vec<u8>>>().await
-    });
+    let handler = write_iroh_api_response(
+        send_stream,
+        async move {
+            started_tx.send(()).expect("test is still waiting");
+            std::future::pending::<anyhow::Result<Vec<u8>>>().await
+        },
+        IrohApiListener::Default,
+    );
     let server_connection = pair.server.clone();
     let server_task =
         fedimint_core::runtime::spawn("test-iroh-connection-cancellation", async move {
@@ -110,10 +217,14 @@ async fn parked_handler_is_dropped_when_its_own_request_is_abandoned() -> anyhow
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let handler_task = fedimint_core::runtime::spawn(
         "test-iroh-request-cancellation",
-        write_iroh_api_response(send_stream, async move {
-            started_tx.send(()).expect("test is still waiting");
-            std::future::pending::<anyhow::Result<Vec<u8>>>().await
-        }),
+        write_iroh_api_response(
+            send_stream,
+            async move {
+                started_tx.send(()).expect("test is still waiting");
+                std::future::pending::<anyhow::Result<Vec<u8>>>().await
+            },
+            IrohApiListener::Default,
+        ),
     );
     tokio::time::timeout(TEST_TIMEOUT, started_rx).await??;
 
@@ -125,11 +236,24 @@ async fn parked_handler_is_dropped_when_its_own_request_is_abandoned() -> anyhow
     Ok(())
 }
 
+/// A transport fault the peer's QUIC stack raised, which must keep its
+/// `warn!` however it reaches us.
+///
+/// `iroh-next`'s `ConnectionClose` has an unnameable `frame_type`, so build
+/// it from a `TransportError` instead of a struct literal.
+fn transport_fault() -> iroh_next::endpoint::ConnectionError {
+    iroh_next::endpoint::ConnectionError::ConnectionClosed(
+        iroh_next::endpoint::TransportError::new(
+            iroh_next::endpoint::TransportErrorCode::PROTOCOL_VIOLATION,
+            String::new(),
+        )
+        .into(),
+    )
+}
+
 #[test]
 fn benign_connection_errors_end_the_accept_loop_without_hiding_transport_faults() {
-    use iroh_next::endpoint::{
-        ApplicationClose, ConnectionError, TransportError, TransportErrorCode, VarInt,
-    };
+    use iroh_next::endpoint::{ApplicationClose, ConnectionError, VarInt};
 
     for error in [
         ConnectionError::ApplicationClosed(ApplicationClose {
@@ -140,20 +264,45 @@ fn benign_connection_errors_end_the_accept_loop_without_hiding_transport_faults(
         ConnectionError::TimedOut,
         ConnectionError::Reset,
     ] {
-        assert!(handle_accept_bi_error(error.into(), IrohApiListener::Default).is_ok());
+        assert!(log_client_hang_up_or_propagate(error.into(), IrohApiListener::Default).is_ok());
     }
-    // `iroh-next`'s `ConnectionClose` has an unnameable `frame_type`, so
-    // build it from a `TransportError` instead of a struct literal.
     assert!(
-        handle_accept_bi_error(
-            ConnectionError::ConnectionClosed(
-                TransportError::new(TransportErrorCode::PROTOCOL_VIOLATION, String::new()).into()
-            )
-            .into(),
-            IrohApiListener::Default,
-        )
-        .is_err()
+        log_client_hang_up_or_propagate(transport_fault().into(), IrohApiListener::Default)
+            .is_err()
     );
+}
+
+/// The stream and handshake errors carry a `ConnectionError` inside, so the
+/// classifier has to look at what they wrap rather than at the wrapper.
+#[test]
+fn wrapped_client_hang_ups_are_benign_but_wrapped_transport_faults_are_not() {
+    use iroh_next::endpoint::{
+        ConnectingError, ConnectionError, ReadError, ReadToEndError, VarInt, WriteError,
+    };
+
+    for error in [
+        anyhow::Error::from(WriteError::ConnectionLost(ConnectionError::TimedOut)),
+        anyhow::Error::from(ReadError::Reset(VarInt::from_u32(1))),
+        anyhow::Error::from(ReadToEndError::Read(ReadError::ConnectionLost(
+            ConnectionError::TimedOut,
+        ))),
+        // `Accepting` reports a mid-handshake client disappearance as a
+        // `ConnectingError`, never as a bare `ConnectionError`.
+        anyhow::Error::from(ConnectingError::from(ConnectionError::TimedOut)),
+    ] {
+        assert!(is_client_hang_up(&error), "{error:?} was not demoted");
+    }
+
+    for error in [
+        anyhow::Error::from(WriteError::ConnectionLost(transport_fault())),
+        anyhow::Error::from(ReadError::ConnectionLost(transport_fault())),
+        anyhow::Error::from(ReadToEndError::Read(ReadError::ConnectionLost(
+            transport_fault(),
+        ))),
+        anyhow::Error::from(ConnectingError::from(transport_fault())),
+    ] {
+        assert!(!is_client_hang_up(&error), "{error:?} was demoted");
+    }
 }
 
 #[tokio::test]
@@ -165,12 +314,16 @@ async fn normal_request_completes_and_writes_its_response() -> anyhow::Result<()
     let (send_stream, mut recv_stream) = pair.server.accept_bi().await?;
     assert_eq!(recv_stream.read_to_end(100_000).await?, b"request");
 
-    write_iroh_api_response(send_stream, async move {
-        // Give `stopped()` a deterministic chance to cancel the handler if
-        // it were to resolve before the client actually abandoned it.
-        tokio::task::yield_now().await;
-        Ok(b"response".to_vec())
-    })
+    write_iroh_api_response(
+        send_stream,
+        async move {
+            // Give `stopped()` a deterministic chance to cancel the handler
+            // if it were to resolve before the client actually abandoned it.
+            tokio::task::yield_now().await;
+            Ok(b"response".to_vec())
+        },
+        IrohApiListener::Default,
+    )
     .await?;
 
     let response = tokio::time::timeout(TEST_TIMEOUT, client_recv.read_to_end(100_000))
