@@ -77,6 +77,12 @@ async fn connected_pair() -> anyhow::Result<ConnectedPair> {
     })
 }
 
+#[test]
+#[should_panic(expected = "iroh API request limit must allow at least one request per connection")]
+fn connection_request_limit_rejects_zero_capacity() {
+    ConnectionRequestLimit::new(0);
+}
+
 #[tokio::test]
 async fn connection_loop_cancels_request_and_releases_permit_when_connection_closes()
 -> anyhow::Result<()> {
@@ -231,7 +237,10 @@ async fn partial_request_is_dropped_when_its_response_is_abandoned() -> anyhow::
         .await
         .context("handler remained parked on the partial request after STOP_SENDING")??;
     assert!(handler_result?.is_none());
-    assert_eq!(request_limit.available_permits(), MAX_REQUESTS);
+    // No permit assertion here: `read_iroh_api_request` only borrows the
+    // streams, so the permit is released by this test's own `drop`, not by
+    // anything under test. Permit release is pinned where the code owns it -
+    // see `iroh_api_stream_answers_a_request_and_releases_its_permit`.
     assert!(pair.server.close_reason().is_none());
     Ok(())
 }

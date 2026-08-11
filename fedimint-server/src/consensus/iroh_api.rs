@@ -176,6 +176,18 @@ struct ConnectionRequestLimit {
 
 impl ConnectionRequestLimit {
     fn new(capacity: usize) -> Self {
+        // A zero capacity wedges the connection permanently rather than
+        // rejecting anything: `has_in_flight_requests()` stays false while
+        // `acquire()` never returns, so the accept loop parks on the first
+        // stream and the idle reap can never run again - holding a global
+        // connection slot for the life of the process. This runs per inbound
+        // connection, so it is only a last-resort internal invariant - the
+        // value is already gated by `ConnectionLimits::new` at startup and by
+        // the `--iroh-api-max-requests-per-connection` argument parser.
+        assert!(
+            0 < capacity,
+            "iroh API request limit must allow at least one request per connection"
+        );
         Self {
             semaphore: Arc::new(Semaphore::new(capacity)),
             capacity,
