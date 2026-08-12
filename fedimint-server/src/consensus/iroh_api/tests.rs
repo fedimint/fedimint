@@ -19,8 +19,9 @@ use super::{
     acquire_iroh_api_permit, cancel_on_connection_close, handle_iroh_api_connection,
     handle_iroh_api_stream, is_benign_connection_end, log_benign_connection_end_or_propagate,
     metric_method, read_iroh_api_request, record_request_metrics, run_handler,
-    write_iroh_api_response,
+    validate_limits_and_build_connection_semaphore, write_iroh_api_response,
 };
+use crate::connection_limits::ConnectionLimits;
 use crate::net::api::API_ENDPOINT_TIMEOUT;
 
 const TEST_ALPN: &[u8] = b"fedimint-iroh-api-adapter-test";
@@ -81,6 +82,26 @@ async fn connected_pair() -> anyhow::Result<ConnectedPair> {
 #[should_panic(expected = "iroh API request limit must allow at least one request per connection")]
 fn connection_request_limit_rejects_zero_capacity() {
     ConnectionRequestLimit::new(0);
+}
+
+/// Limits built by struct literal skip `ConnectionLimits::new`, so pin the
+/// startup gate that catches them.
+#[test]
+#[should_panic(expected = "iroh API connection limit must allow at least one connection")]
+fn startup_rejects_zero_max_connections() {
+    validate_limits_and_build_connection_semaphore(ConnectionLimits {
+        max_connections: 0,
+        max_requests_per_connection: 50,
+    });
+}
+
+#[test]
+#[should_panic(expected = "iroh API request limit must allow at least one request per connection")]
+fn startup_rejects_zero_max_requests_per_connection() {
+    validate_limits_and_build_connection_semaphore(ConnectionLimits {
+        max_connections: 1000,
+        max_requests_per_connection: 0,
+    });
 }
 
 #[tokio::test]
