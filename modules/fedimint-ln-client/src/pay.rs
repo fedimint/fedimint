@@ -276,6 +276,13 @@ impl LightningPayFunded {
         let timeout_global_context = global_context.clone();
         let cancel_context = context.clone();
         let timeout_context = context.clone();
+        let timelock_outcome = Self::await_timelock_outcome(
+            gateway.clone(),
+            payload.clone(),
+            context.clone(),
+            global_context.clone(),
+            timelock,
+        );
         vec![
             StateTransition::new(
                 Self::gateway_pay_invoice(
@@ -312,21 +319,72 @@ impl LightningPayFunded {
                     ))
                 },
             ),
-            StateTransition::new(
-                await_contract_timeout(timeout_global_context.clone(), timelock),
-                move |dbtx, (), old_state| {
-                    let timeout_context = timeout_context.clone();
-                    Box::pin(try_refund_outgoing_contract(
-                        old_state,
-                        timeout_common.clone(),
-                        dbtx,
-                        timeout_global_context.clone(),
-                        format!("Outgoing contract timed out, BlockHeight: {timelock}"),
-                        timeout_context,
-                    ))
-                },
-            ),
+            StateTransition::new(timelock_outcome, move |dbtx, outcome, old_state| {
+                let timeout_context = timeout_context.clone();
+                let timeout_common = timeout_common.clone();
+                let timeout_global_context = timeout_global_context.clone();
+                Box::pin(async move {
+                    match outcome {
+                        TimelockOutcome::Refundable => {
+                            try_refund_outgoing_contract(
+                                old_state,
+                                timeout_common,
+                                dbtx,
+                                timeout_global_context,
+                                format!("Outgoing contract timed out, BlockHeight: {timelock}"),
+                                timeout_context,
+                            )
+                            .await
+                        }
+                        TimelockOutcome::ClaimedByGateway(result) => {
+                            Self::transition_outgoing_contract_execution(
+                                result,
+                                old_state,
+                                contract_id,
+                                dbtx,
+                                payment_hash,
+                                timeout_common,
+                                timeout_context,
+                            )
+                            .await
+                        }
+                    }
+                })
+            }),
         ]
+    }
+
+    /// Waits for the timelock of the outgoing contract to pass, then finds out
+    /// whether the client can still refund it.
+    ///
+    /// After the timelock only the client can spend the contract, so its
+    /// balance shows for good whether the gateway claimed it before then. The
+    /// gateway can only claim it with the preimage, so a claimed contract means
+    /// the invoice was paid and a refund would be rejected. The client then
+    /// asks the gateway for the preimage, as the gateway transition does,
+    /// instead of refunding.
+    async fn await_timelock_outcome(
+        gateway: LightningGateway,
+        payload: PayInvoicePayload,
+        context: LightningClientContext,
+        global_context: DynGlobalClientContext,
+        timelock: u32,
+    ) -> TimelockOutcome {
+        await_contract_timeout(global_context.clone(), timelock).await;
+
+        if !outgoing_contract_claimed(&global_context, payload.contract_id).await {
+            return TimelockOutcome::Refundable;
+        }
+
+        info!(
+            target: LOG_CLIENT_MODULE_LN,
+            contract_id = %payload.contract_id,
+            "Gateway claimed the outgoing contract before its timelock, asking it for the preimage"
+        );
+        let result = Self::ask_gateway(&gateway, &payload, &context, || true)
+            .await
+            .expect("Asking the gateway only stops when told to");
+        TimelockOutcome::ClaimedByGateway(result)
     }
 
     async fn gateway_pay_invoice(
@@ -548,6 +606,16 @@ async fn await_contract_cancelled(contract_id: ContractId, global_context: DynGl
 
         sleep(RETRY_DELAY).await;
     }
+}
+
+/// What the client finds once the timelock of its outgoing contract has passed.
+#[derive(Debug, Serialize, Deserialize)]
+enum TimelockOutcome {
+    /// The contract still holds the funds, so the client refunds them.
+    Refundable,
+    /// The gateway claimed the contract, so it paid the invoice. Holds the
+    /// gateway's answer to the request for the preimage.
+    ClaimedByGateway(Result<String, GatewayPayError>),
 }
 
 /// Waits until the federation shows that the gateway claimed the outgoing
