@@ -7,3 +7,6 @@ pub const TRANSACTION_ID_ENDPOINT: &str = "transaction_id";
 pub const OUTPUT_INFO_SLICE_ENDPOINT: &str = "output_info_slice";
 pub const PENDING_TRANSACTION_CHAIN_ENDPOINT: &str = "pending_transaction_chain";
 pub const TRANSACTION_CHAIN_ENDPOINT: &str = "transaction_chain";
+
+/// Maximum page size for output information.
+pub const OUTPUT_INFO_SLICE_SIZE: u64 = 1_000;
