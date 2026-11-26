@@ -310,6 +310,7 @@ impl ConsensusEngine {
                     connections.clone(),
                     signed_outcomes_sender,
                     signatures_sender,
+                    self.decoders(),
                     self.db.clone(),
                 ),
                 Keychain::new(&self.cfg),
