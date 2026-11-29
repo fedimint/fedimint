@@ -231,6 +231,12 @@ pub(crate) enum DecodeType {
         /// File containing base64 e-cash notes to be decoded
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Write decoded JSON to this path instead of printing it on stdout.
+        ///
+        /// Refuses to overwrite an existing file. Decoded notes are sensitive;
+        /// when this is set the payload is not echoed to stdout.
+        #[arg(long)]
+        output_file: Option<PathBuf>,
     },
     /// Decode a transaction hex string and print it to stdout
     Transaction { hex_string: String },

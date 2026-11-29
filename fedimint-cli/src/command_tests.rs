@@ -5,10 +5,28 @@ use clap::Parser;
 use clap::error::ErrorKind;
 use fedimint_client::module_init::ClientModuleInitRegistry;
 use fedimint_core::config::FederationId;
+use fedimint_core::encoding::Decodable;
+use fedimint_core::module::registry::ModuleRegistry;
 use fedimint_core::util::SafeUrl;
+use fedimint_core::{Amount, TieredMulti};
+use fedimint_mint_client::{OOBNotes, SpendableNote};
 
 use super::cli::{Command, DecodeType, DevCmd, EncodeType, Opts};
 use super::{CliOutput, FedimintCli, SALT_FILE, decrypt_config, encrypt_config};
+
+fn sample_oob_notes() -> OOBNotes {
+    let notes = vec![(
+        Amount::from_sats(1),
+        SpendableNote::consensus_decode_hex(
+            "a5dd3ebacad1bc48bd8718eed5a8da1d68f91323bef2848ac4fa2e6f8eed710f3178fd4aef047cc234e6b1127086f33cc408b39818781d9521475360de6b205f3328e490a6d99d5e2553a4553207c8bd",
+            &ModuleRegistry::default(),
+        )
+        .expect("valid spendable note hex"),
+    )]
+    .into_iter()
+    .collect::<TieredMulti<_>>();
+    OOBNotes::new(FederationId::dummy().to_prefix(), notes)
+}
 
 #[test]
 fn dev_wait_rejects_invalid_durations_during_argument_parsing() {
@@ -99,6 +117,91 @@ async fn invite_encoding_and_decoding_do_not_open_a_client() {
             assert_eq!(decoded_id, federation_id);
         }
         _ => panic!("decoding must succeed without a database"),
+    }
+}
+
+#[tokio::test]
+async fn decode_notes_writes_json_to_output_file_without_echoing_payload() {
+    let mut cli = local_cli();
+    let notes = sample_oob_notes();
+    let expected = notes.notes_json().expect("notes encode to json");
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let output = dir.path().join("decoded.json");
+
+    let mut opts = cli.cli_args.clone();
+    opts.command = Command::Dev(DevCmd::Decode {
+        decode_type: DecodeType::Notes {
+            notes: Some(notes.to_string()),
+            file: None,
+            output_file: Some(output.clone()),
+        },
+    });
+    match cli.handle_command(opts).await {
+        Ok(CliOutput::Raw(value)) => {
+            assert_eq!(
+                value.get("written_to").and_then(|v| v.as_str()),
+                Some(output.to_str().expect("utf-8 path"))
+            );
+            assert!(
+                value.get("notes").is_none(),
+                "decoded note payload must not appear on stdout"
+            );
+        }
+        Err(error) => panic!("decode to file must succeed: {}", error.error),
+        Ok(_) => panic!("decode to file must return Raw output"),
+    }
+
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output).expect("read output"))
+            .expect("output is json");
+    assert_eq!(on_disk, expected);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&output)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "decoded notes file must be owner-only");
+    }
+
+    let mut opts = cli.cli_args.clone();
+    opts.command = Command::Dev(DevCmd::Decode {
+        decode_type: DecodeType::Notes {
+            notes: Some(notes.to_string()),
+            file: None,
+            output_file: Some(output.clone()),
+        },
+    });
+    match cli.handle_command(opts).await {
+        Err(error) => assert!(
+            error.error.contains("failed to create output file"),
+            "overwrite must fail: {}",
+            error.error
+        ),
+        Ok(_) => panic!("existing output file must not be overwritten"),
+    }
+}
+
+#[tokio::test]
+async fn decode_notes_still_prints_json_when_output_file_is_omitted() {
+    let mut cli = local_cli();
+    let notes = sample_oob_notes();
+    let expected = notes.notes_json().expect("notes encode to json");
+    let mut opts = cli.cli_args.clone();
+    opts.command = Command::Dev(DevCmd::Decode {
+        decode_type: DecodeType::Notes {
+            notes: Some(notes.to_string()),
+            file: None,
+            output_file: None,
+        },
+    });
+    match cli.handle_command(opts).await {
+        Ok(CliOutput::Raw(value)) => assert_eq!(value, expected),
+        Err(error) => panic!("decode to stdout must succeed: {}", error.error),
+        Ok(_) => panic!("decode to stdout must return Raw output"),
     }
 }
 

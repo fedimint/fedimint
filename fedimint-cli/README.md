@@ -19,7 +19,7 @@ The CLI accepts these additive file options:
 | `dev config-encrypt`, `dev config-decrypt` | `--password-file` |
 | `dev encode invite-code` | `--api-secret-file` |
 | `dev encode notes` | `--notes-json-file` |
-| `dev decode notes` | `--file` (existing option, now also supports stdin) |
+| `dev decode notes` | `--file` (existing option, now also supports stdin); optional `--output-file` writes decoded JSON without printing it on stdout |
 | `module mint reissue`, `split`, `combine`, `validate` | `--notes-file` |
 | `module mint dev check-nonce` (e-cash input form) | `--notes-file` |
 | Legacy `reissue`, `split`, `combine` | `--notes-file` |
@@ -34,6 +34,8 @@ fedimint-cli restore \
   --mnemonic-file /run/secrets/client-mnemonic \
   --invite-code-file /run/secrets/federation-invite
 fedimint-cli dev decode notes --file - < /run/secrets/ecash
+fedimint-cli dev decode notes --file /run/secrets/ecash \
+  --output-file /run/secrets/ecash-decoded.json
 fedimint-cli module mint reissue --notes-file - < /run/secrets/ecash
 fedimint-cli module mint combine \
   --notes-file /run/secrets/ecash-one \
@@ -63,6 +65,9 @@ Errors while loading or parsing protected inputs do not include their contents.
 For `combine`, repeat `--notes-file` with one serialized e-cash value per file;
 do not mix file inputs and positional note values.
 
-Outputs are unchanged: commands that print recovery secrets, e-cash, decoded
+Most outputs are unchanged: commands that print recovery secrets, e-cash, decoded
 notes, invite codes or decrypted configuration still produce sensitive output.
-Protect output files, pipes and terminal logs accordingly.
+Protect output files, pipes and terminal logs accordingly. For `dev decode notes`,
+`--output-file` writes the decoded JSON to a new file (refuses to overwrite; on
+Unix created with owner-only `0600` permissions) and prints only the destination
+path on stdout.

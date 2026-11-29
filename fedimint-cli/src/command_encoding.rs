@@ -1,3 +1,5 @@
+use std::fs;
+use std::io::Write;
 use std::str::FromStr;
 
 use fedimint_core::base32::{self, FEDIMINT_PREFIX};
@@ -5,6 +7,7 @@ use fedimint_core::config::FederationIdPrefix;
 use fedimint_core::db::DatabaseValue;
 use fedimint_core::invite_code::InviteCode;
 use fedimint_mint_client::OOBNotes;
+use serde_json::json;
 
 use crate::cli::{DecodeType, EncodeType, OOBNotesJson, Opts};
 use crate::{CliError, CliOutput, CliOutputResult, CliResultExt, FedimintCli};
@@ -29,7 +32,11 @@ impl FedimintCli {
                     federation_id: invite_code.federation_id(),
                 })
             }
-            DecodeType::Notes { notes, .. } => {
+            DecodeType::Notes {
+                notes,
+                output_file,
+                ..
+            } => {
                 let notes = OOBNotes::from_str(&notes.expect("secret inputs were resolved"))
                     .map_err(|_| CliError {
                         error: "Invalid notes".to_owned(),
@@ -37,7 +44,14 @@ impl FedimintCli {
                 let notes_json = notes
                     .notes_json()
                     .map_err_cli_msg("failed to decode notes")?;
-                Ok(CliOutput::Raw(notes_json))
+                if let Some(output_file) = output_file {
+                    write_notes_json_to_file(&notes_json, &output_file)?;
+                    Ok(CliOutput::Raw(json!({
+                        "written_to": output_file.display().to_string(),
+                    })))
+                } else {
+                    Ok(CliOutput::Raw(notes_json))
+                }
             }
             DecodeType::Transaction { hex_string } => {
                 let bytes: Vec<u8> = hex::FromHex::from_hex(&hex_string)
@@ -89,4 +103,31 @@ pub(super) fn handle_encode(encode_type: EncodeType) -> CliOutputResult {
             Ok(CliOutput::Raw(notes.to_string().into()))
         }
     }
+}
+
+/// Write decoded note JSON to a new file without echoing the payload on stdout.
+///
+/// Uses `create_new` so an existing path is never overwritten. On Unix the file
+/// is created with owner-only permissions (`0o600`).
+fn write_notes_json_to_file(
+    notes_json: &serde_json::Value,
+    output_file: &std::path::Path,
+) -> Result<(), CliError> {
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(output_file).map_err_cli_msg(format!(
+        "failed to create output file {}",
+        output_file.display()
+    ))?;
+    let payload = serde_json::to_vec_pretty(notes_json).map_err_cli_msg("failed to encode notes")?;
+    file.write_all(&payload)
+        .map_err_cli_msg(format!("failed to write {}", output_file.display()))?;
+    file.write_all(b"\n")
+        .map_err_cli_msg(format!("failed to write {}", output_file.display()))?;
+    Ok(())
 }

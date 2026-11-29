@@ -144,7 +144,7 @@ impl Opts {
                 });
             }
             Command::Dev(DevCmd::Decode {
-                decode_type: DecodeType::Notes { notes, file },
+                decode_type: DecodeType::Notes { notes, file, .. },
             }) => sources.push(Source::payload(notes, file)),
             Command::Dev(DevCmd::Encode {
                 encode_type:
