@@ -342,6 +342,8 @@ impl ConsensusEngine {
                         signature_receiver,
                         timestamp_sender,
                         self.is_recovery().await,
+                        self.shutdown_receiver.clone(),
+                        session_index,
                     ),
                     FinalizationHandler::new(unit_data_sender),
                     BackupWriter::new(self.db.clone()).await,
