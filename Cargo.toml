@@ -124,7 +124,7 @@ repository = "https://github.com/fedimint/fedimint"
 name = "fedimint"
 
 [workspace.dependencies]
-aleph-bft = { package = "fedimint-aleph-bft", version = "0.37.0", default-features = false }
+aleph-bft = { package = "fedimint-aleph-bft", git = "https://github.com/fedimint/fedimint-alephbft", rev = "85a4b2eb757c2a94065b82f1e99af0c134dcf2d4", default-features = false }
 anyhow = "1.0.98"
 argon2 = "0.5.3"
 arti-client = { version = "0.38.0", default-features = false }
