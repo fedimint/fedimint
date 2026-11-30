@@ -137,9 +137,10 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
             }
 
             // We have nothing to order ourselves, so we park until an item is
-            // submitted to us, a shutdown is scheduled or the session ends. Meanwhile Aleph BFT keeps creating
-            // units without data for as long as any unit in its DAG carries data which
-            // has not been ordered yet, hence an idle federation creates no units.
+            // submitted to us, a shutdown is scheduled or the session ends.
+            // Meanwhile Aleph BFT keeps creating units without data for as long
+            // as any unit in its DAG carries data which has not been ordered
+            // yet, hence an idle federation creates no units.
             tokio::select! {
                 item = self.mempool_item_receiver.recv() => {
                     match item {
