@@ -189,6 +189,17 @@ $$\mathsf{sk}_i \;=\; \sum_{j=1}^{n} s_{j \to i}, \qquad
 \mathsf{PK}_k \;=\; \sum_{j=1}^{n} C_{j,k} \quad (k = 0, \dots, t-1).$$
 </p>
 
+<h3>3.5 Several keys in one run</h3>
+<p>
+A module that needs several independent keys, such as one per mint denomination, gets them
+all from one run, so the ceremony takes three rounds whatever the number of keys. Every
+guardian picks an independent polynomial per key. Round 1 hashes all of its commitment
+vectors together, round 2 sends them concatenated, $t$ points per key, and round 3 sends one
+share per key. Each key is then checked and combined on its own, exactly as above. All
+guardians must ask for the same number of keys and use each position for the same purpose.
+A run aborts if the counts differ, but nothing checks the purposes.
+</p>
+
 <h2>4. What the ceremony produces</h2>
 <p>
 Define the <em>joint secret polynomial</em> as the sum of all the guardians' polynomials,

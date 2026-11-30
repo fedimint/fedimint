@@ -810,8 +810,10 @@ pub enum DkgMessageG1 {
 #[derive(Debug, PartialEq, Eq, Clone, Encodable, Decodable)]
 pub enum DkgMessageG2 {
     Hash(sha256::Hash),
-    /// One polynomial commitment per generated key
-    Commitment(Vec<Vec<G2Projective>>),
+    /// The polynomial commitments of all generated keys, concatenated: one run
+    /// of `threshold` points per key. A flat vector keeps decoding memory
+    /// proportional to the message size, as for a single key.
+    Commitment(Vec<G2Projective>),
     /// One share per generated key
     Share(Vec<Scalar>),
 }

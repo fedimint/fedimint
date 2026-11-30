@@ -26,8 +26,9 @@ struct DkgG2 {
     /// One secret polynomial per key.
     polynomials: Vec<Vec<Scalar>>,
     hash_commitments: BTreeMap<PeerId, sha256::Hash>,
-    /// Each peer's polynomial commitments, one per key.
-    commitments: BTreeMap<PeerId, Vec<Vec<G2Projective>>>,
+    /// Each peer's polynomial commitments of all keys, concatenated as they
+    /// are sent: key `k`'s commitment is the `k`-th run of `threshold` points.
+    commitments: BTreeMap<PeerId, Vec<G2Projective>>,
     /// The shares each peer sent us, one per key.
     sk_shares: BTreeMap<PeerId, Vec<Scalar>>,
 }
@@ -44,8 +45,9 @@ impl DkgG2 {
 
         let commitments = polynomials
             .iter()
-            .map(|polynomial| polynomial.iter().map(g2).collect())
-            .collect::<Vec<Vec<G2Projective>>>();
+            .flatten()
+            .map(g2)
+            .collect::<Vec<G2Projective>>();
 
         DkgG2 {
             num_peers,
@@ -61,6 +63,12 @@ impl DkgG2 {
         self.polynomials.len()
     }
 
+    /// The polynomial commitment of key `key` that `peer` sent us.
+    fn commitment(&self, peer: PeerId, key: usize) -> &[G2Projective] {
+        let threshold = self.num_peers.threshold();
+        &self.commitments[&peer][key * threshold..(key + 1) * threshold]
+    }
+
     fn initial_message(&self) -> DkgMessageG2 {
         DkgMessageG2::Hash(self.hash_commitments[&self.identity])
     }
@@ -68,7 +76,7 @@ impl DkgG2 {
     /// Checks the share `s` of key `key` that `peer` sent us against its
     /// polynomial commitment.
     fn is_valid_share(&self, peer: PeerId, key: usize, s: Scalar) -> bool {
-        eval_poly_g2(&self.commitments[&peer][key], &self.identity) == g2(&s).to_affine()
+        eval_poly_g2(self.commitment(peer, key), &self.identity) == g2(&s).to_affine()
     }
 
     /// Runs a single step of the DKG algorithm
@@ -89,24 +97,20 @@ impl DkgG2 {
             }
             DkgMessageG2::Commitment(commitments) => {
                 ensure!(
+                    commitments.len() == self.keys() * self.num_peers.threshold(),
+                    "DKG G2: peer {peer} sent {} commitment points instead of {} for {} keys \
+                     of degree {}.",
+                    commitments.len(),
+                    self.keys() * self.num_peers.threshold(),
+                    self.keys(),
+                    self.num_peers.threshold() - 1
+                );
+
+                ensure!(
                     *self.hash_commitments.get(&peer).with_context(|| format!(
                         "DKG G2: hash commitment not found for peer {peer}"
                     ))? == commitments.consensus_hash_sha256(),
                     "DKG G2: polynomial commitments from peer {peer} do not match their hash."
-                );
-
-                ensure!(
-                    commitments.len() == self.keys(),
-                    "DKG G2: peer {peer} sent commitments for {} keys instead of {}.",
-                    commitments.len(),
-                    self.keys()
-                );
-
-                ensure!(
-                    commitments
-                        .iter()
-                        .all(|polynomial| polynomial.len() == self.num_peers.threshold()),
-                    "DKG G2: polynomial commitment from peer {peer} is of wrong degree."
                 );
 
                 ensure!(
@@ -175,7 +179,7 @@ impl DkgG2 {
             .map(|i| {
                 self.commitments
                     .values()
-                    .map(|commitments| commitments[key][i])
+                    .map(|commitments| commitments[key * self.num_peers.threshold() + i])
                     .reduce(|a, b| a + b)
                     .expect("DKG G2: polynomial commitments are empty.")
             })

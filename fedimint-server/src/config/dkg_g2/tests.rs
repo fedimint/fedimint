@@ -189,3 +189,28 @@ fn test_dkg_g2_accepts_invalid_shares_that_cancel_out() {
         g2(&keys[0].1).to_affine()
     );
 }
+
+#[test_log::test]
+fn test_dkg_g2_rejects_commitment_of_wrong_size() {
+    let (cheater, victim) = (PeerId::from(5), PeerId::from(2));
+
+    let results = run_dkg(3, |send_peer, receive_peer, message| match message {
+        DkgMessageG2::Commitment(mut commitments)
+            if (send_peer, receive_peer) == (cheater, victim) =>
+        {
+            commitments.pop();
+            DkgMessageG2::Commitment(commitments)
+        }
+        message => message,
+    });
+
+    let err = results[&victim]
+        .as_ref()
+        .expect_err("the victim must reject the short commitment");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "DKG G2: peer {cheater} sent 14 commitment points instead of 15 for 3 keys of degree 4."
+        )
+    );
+}
