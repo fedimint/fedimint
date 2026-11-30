@@ -5,7 +5,8 @@ use fedimint_client_module::oplog::{JsonStringed, OperationOutcome, UpdateStream
 use fedimint_core::core::{Account, OperationId};
 use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::db::{
-    Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped, IRawDatabaseExt,
+    Database, DatabaseKeyPrefix, DatabaseTransaction, IDatabaseTransactionOpsCore,
+    IDatabaseTransactionOpsCoreTyped, IRawDatabaseExt,
 };
 use fedimint_core::module::registry::ModuleRegistry;
 use fedimint_core::time::UnixTimestamp;
@@ -506,6 +507,73 @@ async fn test_pagination_empty_then_not() {
     let historical = op_log.paginate_operations_rev(10, Some(cursor)).await;
     assert_eq!(historical.len(), 1);
     assert_eq!(historical[0].0, page[0].0);
+}
+
+#[tokio::test]
+async fn test_pagination_across_gap_only_decodes_requested_rows() {
+    let db = Database::new(MemDatabase::new(), ModuleRegistry::default());
+    let op_log = OperationLog::new(db.clone());
+    let cursor = ChronologicalOperationLogKey {
+        creation_time: UnixTimestamp::from_duration_since_epoch(Duration::from_hours(24 * 8)),
+        operation_id: OperationId([1; 32]),
+    };
+    let older = ChronologicalOperationLogKey {
+        creation_time: cursor
+            .creation_time
+            .checked_sub(Duration::from_hours(24 * 7) + Duration::from_secs(1))
+            .unwrap(),
+        operation_id: OperationId([0; 32]),
+    };
+    let oldest = ChronologicalOperationLogKey {
+        creation_time: UnixTimestamp::UNIX_EPOCH,
+        operation_id: OperationId([101; 32]),
+    };
+
+    let mut dbtx = db.begin_transaction().await;
+    for key in [oldest, older, cursor] {
+        op_log
+            .add_operation_log_entry_dbtx_with_creation_time(
+                &mut dbtx.to_ref_nc(),
+                key.operation_id,
+                Account::Primary,
+                "foo",
+                (),
+                key.creation_time,
+            )
+            .await;
+    }
+    let older_history_time = older
+        .creation_time
+        .checked_sub(Duration::from_secs(1))
+        .unwrap();
+    for id in 2..=100 {
+        let newer = ChronologicalOperationLogKey {
+            // The first newer key differs from the cursor only by operation ID.
+            creation_time: cursor
+                .creation_time
+                .saturating_add(Duration::from_secs(u64::from(id - 2))),
+            operation_id: OperationId([id; 32]),
+        };
+        // A nonempty value cannot decode as (). Make the test fail if the
+        // pagination query walks the newer range instead of seeking below it.
+        dbtx.raw_insert_bytes(&newer.to_bytes(), &[0])
+            .await
+            .unwrap();
+
+        let before_page = ChronologicalOperationLogKey {
+            creation_time: older_history_time,
+            operation_id: OperationId([id; 32]),
+        };
+        // Stop at the page limit instead of decoding the older history too.
+        dbtx.raw_insert_bytes(&before_page.to_bytes(), &[0])
+            .await
+            .unwrap();
+    }
+    dbtx.commit_tx().await;
+
+    let page = op_log.paginate_operations_rev(1, Some(cursor)).await;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].0, older);
 }
 
 #[tokio::test]

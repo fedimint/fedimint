@@ -223,6 +223,23 @@ pub async fn verify_find_by_range(db: Database) {
     ];
     assert_eq!(returned_keys, expected);
 
+    let returned_keys = dbtx
+        .find_by_range_sorted_descending(TestKey(54)..TestKey(56))
+        .await
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(
+        returned_keys,
+        vec![(TestKey(55), TestVal(9999)), (TestKey(54), TestVal(8888))]
+    );
+    assert!(
+        dbtx.find_by_range_sorted_descending(TestKey(55)..TestKey(55))
+            .await
+            .next()
+            .await
+            .is_none()
+    );
+
     let mut module_dbtx = dbtx.with_prefix_module_id(2).0;
     let test_range = module_dbtx
         .find_by_range(TestKey(300)..TestKey(301))
@@ -230,6 +247,12 @@ pub async fn verify_find_by_range(db: Database) {
         .collect::<Vec<_>>()
         .await;
     assert!(test_range.len() == 1);
+    let reversed = module_dbtx
+        .find_by_range_sorted_descending(TestKey(300)..TestKey(301))
+        .await
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(reversed, test_range);
 }
 
 pub async fn verify_find_by_prefix(db: Database) {
