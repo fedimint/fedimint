@@ -1187,12 +1187,28 @@ async fn test_lnurl_recovery(dev_fed: &DevJitFed) -> anyhow::Result<()> {
     .run()
     .await?;
 
-    while restored.balance().await? < pre_recovery_balance {
+    let mut attempt = 1;
+    loop {
+        let balance = cmd!(restored, "info")
+            .out_json_with_progress("lnurl-recovery-info", attempt)
+            .await?["total_amount_msat"]
+            .as_u64()
+            .expect("info has a total amount");
+        if balance >= pre_recovery_balance {
+            break;
+        }
         info!("Waiting for recovery to complete...");
-        cmd!(restored, "dev", "wait", "1").out_json().await?;
+        cmd!(restored, "dev", "wait", "1")
+            .out_json_with_progress("lnurl-recovery-wait", attempt)
+            .await?;
+        attempt += 1;
     }
 
-    let post_recovery_balance = restored.balance().await?;
+    let post_recovery_balance = cmd!(restored, "info")
+        .out_json_with_progress("lnurl-recovery-final-info", attempt)
+        .await?["total_amount_msat"]
+        .as_u64()
+        .expect("info has a total amount");
     info!("Post-recovery balance: {post_recovery_balance} msats");
 
     // ── Phase 3: Post-recovery LNURL receives ─────────────────────────

@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, unreachable};
@@ -24,9 +24,11 @@ use fedimint_logging::LOG_DEVIMINT;
 use semver::Version;
 use serde::de::DeserializeOwned;
 use tokio::fs::OpenOptions;
+use tokio::io::AsyncReadExt;
 use tokio::process::Child;
 use tokio::sync::Mutex;
-use tracing::debug;
+use tokio::time::Instant;
+use tracing::{debug, info};
 
 use crate::envs::{
     FM_BACKWARDS_COMPATIBILITY_TEST_ENV, FM_BITCOIN_CLI_BASE_EXECUTABLE_ENV,
@@ -249,6 +251,17 @@ impl Command {
         Ok(serde_json::from_str(&self.out_string().await?)?)
     }
 
+    /// Run the command and parse its JSON, logging subprocess progress under a
+    /// fixed operation label and attempt number.
+    pub async fn out_json_with_progress(
+        &mut self,
+        operation: &'static str,
+        attempt: usize,
+    ) -> Result<serde_json::Value> {
+        let output = self.out_string_inner(Some((operation, attempt))).await?;
+        Ok(serde_json::from_str(&output)?)
+    }
+
     fn command_debug(&self) -> String {
         self.args_debug
             .iter()
@@ -259,8 +272,15 @@ impl Command {
 
     /// Run the command and get its output as string.
     pub async fn out_string(&mut self) -> Result<String> {
+        self.out_string_inner(None).await
+    }
+
+    async fn out_string_inner(
+        &mut self,
+        progress: Option<(&'static str, usize)>,
+    ) -> Result<String> {
         let output = self
-            .run_inner(true)
+            .run_inner_with_progress(true, progress)
             .await
             .with_context(|| format!("command: {}", self.command_debug()))?;
         let output = String::from_utf8(output.stdout)?;
@@ -304,9 +324,18 @@ impl Command {
         .await
     }
 
-    pub async fn run_inner(&mut self, expect_success: bool) -> Result<std::process::Output> {
+    pub async fn run_inner(&mut self, expect_success: bool) -> Result<Output> {
+        self.run_inner_with_progress(expect_success, None).await
+    }
+
+    async fn run_inner_with_progress(
+        &mut self,
+        expect_success: bool,
+        progress: Option<(&'static str, usize)>,
+    ) -> Result<Output> {
         debug!(target: LOG_DEVIMINT, "> {}", self.command_debug());
-        let output = self
+        let progress = progress.map(|(operation, attempt)| (operation, attempt, Instant::now()));
+        let child = self
             .cmd
             .stdout(Stdio::piped())
             .stderr(if is_env_var_set(FM_DEVIMINT_CMD_INHERIT_STDERR_ENV) {
@@ -314,9 +343,13 @@ impl Command {
             } else {
                 Stdio::piped()
             })
-            .spawn()?
-            .wait_with_output()
-            .await?;
+            .spawn()?;
+        let output = match progress {
+            Some((operation, attempt, start)) => {
+                wait_with_progress(child, operation, attempt, start).await?
+            }
+            None => child.wait_with_output().await?,
+        };
 
         if output.status.success() != expect_success {
             bail!(
@@ -363,6 +396,64 @@ impl Command {
         }
         Ok(())
     }
+}
+
+/// Report process exit independently of pipe EOF. Neither milestone implies
+/// the other has occurred; for example, a descendant can keep a pipe open.
+async fn wait_with_progress(
+    mut child: Child,
+    operation: &'static str,
+    attempt: usize,
+    start: Instant,
+) -> std::io::Result<Output> {
+    let pid = child.id().expect("just spawned child");
+    let elapsed_ms = || start.elapsed().as_millis();
+    info!(target: LOG_DEVIMINT, operation, attempt, pid, "CLI child started");
+
+    // Keep the pipe handles alive until both the reads and wait complete, as
+    // Tokio's wait_with_output does.
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take();
+    let read_stdout = async {
+        let mut bytes = Vec::new();
+        if stdout_pipe.read_buf(&mut bytes).await? != 0 {
+            info!(
+                target: LOG_DEVIMINT, operation, attempt, pid,
+                elapsed_ms = elapsed_ms(), "CLI child produced stdout"
+            );
+            stdout_pipe.read_to_end(&mut bytes).await?;
+        }
+        Ok::<_, std::io::Error>(bytes)
+    };
+    let read_stderr = async {
+        let mut bytes = Vec::new();
+        if let Some(stderr) = stderr_pipe.as_mut() {
+            stderr.read_to_end(&mut bytes).await?;
+        }
+        Ok(bytes)
+    };
+    let drain_output = async {
+        let output = tokio::try_join!(read_stdout, read_stderr)?;
+        info!(
+            target: LOG_DEVIMINT, operation, attempt, pid,
+            elapsed_ms = elapsed_ms(), "CLI child output drained"
+        );
+        Ok(output)
+    };
+    let wait = async {
+        let status = child.wait().await?;
+        info!(
+            target: LOG_DEVIMINT, operation, attempt, pid,
+            elapsed_ms = elapsed_ms(), %status, "CLI child exited"
+        );
+        Ok::<_, std::io::Error>(status)
+    };
+    let (status, (stdout, stderr)) = tokio::try_join!(wait, drain_output)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// easy syntax to create a Command
