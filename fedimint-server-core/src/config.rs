@@ -49,6 +49,10 @@ pub trait PeerHandleOps {
 
     /// Generates `keys` independent G2 keys in one DKG run, so the cost in
     /// message rounds does not grow with the number of keys.
+    ///
+    /// Every peer must ask for the same number of keys and use the key at each
+    /// position for the same purpose, for example the same denomination: the
+    /// run fails if the counts differ, and nothing checks the purposes.
     async fn run_dkg_g2(&self, keys: usize) -> anyhow::Result<Vec<(Vec<G2Projective>, Scalar)>>;
 
     /// Exchanges a `DkgPeerMsg::Module(Vec<u8>)` with all peers. All peers are

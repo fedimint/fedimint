@@ -133,9 +133,10 @@ impl DkgG1 {
 
                     // We only ever use the sum of the shares, so checking the sum against
                     // the summed commitments verifies everything the result depends on,
-                    // at the cost of checking a single share. Invalid shares that cancel
-                    // out go undetected, which is fine because this DKG has no complaint
-                    // or disqualification phase: any invalid share aborts it. Only on
+                    // at the cost of checking a single share. Invalid shares whose errors
+                    // cancel out go undetected. That leaves our key share exactly as honest
+                    // shares would, and no step uses individual shares or blames a dealer:
+                    // this DKG has no complaint phase and aborts on a failed check. Only on
                     // failure do we check each share, to name the peers that sent invalid
                     // ones.
                     if eval_poly_g1(&pks, &self.identity) != g1(&sks).to_affine() {
