@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::future::pending;
 use std::time::Instant;
 
 use fedimint_core::TransactionId;
@@ -58,60 +59,84 @@ impl DataProvider {
 
 #[async_trait::async_trait]
 impl aleph_bft::DataProvider<UnitData> for DataProvider {
+    // Aleph BFT races this future against the DAG holding unordered data and
+    // packs a unit without data if the latter wins, so this must be cancel safe:
+    // every await point either loses nothing or completes immediately.
     async fn get_data(&mut self) -> Option<UnitData> {
-        // we only attach our signature as no more items can be ordered in this session
-        if let Some(signature) = *self.signature_receiver.borrow() {
-            return Some(UnitData::Signature(signature.serialize()));
-        }
-
-        // the length of a vector is encoded in at most 9 bytes
-        let mut n_bytes = 9;
-        let mut items = Vec::new();
-
-        if let Some(item) = self.leftover_item.take() {
-            let n_bytes_item = item.consensus_encode_to_vec().len();
-
-            if n_bytes_item + n_bytes <= ALEPH_BFT_UNIT_BYTE_LIMIT {
-                n_bytes += n_bytes_item;
-                items.push(item);
-            } else {
-                tracing::warn!(target: LOG_CONSENSUS, ?item, "Consensus item length is over BYTE_LIMIT");
-            }
-        }
-
-        // if the channel is empty we want to return the batch immediately in order to
-        // not delay the creation of our next unit, even if the batch is empty
-        while let Ok(item) = self.mempool_item_receiver.try_recv() {
-            if let ConsensusItem::Transaction(transaction) = &item
-                && !self.submitted_transactions.insert(transaction.tx_hash())
-            {
-                continue;
+        loop {
+            // we only attach our signature as no more items can be ordered in this session
+            if let Some(signature) = *self.signature_receiver.borrow() {
+                return Some(UnitData::Signature(signature.serialize()));
             }
 
-            let n_bytes_item = item.consensus_encode_to_vec().len();
+            // the length of a vector is encoded in at most 9 bytes
+            let mut n_bytes = 9;
+            let mut items = Vec::new();
 
-            if n_bytes + n_bytes_item <= ALEPH_BFT_UNIT_BYTE_LIMIT {
-                n_bytes += n_bytes_item;
-                items.push(item);
-            } else {
-                self.leftover_item = Some(item);
-                break;
+            if let Some(item) = self.leftover_item.take() {
+                let n_bytes_item = item.consensus_encode_to_vec().len();
+
+                if n_bytes_item + n_bytes <= ALEPH_BFT_UNIT_BYTE_LIMIT {
+                    n_bytes += n_bytes_item;
+                    items.push(item);
+                } else {
+                    tracing::warn!(target: LOG_CONSENSUS, ?item, "Consensus item length is over BYTE_LIMIT");
+                }
+            }
+
+            // we only drain the items which are available right away in order to not
+            // delay the creation of our next unit
+            while let Ok(item) = self.mempool_item_receiver.try_recv() {
+                if let ConsensusItem::Transaction(transaction) = &item
+                    && !self.submitted_transactions.insert(transaction.tx_hash())
+                {
+                    continue;
+                }
+
+                let n_bytes_item = item.consensus_encode_to_vec().len();
+
+                if n_bytes + n_bytes_item <= ALEPH_BFT_UNIT_BYTE_LIMIT {
+                    n_bytes += n_bytes_item;
+                    items.push(item);
+                } else {
+                    self.leftover_item = Some(item);
+                    break;
+                }
+            }
+
+            if !items.is_empty() {
+                if !self.is_recovery {
+                    // The channel is unbounded, hence this completes immediately. Submission
+                    // timestamps are no longer needed after the consumer exits.
+                    let _ = self.timestamp_sender.send(Instant::now()).await;
+                }
+
+                let bytes = items.consensus_encode_to_vec();
+
+                assert!(bytes.len() <= ALEPH_BFT_UNIT_BYTE_LIMIT);
+
+                return Some(UnitData::Batch(bytes));
+            }
+
+            // We have nothing to order ourselves, so we park until an item is
+            // submitted to us or the session ends. Meanwhile Aleph BFT keeps creating
+            // units without data for as long as any unit in its DAG carries data which
+            // has not been ordered yet, hence an idle federation creates no units.
+            tokio::select! {
+                item = self.mempool_item_receiver.recv() => {
+                    match item {
+                        Ok(item) => self.leftover_item = Some(item),
+                        // the sender is dropped as the server shuts down, in which case
+                        // we park instead of spinning on the closed channel
+                        Err(..) => pending::<()>().await,
+                    }
+                }
+                changed = self.signature_receiver.changed() => {
+                    if changed.is_err() {
+                        pending::<()>().await;
+                    }
+                }
             }
         }
-
-        if items.is_empty() {
-            return None;
-        }
-
-        if !self.is_recovery {
-            // Submission timestamps are no longer needed after the consumer exits.
-            let _ = self.timestamp_sender.send(Instant::now()).await;
-        }
-
-        let bytes = items.consensus_encode_to_vec();
-
-        assert!(bytes.len() <= ALEPH_BFT_UNIT_BYTE_LIMIT);
-
-        Some(UnitData::Batch(bytes))
     }
 }
