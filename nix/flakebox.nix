@@ -464,6 +464,30 @@ in
           rawBuildPackageGroup args;
         placeholder = gitHashPlaceholderValue;
       };
+
+    # cargo-audit ignores by advisory ID, not by package version or source.
+    # Recheck the exception when a dalek version or source changes.
+    dalekPackages =
+      builtins.filter (pkg: pkg.name == "curve25519-dalek")
+        (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
+    dalekVersions = lib.sort builtins.lessThan (map (pkg: pkg.version) dalekPackages);
+    dalekAdvisory = "${advisory-db}/crates/curve25519-dalek/RUSTSEC-2026-0620.md";
+    canIgnoreLegacyDalek =
+      (craneLib.args.toolchainName or null) == "default"
+      && builtins.all (
+        pkg: (pkg.source or null) == "registry+https://github.com/rust-lang/crates.io-index"
+      ) dalekPackages
+      &&
+        dalekVersions == [
+          "4.1.3"
+          "5.1.0"
+        ]
+      # The workflows refresh advisory-db: don't ignore an unreviewed revision
+      # that could report a different affected range for the same lockfile.
+      && builtins.pathExists dalekAdvisory
+      &&
+        builtins.hashFile "sha256" dalekAdvisory
+        == "b8f10a5494324da9df47439ae7bd2c3f23b98e0847c6e0bb3a54ef0c481c5150";
   in
   rec {
     inherit commonArgs;
@@ -637,26 +661,39 @@ in
     cargoAudit = craneLib.cargoAudit {
       inherit advisory-db;
       src = filterWorkspaceAuditFiles commonSrc;
-      # Preserve Crane's yanked-package handling; suppress only these advisory IDs.
-      cargoAuditExtraArgs = lib.escapeShellArgs [
-        "--ignore"
-        "yanked"
-        # crypto-bigint 0.5.5: inspected Tor/SSH manifests do not enable optional
-        # p256/p384/p521 arithmetic; this does not rule out every affected operation.
-        # Re-verify after 2026-12-10, or sooner if features or targets change.
-        "--ignore"
-        "RUSTSEC-2026-0387"
-        # libsqlite3-sys 0.35.0: acceptable only with trusted database, sibling WAL,
-        # and restore files; crafted files can disclose process memory.
-        # Re-verify after 2026-11-24, or sooner if file-trust assumptions change.
-        "--ignore"
-        "RUSTSEC-2026-0459"
-        # rustls-webpki 0.102.8: inspected legacy Iroh paths use custom peer
-        # verification, not affected public-CA chains; public-CA paths use 0.103.16.
-        # Re-verify after 2026-12-10, or sooner if TLS verifier paths change.
-        "--ignore"
-        "RUSTSEC-2026-0382"
-      ];
+      # 5.1.0 is patched. Legacy 4.1.3 can select AVX-512 at runtime when built
+      # with nightly, even if the build host lacks AVX-512. Limit the exception
+      # to stable and remove it when 4.1.3 leaves the lockfile.
+      preBuild = lib.optionalString canIgnoreLegacyDalek ''
+        dalekAuditIgnore=()
+        if [[ -z "''${RUSTC_BOOTSTRAP:-}" ]] &&
+           rustcVersion=$(rustc --version --verbose) &&
+           grep -qxE 'release: [0-9]+\.[0-9]+\.[0-9]+' <<< "$rustcVersion"; then
+          dalekAuditIgnore=(--ignore RUSTSEC-2026-0620)
+        fi
+      '';
+      # Preserve Crane's yanked-package handling and the other advisory exceptions.
+      cargoAuditExtraArgs =
+        lib.escapeShellArgs [
+          "--ignore"
+          "yanked"
+          # crypto-bigint 0.5.5: inspected Tor/SSH manifests do not enable optional
+          # p256/p384/p521 arithmetic; this does not rule out every affected operation.
+          # Re-verify after 2026-12-10, or sooner if features or targets change.
+          "--ignore"
+          "RUSTSEC-2026-0387"
+          # libsqlite3-sys 0.35.0: acceptable only with trusted database, sibling WAL,
+          # and restore files; crafted files can disclose process memory.
+          # Re-verify after 2026-11-24, or sooner if file-trust assumptions change.
+          "--ignore"
+          "RUSTSEC-2026-0459"
+          # rustls-webpki 0.102.8: inspected legacy Iroh paths use custom peer
+          # verification, not affected public-CA chains; public-CA paths use 0.103.16.
+          # Re-verify after 2026-12-10, or sooner if TLS verifier paths change.
+          "--ignore"
+          "RUSTSEC-2026-0382"
+        ]
+        + lib.optionalString canIgnoreLegacyDalek " \"\${dalekAuditIgnore[@]}\"";
     };
 
     cargoDeny = craneLib.cargoDeny {
