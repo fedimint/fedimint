@@ -98,6 +98,8 @@ fn test_dkg_g2_rejects_invalid_share() {
         message => message,
     });
 
+    assert_eq!(results.len(), 7, "every peer finished or failed");
+
     for (peer, result) in results {
         if peer == victim {
             let err = result.expect_err("the victim must reject the invalid share");
