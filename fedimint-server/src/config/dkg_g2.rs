@@ -137,8 +137,11 @@ impl DkgG2 {
 
                     // We only ever use the sum of the shares, so checking the sum against
                     // the summed commitments verifies everything the result depends on,
-                    // at the cost of checking a single share. Only on failure do we check
-                    // each share, to name the peers that sent invalid ones.
+                    // at the cost of checking a single share. Invalid shares that cancel
+                    // out go undetected, which is fine because this DKG has no complaint
+                    // or disqualification phase: any invalid share aborts it. Only on
+                    // failure do we check each share, to name the peers that sent invalid
+                    // ones.
                     if eval_poly_g2(&pks, &self.identity) != g2(&sks).to_affine() {
                         let invalid = self
                             .sk_shares
