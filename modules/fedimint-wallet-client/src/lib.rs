@@ -19,6 +19,7 @@ mod deposit;
 pub mod error;
 pub mod events;
 use events::SendPaymentEvent;
+use fedimint_core::time::UnixTimestamp;
 /// Peg-in monitor: a task monitoring deposit addresses for peg-ins.
 mod pegin_monitor;
 mod withdraw;
@@ -26,7 +27,7 @@ mod withdraw;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use async_stream::{stream, try_stream};
 use backup::WalletModuleBackup;
@@ -273,9 +274,9 @@ impl WalletClientInit {
                     TweakIdx(tweak_idx),
                     PegInTweakIndexData {
                         operation_id,
-                        creation_time: fedimint_core::time::now(),
+                        creation_time: UnixTimestamp::now(),
                         last_check_time: None,
-                        next_check_time: Some(fedimint_core::time::now()),
+                        next_check_time: Some(UnixTimestamp::now()),
                         claimed,
                     },
                 )
@@ -565,7 +566,7 @@ pub enum WalletOperationMetaVariant {
         #[serde(default)]
         tweak_idx: Option<TweakIdx>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        expires_at: Option<SystemTime>,
+        expires_at: Option<UnixTimestamp>,
     },
     Withdraw {
         address: Address<NetworkUnchecked>,
@@ -950,7 +951,7 @@ impl WalletClientModule {
         let (_secret_tweak_key, _, address, operation_id) =
             self.data.derive_deposit_address(tweak_idx);
 
-        let now = fedimint_core::time::now();
+        let now = UnixTimestamp::now();
 
         dbtx.insert_new_entry(
             &PegInTweakIndexKey(tweak_idx),
@@ -1551,7 +1552,7 @@ impl WalletClientModule {
                         // meaning a user who sends to a long-idle pool address
                         // could wait hours before the client polls for the
                         // deposit.
-                        let now = fedimint_core::time::now();
+                        let now = UnixTimestamp::now();
                         dbtx.insert_entry(
                             &PegInTweakIndexKey(reused_address.tweak_idx),
                             &PegInTweakIndexData {
@@ -1867,7 +1868,7 @@ impl WalletClientModule {
                         dbtx.insert_entry(
                             &db_key,
                             &PegInTweakIndexData {
-                                next_check_time: Some(fedimint_core::time::now()),
+                                next_check_time: Some(UnixTimestamp::now()),
                                 ..db_val
                             },
                         )

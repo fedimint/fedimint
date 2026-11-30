@@ -23,7 +23,7 @@ use fedimint_core::db::IDatabaseTransactionOpsCoreTyped;
 use fedimint_core::encoding::Encodable;
 use fedimint_core::module::{AmountUnit, Amounts};
 use fedimint_core::task::{TaskGroup, sleep_in_test, timeout};
-use fedimint_core::time::{duration_since_epoch, now};
+use fedimint_core::time::duration_since_epoch;
 use fedimint_core::util::{NextOrPending, SafeUrl, backoff_util, retry};
 use fedimint_core::{
     Amount, OutPoint, TransactionId, apply, async_trait_maybe_send, msats, sats, secp256k1,
@@ -2981,7 +2981,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
             },
             min_contract_amount: Amount::from_msats(120000),
             invoice_amount: Amount::from_msats(10000),
-            operation_start: now(),
+            operation_start_since_epoch: duration_since_epoch(),
             max_delay: 100,
         };
         fed1_lnv2
@@ -3030,7 +3030,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
         let incoming_payment_event = IncomingPaymentStarted {
             incoming_contract_commitment: contract.commitment,
             invoice_amount: Amount::from_msats(1200),
-            operation_start: now(),
+            operation_start_since_epoch: duration_since_epoch(),
         };
         fed2_lnv2
             .client_ctx

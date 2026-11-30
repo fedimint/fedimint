@@ -1592,14 +1592,11 @@ impl Lightning {
     ) -> Option<sha256::Hash> {
         match dbtx.get_value(&LightningGatewayKey(gateway_id)).await {
             Some(gateway) => {
-                let mut valid_until_bytes = vec![];
-                fedimint_core::encoding::encode_legacy_system_time(
-                    &gateway.valid_until,
-                    &mut valid_until_bytes,
-                )
-                .expect("encoding to a vector cannot fail");
                 let mut challenge_bytes = gateway_id.to_bytes();
-                challenge_bytes.append(&mut valid_until_bytes);
+                gateway
+                    .valid_until
+                    .consensus_encode(&mut challenge_bytes)
+                    .expect("encoding to a vector cannot fail");
                 Some(sha256::Hash::hash(&challenge_bytes))
             }
             _ => None,

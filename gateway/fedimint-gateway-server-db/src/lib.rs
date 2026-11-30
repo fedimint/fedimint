@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use std::time::SystemTime;
 
 use bitcoin::hashes::{Hash, sha256};
 use fedimint_core::config::FederationId;
@@ -10,13 +9,10 @@ use fedimint_core::db::{
     GeneralDbMigrationFnContext, IDatabaseTransactionOpsCore, IDatabaseTransactionOpsCoreTyped,
 };
 use fedimint_core::encoding::btc::NetworkLegacyEncodingWrapper;
-use fedimint_core::encoding::{
-    Decodable, DecodeError, Encodable, decode_legacy_option_system_time_from_finite_reader,
-    encode_legacy_option_system_time, with_decoding_context,
-};
+use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
-use fedimint_core::time::duration_since_epoch;
+use fedimint_core::time::{UnixTimestamp, duration_since_epoch};
 use fedimint_core::{Amount, impl_db_lookup, impl_db_record, push_db_pair_items, secp256k1};
 use fedimint_gateway_common::envs::FM_GATEWAY_IROH_SECRET_KEY_OVERRIDE_ENV;
 use fedimint_gateway_common::{ConnectorType, FederationConfig, RegisteredProtocol};
@@ -120,19 +116,19 @@ pub trait GatewayDbtxNcExt {
     async fn load_or_create_iroh_key(&mut self) -> iroh::SecretKey;
 
     /// Returns a `BTreeMap` that maps `FederationId` to its last backup time
-    async fn load_backup_records(&mut self) -> BTreeMap<FederationId, Option<SystemTime>>;
+    async fn load_backup_records(&mut self) -> BTreeMap<FederationId, Option<UnixTimestamp>>;
 
     /// Returns the last backup time for a federation
     async fn load_backup_record(
         &mut self,
         federation_id: FederationId,
-    ) -> Option<Option<SystemTime>>;
+    ) -> Option<Option<UnixTimestamp>>;
 
     /// Saves the last backup time of a federation
     async fn save_federation_backup_record(
         &mut self,
         federation_id: FederationId,
-        backup_time: Option<SystemTime>,
+        backup_time: Option<UnixTimestamp>,
     );
 }
 
@@ -338,20 +334,20 @@ impl<Cap: Send> GatewayDbtxNcExt for DatabaseTransaction<'_, Cap> {
         }
     }
 
-    async fn load_backup_records(&mut self) -> BTreeMap<FederationId, Option<SystemTime>> {
+    async fn load_backup_records(&mut self) -> BTreeMap<FederationId, Option<UnixTimestamp>> {
         self.find_by_prefix(&FederationBackupPrefix)
             .await
             .map(|(key, time): (FederationBackupKey, FederationBackupTime)| {
                 (key.federation_id, time.0)
             })
-            .collect::<BTreeMap<FederationId, Option<SystemTime>>>()
+            .collect::<BTreeMap<FederationId, Option<UnixTimestamp>>>()
             .await
     }
 
     async fn load_backup_record(
         &mut self,
         federation_id: FederationId,
-    ) -> Option<Option<SystemTime>> {
+    ) -> Option<Option<UnixTimestamp>> {
         self.get_value(&FederationBackupKey { federation_id })
             .await
             .map(|time| time.0)
@@ -360,7 +356,7 @@ impl<Cap: Send> GatewayDbtxNcExt for DatabaseTransaction<'_, Cap> {
     async fn save_federation_backup_record(
         &mut self,
         federation_id: FederationId,
-        backup_time: Option<SystemTime>,
+        backup_time: Option<UnixTimestamp>,
     ) {
         self.insert_entry(
             &FederationBackupKey { federation_id },
@@ -615,27 +611,9 @@ pub struct FederationBackupKey {
 #[derive(Debug, Encodable, Decodable)]
 pub struct FederationBackupPrefix;
 
-#[derive(Debug)]
+#[derive(Encodable, Decodable, Debug)]
 /// Gateway backup timestamp stored in the legacy timestamp representation.
-pub struct FederationBackupTime(Option<SystemTime>);
-
-impl Encodable for FederationBackupTime {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        encode_legacy_option_system_time(&self.0, writer)
-    }
-}
-
-impl Decodable for FederationBackupTime {
-    fn consensus_decode_partial_from_finite_reader<D: std::io::Read>(
-        decoder: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self(with_decoding_context(
-            decode_legacy_option_system_time_from_finite_reader(decoder, modules),
-            "Decoding tuple block FederationBackupTime field field_0",
-        )?))
-    }
-}
+pub struct FederationBackupTime(Option<UnixTimestamp>);
 
 impl_db_record!(
     key = FederationBackupKey,

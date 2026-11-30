@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use fedimint_client_module::oplog::{
     IOperationLog, JsonStringed, OperationLogEntry, OperationOutcome, UpdateStreamOrOutcome,
@@ -12,7 +12,7 @@ use fedimint_core::db::{
     Database, DatabaseError, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped as _,
 };
 use fedimint_core::task::{MaybeSend, MaybeSync};
-use fedimint_core::time::now;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::{BoxStream, FmtCompact as _};
 use fedimint_core::{apply, async_trait_maybe_send, maybe_add_send, maybe_add_send_sync};
 use fedimint_logging::LOG_CLIENT;
@@ -78,7 +78,7 @@ impl OperationLog {
             account,
             operation_type,
             operation_meta,
-            now(),
+            UnixTimestamp::now(),
         )
         .await;
     }
@@ -90,7 +90,7 @@ impl OperationLog {
         account: Account,
         operation_type: &str,
         operation_meta: impl serde::Serialize,
-        creation_time: SystemTime,
+        creation_time: UnixTimestamp,
     ) {
         crate::Client::set_operation_account_dbtx(dbtx, operation_id, account).await;
 
@@ -146,7 +146,7 @@ impl OperationLog {
             // We don't expect any operations from the future to exist, since SystemTime isn't
             // monotone and CI can be overloaded at times we add a small buffer to avoid flakiness
             // in tests.
-            creation_time: now() + Duration::from_secs(30),
+            creation_time: UnixTimestamp::now().saturating_add(Duration::from_secs(30)),
             operation_id: OperationId([0; 32]),
         });
 
@@ -164,12 +164,32 @@ impl OperationLog {
         'outer: for key_range_rev in
             rev_epoch_ranges(start_after_key, oldest_entry_key, EPOCH_DURATION)
         {
+            let upper_bound = key_range_rev.end;
             let epoch_operation_log_keys_rev = dbtx
                 .find_by_range(key_range_rev)
                 .await
                 .map(|(key, ())| key)
                 .collect::<Vec<_>>()
                 .await;
+
+            if epoch_operation_log_keys_rev.is_empty() {
+                // Seek through actual keys rather than querying every empty week.
+                // In particular a caller's cursor need not be near a stored date.
+                let mut earlier = dbtx
+                    .find_by_prefix_sorted_descending(
+                        &crate::db::ChronologicalOperationLogKeyPrefix,
+                    )
+                    .await;
+                while let Some((key, ())) = earlier.next().await {
+                    if chronological_operation_log_key_is_older(&key, &upper_bound) {
+                        operation_log_keys.push(key);
+                        if operation_log_keys.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
 
             for operation_log_key in epoch_operation_log_keys_rev.into_iter().rev() {
                 operation_log_keys.push(operation_log_key);
@@ -228,7 +248,7 @@ impl OperationLog {
             .await
             .expect("Operation exists");
         operation.set_outcome(OperationOutcome {
-            time: fedimint_core::time::now(),
+            time: UnixTimestamp::now(),
             outcome: outcome_json,
         });
         dbtx.insert_entry(&OperationLogKey { operation_id }, &operation)
@@ -382,44 +402,47 @@ fn rev_epoch_ranges(
     // backwards in time. This means "start" generally means a later time than
     // "end". Only when creating a rust Range we have to swap the terminology (see
     // comment there).
-    (0..)
-        .map(move |epoch| start_after.creation_time - epoch * epoch_duration)
-        // We want to get all operation log keys in the range [last_key, start_after). So as
-        // long as the start time is greater than the last key's creation time, we have to
-        // keep going.
-        .take_while(move |&start_time| start_time >= last_entry.creation_time)
-        .map(move |start_time| {
-            let end_time = start_time - epoch_duration;
+    std::iter::successors(Some(start_after.creation_time), move |start| {
+        start.checked_sub(epoch_duration)
+    })
+    // We want to get all operation log keys in the range [last_key, start_after). So as
+    // long as the start time is greater than the last key's creation time, we have to
+    // keep going.
+    .take_while(move |&start_time| start_time >= last_entry.creation_time)
+    .map(move |start_time| {
+        let end_time = start_time
+            .checked_sub(epoch_duration)
+            .unwrap_or(UnixTimestamp::UNIX_EPOCH);
 
-            // In the edge case that there were two events logged at exactly the same time
-            // we need to specify the correct operation_id for the first key. Otherwise, we
-            // could miss entries.
-            let start_key = if start_time == start_after.creation_time {
-                start_after
-            } else {
-                ChronologicalOperationLogKey {
-                    creation_time: start_time,
-                    operation_id: OperationId([0; 32]),
-                }
-            };
-
-            // We could also special-case the last key here, but it's not necessary, making
-            // it last_key if end_time < last_key.creation_time. We know there are no
-            // entries beyond last_key though, so the range query will be equivalent either
-            // way.
-            let end_key = ChronologicalOperationLogKey {
-                creation_time: end_time,
+        // In the edge case that there were two events logged at exactly the same time
+        // we need to specify the correct operation_id for the first key. Otherwise, we
+        // could miss entries.
+        let start_key = if start_time == start_after.creation_time {
+            start_after
+        } else {
+            ChronologicalOperationLogKey {
+                creation_time: start_time,
                 operation_id: OperationId([0; 32]),
-            };
-
-            // We want to go backwards using a forward range query. This means we have to
-            // swap the start and end keys and then reverse the vector returned by the
-            // query.
-            Range {
-                start: end_key,
-                end: start_key,
             }
-        })
+        };
+
+        // We could also special-case the last key here, but it's not necessary, making
+        // it last_key if end_time < last_key.creation_time. We know there are no
+        // entries beyond last_key though, so the range query will be equivalent either
+        // way.
+        let end_key = ChronologicalOperationLogKey {
+            creation_time: end_time,
+            operation_id: OperationId([0; 32]),
+        };
+
+        // We want to go backwards using a forward range query. This means we have to
+        // swap the start and end keys and then reverse the vector returned by the
+        // query.
+        Range {
+            start: end_key,
+            end: start_key,
+        }
+    })
 }
 
 /// Wraps an operation update stream such that the last update before it closes

@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use assert_matches::assert_matches;
 use bitcoin::hashes::{Hash as _, sha256};
@@ -7,14 +7,10 @@ use fedimint_client_module::sm::{ClientSMDatabaseTransaction, State, StateTransi
 use fedimint_client_module::transaction::{ClientInput, ClientInputBundle};
 use fedimint_core::config::FederationId;
 use fedimint_core::core::OperationId;
-use fedimint_core::encoding::{
-    Decodable, DecodeError, Encodable, decode_field_from_finite_reader,
-    decode_legacy_system_time_from_finite_reader, encode_legacy_system_time, with_decoding_context,
-};
+use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::Amounts;
-use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::task::sleep;
-use fedimint_core::time::duration_since_epoch;
+use fedimint_core::time::{UnixTimestamp, duration_since_epoch};
 use fedimint_core::util::FmtCompact as _;
 use fedimint_core::{Amount, OutPoint, TransactionId, crit, secp256k1};
 use fedimint_ln_common::contracts::outgoing::OutgoingContractData;
@@ -171,7 +167,7 @@ impl LightningPayCreatedOutgoingLnContract {
                         payload,
                         gateway,
                         timelock: *timelock,
-                        funding_time: fedimint_core::time::now(),
+                        funding_time: UnixTimestamp::now(),
                     }),
                 }
             }
@@ -186,50 +182,12 @@ impl LightningPayCreatedOutgoingLnContract {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Encodable, Decodable, Debug, Clone, Eq, PartialEq, Hash)]
 pub struct LightningPayFunded {
     pub payload: PayInvoicePayload,
     pub gateway: LightningGateway,
     pub timelock: u32,
-    pub funding_time: SystemTime,
-}
-
-impl Encodable for LightningPayFunded {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        self.payload.consensus_encode(writer)?;
-        self.gateway.consensus_encode(writer)?;
-        self.timelock.consensus_encode(writer)?;
-        encode_legacy_system_time(&self.funding_time, writer)
-    }
-}
-
-impl Decodable for LightningPayFunded {
-    fn consensus_decode_partial_from_finite_reader<D: std::io::Read>(
-        decoder: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            payload: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: LightningPayFunded{ ... payload ... }",
-            )?,
-            gateway: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: LightningPayFunded{ ... gateway ... }",
-            )?,
-            timelock: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: LightningPayFunded{ ... timelock ... }",
-            )?,
-            funding_time: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: LightningPayFunded{ ... funding_time ... }",
-            )?,
-        })
-    }
+    pub funding_time: UnixTimestamp,
 }
 
 #[derive(
@@ -317,7 +275,7 @@ impl LightningPayFunded {
         gateway: LightningGateway,
         payload: PayInvoicePayload,
         context: LightningClientContext,
-        start: SystemTime,
+        start: UnixTimestamp,
     ) -> Result<String, GatewayPayError> {
         const GATEWAY_INTERNAL_ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(10);
         const TIMEOUT_DURATION: Duration = Duration::from_mins(3);
@@ -329,8 +287,8 @@ impl LightningPayFunded {
             // point this future will block and the user will be able
             // to claim their funds once the block timeout is hit, or the gateway cancels
             // the outgoing payment.
-            let elapsed = fedimint_core::time::now()
-                .duration_since(start)
+            let elapsed = UnixTimestamp::now()
+                .checked_duration_since(start)
                 .unwrap_or_default();
             if TIMEOUT_DURATION < elapsed {
                 std::future::pending::<()>().await;

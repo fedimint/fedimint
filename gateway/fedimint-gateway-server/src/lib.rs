@@ -66,7 +66,7 @@ use fedimint_core::rustls::install_crypto_provider;
 use fedimint_core::secp256k1::PublicKey;
 use fedimint_core::secp256k1::schnorr::Signature;
 use fedimint_core::task::{TaskGroup, TaskHandle, TaskShutdownToken, sleep, timeout};
-use fedimint_core::time::duration_since_epoch;
+use fedimint_core::time::{UnixTimestamp, duration_since_epoch};
 use fedimint_core::util::backoff_util::fibonacci_max_one_hour;
 use fedimint_core::util::{FmtCompact, SafeUrl, Spanned, retry};
 use fedimint_core::{
@@ -1025,7 +1025,7 @@ impl Gateway {
         /// each federation
         const BACKUP_THRESHOLD_DURATION: Duration = Duration::from_hours(24);
 
-        let now = fedimint_core::time::now();
+        let now = UnixTimestamp::now();
         let threshold = now
             .checked_sub(BACKUP_THRESHOLD_DURATION)
             .expect("Cannot be negative");

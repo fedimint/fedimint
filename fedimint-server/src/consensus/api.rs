@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -53,6 +53,7 @@ use fedimint_core::peer_availability::{PeerAvailability, ResetPeerAvailabilityRe
 use fedimint_core::secp256k1::{PublicKey, SECP256K1};
 use fedimint_core::session_outcome::{ConsensusItem, SessionStatus, SessionStatusV2};
 use fedimint_core::task::TaskGroup;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::transaction::{
     SerdeTransaction, Transaction, TransactionError, TransactionSubmissionOutcome,
 };
@@ -97,10 +98,11 @@ const MAX_OUTPUTS_OUTCOMES_BATCH: usize = 1024;
 /// timestamps.
 const MAX_BACKUP_FUTURE_TIMESTAMP_SECS: u64 = 60 * 60;
 
-fn backup_timestamp_is_too_far_in_future(timestamp: SystemTime, now: SystemTime) -> bool {
+fn backup_timestamp_is_too_far_in_future(timestamp: UnixTimestamp, now: UnixTimestamp) -> bool {
     timestamp
-        .duration_since(now)
-        .is_ok_and(|lead| lead > Duration::from_secs(MAX_BACKUP_FUTURE_TIMESTAMP_SECS))
+        .duration_since_epoch()
+        .saturating_sub(now.duration_since_epoch())
+        > Duration::from_secs(MAX_BACKUP_FUTURE_TIMESTAMP_SECS)
 }
 
 /// Number of output outcomes `outpoint_range` asks for, if it is a range we are
@@ -563,7 +565,7 @@ impl ConsensusApi {
             .verify_valid(SECP256K1)
             .map_err(|_| ApiError::bad_request("invalid request".into()))?;
 
-        if backup_timestamp_is_too_far_in_future(request.timestamp, fedimint_core::time::now()) {
+        if backup_timestamp_is_too_far_in_future(request.timestamp, UnixTimestamp::now()) {
             return Err(ApiError::bad_request(
                 "timestamp too far in the future".into(),
             ));
@@ -1310,7 +1312,9 @@ pub(crate) async fn backup_statistics_static(
         backup_stats.num_backups += 1;
         backup_stats.total_size += backup.data.len();
 
-        let age_secs = backup.timestamp.elapsed().unwrap_or_default().as_secs();
+        let age_secs = fedimint_core::time::duration_since_epoch()
+            .saturating_sub(backup.timestamp.duration_since_epoch())
+            .as_secs();
         if age_secs < DAY_SECS {
             backup_stats.refreshed_1d += 1;
         }

@@ -15,6 +15,7 @@ use envs::{
 use fedimint_core::config::{FederationId, JsonClientConfig};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::invite_code::InviteCode;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::{SafeUrl, get_average, get_median};
 use fedimint_core::{Amount, BitcoinAmountOrAll, secp256k1};
 use fedimint_eventlog::{EventKind, EventLogId, PersistedLogEntry, StructuredPaymentEvents};
@@ -247,7 +248,7 @@ pub struct FederationInfo {
     pub federation_name: Option<String>,
     pub balance_msat: Amount,
     pub config: FederationConfig,
-    pub last_backup_time: Option<SystemTime>,
+    pub last_backup_time: Option<UnixTimestamp>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]

@@ -13,6 +13,7 @@ use fedimint_core::module::registry::{ModuleDecoderRegistry, ModuleRegistry};
 use fedimint_core::module::{Amounts, ApiEndpointContext, InputMeta, TransactionItemAmounts};
 use fedimint_core::secp256k1::{Keypair, PublicKey, SECP256K1, generate_keypair};
 use fedimint_core::task::TaskGroup;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::SafeUrl;
 use fedimint_core::{Amount, ChainId, Feerate, InPoint, NumPeers, OutPoint, PeerId, TransactionId};
 use fedimint_ln_common::config::{LightningClientConfig, LightningConfig, Network};
@@ -1183,6 +1184,27 @@ fn announcement(gateway_id: PublicKey, api: &str) -> LightningGatewayAnnouncemen
     }
 }
 
+#[test_log::test(tokio::test)]
+async fn gateway_removal_challenge_preserves_registration_timestamp() {
+    let (server, db, _tg) = build_server();
+    let mut dbtx = db.begin_transaction().await;
+    let mut dbtx = dbtx.to_ref_with_prefix_module_id(42).0;
+    let id = random_pub_key();
+    let mut registration = announcement(id, "https://gw/v1").anchor();
+    registration.valid_until = UnixTimestamp::from_duration_since_epoch(Duration::new(42, 301));
+    dbtx.insert_new_entry(&LightningGatewayKey(id), &registration)
+        .await;
+    // The challenge commits to the binary pair, not the registration's JSON.
+    let mut preimage = id.serialize().to_vec();
+    preimage.extend_from_slice(&[42, 0xfd, 1, 45]);
+    assert_eq!(
+        server
+            .get_gateway_remove_challenge(id, &mut dbtx.to_ref_nc())
+            .await,
+        Some(sha256::Hash::hash(&preimage))
+    );
+}
+
 /// Signs `announcement` the way an upgraded gateway would.
 fn sign(
     server: &Lightning,
@@ -1515,7 +1537,7 @@ async fn oversized_ttl_is_clamped_and_does_not_overflow() {
         .await
         .expect("registration exists");
     assert!(
-        stored.valid_until <= fedimint_core::time::now() + MAX_GATEWAY_REGISTRATION_TTL,
+        stored.valid_until <= UnixTimestamp::now().saturating_add(MAX_GATEWAY_REGISTRATION_TTL),
         "TTL must be clamped"
     );
 }
