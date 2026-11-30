@@ -234,7 +234,6 @@ pub async fn run(
     ui_bind: SocketAddr,
     dashboard_ui_router: DashboardUiRouter,
     db_checkpoint_retention: u64,
-    session_timeout: Duration,
     iroh_api_limits: ConnectionLimits,
     iroh_next_api_settings: Option<&IrohNextApiSettings>,
 ) -> anyhow::Result<ConsensusStop> {
@@ -514,7 +513,6 @@ pub async fn run(
         task_group: task_group.clone(),
         data_dir,
         db_checkpoint_retention,
-        session_timeout,
         peer_activity: availability.activity.clone(),
     }
     .run()

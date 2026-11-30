@@ -60,7 +60,7 @@ use fedimintd_envs::{
     FM_ENABLE_IROH_ENV, FM_ESPLORA_URL_ENV, FM_FORCE_API_SECRETS_ENV,
     FM_IROH_API_MAX_CONNECTIONS_ENV, FM_IROH_API_MAX_REQUESTS_PER_CONNECTION_ENV,
     FM_IROH_NEXT_ENABLE_ENV, FM_IROH_P2P_RELAY_ENV, FM_P2P_MAX_CONNECTION_AGE_SECS_ENV,
-    FM_P2P_URL_ENV, FM_PASSWORD_API_ENV, FM_PASSWORD_UI_ENV, FM_SESSION_TIMEOUT_SECS_ENV,
+    FM_P2P_URL_ENV, FM_PASSWORD_API_ENV, FM_PASSWORD_UI_ENV,
 };
 use futures::FutureExt as _;
 #[cfg(all(
@@ -246,12 +246,6 @@ struct ServerOpts {
     /// Number of checkpoints from the current session to retain on disk
     #[arg(long, env = FM_DB_CHECKPOINT_RETENTION_ENV, default_value = "1")]
     db_checkpoint_retention: u64,
-
-    /// Exit the process if a consensus session is not completed within this
-    /// many seconds, relying on the process supervisor to restart fedimintd.
-    /// Restarting guardians has been observed to resolve stuck sessions.
-    #[arg(long, env = FM_SESSION_TIMEOUT_SECS_ENV, default_value = "3600")]
-    session_timeout_secs: u64,
 
     /// Request P2P connection retirement after this many seconds. The manager
     /// checks the limit between sends, so it is not a timeout for stalled I/O.
@@ -625,7 +619,6 @@ pub async fn run(
             Box::new(fedimint_server_ui::setup::router),
             Box::new(fedimint_server_ui::dashboard::router),
             server_opts.db_checkpoint_retention,
-            Duration::from_secs(server_opts.session_timeout_secs),
             server_opts
                 .p2p_max_connection_age_secs
                 .map(Duration::from_secs),
