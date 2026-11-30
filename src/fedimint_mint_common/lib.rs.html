@@ -9,16 +9,16 @@
 <a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span>std::hash::Hash;
 <a href=#10 id=10 data-nosnippet>10</a>
 <a href=#11 id=11 data-nosnippet>11</a><span class="kw">use </span>bitcoin_hashes::Hash <span class="kw">as _</span>;
-<a href=#12 id=12 data-nosnippet>12</a><span class="kw">use </span>bitcoin_hashes::hex::DisplayHex;
-<a href=#13 id=13 data-nosnippet>13</a><span class="kw">pub use </span>common::{BackupRequest, SignedBackupRequest};
-<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span>config::MintClientConfig;
-<a href=#15 id=15 data-nosnippet>15</a><span class="kw">pub use </span>fedimint_core::config::ExcessiveRelativeFeeError;
-<a href=#16 id=16 data-nosnippet>16</a><span class="kw">use </span>fedimint_core::core::{Decoder, ModuleInstanceId, ModuleKind};
-<a href=#17 id=17 data-nosnippet>17</a><span class="kw">use </span>fedimint_core::encoding::{Decodable, Encodable};
-<a href=#18 id=18 data-nosnippet>18</a><span class="kw">use </span>fedimint_core::module::{CommonModuleInit, ModuleCommon, ModuleConsensusVersion};
-<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span>fedimint_core::{
-<a href=#20 id=20 data-nosnippet>20</a>    Amount, extensible_associated_module_type, plugin_types_trait_impl_common, secp256k1,
-<a href=#21 id=21 data-nosnippet>21</a>};
+<a href=#12 id=12 data-nosnippet>12</a><span class="kw">pub use </span>common::{BackupRequest, SignedBackupRequest};
+<a href=#13 id=13 data-nosnippet>13</a><span class="kw">use </span>config::MintClientConfig;
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">pub use </span>fedimint_core::config::ExcessiveRelativeFeeError;
+<a href=#15 id=15 data-nosnippet>15</a><span class="kw">use </span>fedimint_core::core::{Decoder, ModuleInstanceId, ModuleKind};
+<a href=#16 id=16 data-nosnippet>16</a><span class="kw">use </span>fedimint_core::encoding::{Decodable, Encodable};
+<a href=#17 id=17 data-nosnippet>17</a><span class="kw">use </span>fedimint_core::module::{CommonModuleInit, ModuleCommon, ModuleConsensusVersion};
+<a href=#18 id=18 data-nosnippet>18</a><span class="kw">use </span>fedimint_core::{
+<a href=#19 id=19 data-nosnippet>19</a>    Amount, extensible_associated_module_type, plugin_types_trait_impl_common, secp256k1,
+<a href=#20 id=20 data-nosnippet>20</a>};
+<a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span>hex_conservative::DisplayHex;
 <a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span>serde::{Deserialize, Serialize};
 <a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span>tbs::BlindedSignatureShare;
 <a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>thiserror::Error;
@@ -117,16 +117,16 @@
 <a href=#117 id=117 data-nosnippet>117</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>NonceShortFmt&lt;<span class="lifetime">'_</span>&gt; {
 <a href=#118 id=118 data-nosnippet>118</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
 <a href=#119 id=119 data-nosnippet>119</a>        <span class="kw">let </span>bytes = <span class="self">self</span>.<span class="number">0.0</span>.serialize();
-<a href=#120 id=120 data-nosnippet>120</a>        fedimint_core::format_hex(<span class="kw-2">&amp;</span>bytes[..<span class="number">4</span>], f)<span class="question-mark">?</span>;
+<a href=#120 id=120 data-nosnippet>120</a>        fmt::Display::fmt(<span class="kw-2">&amp;</span>bytes[..<span class="number">4</span>].as_hex(), f)<span class="question-mark">?</span>;
 <a href=#121 id=121 data-nosnippet>121</a>        f.write_str(<span class="string">"_"</span>)<span class="question-mark">?</span>;
-<a href=#122 id=122 data-nosnippet>122</a>        fedimint_core::format_hex(<span class="kw-2">&amp;</span>bytes[<span class="number">29</span>..], f)
+<a href=#122 id=122 data-nosnippet>122</a>        fmt::Display::fmt(<span class="kw-2">&amp;</span>bytes[<span class="number">29</span>..].as_hex(), f)
 <a href=#123 id=123 data-nosnippet>123</a>    }
 <a href=#124 id=124 data-nosnippet>124</a>}
 <a href=#125 id=125 data-nosnippet>125</a>
 <a href=#126 id=126 data-nosnippet>126</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>NonceFullFmt&lt;<span class="lifetime">'_</span>&gt; {
 <a href=#127 id=127 data-nosnippet>127</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
 <a href=#128 id=128 data-nosnippet>128</a>        <span class="kw">let </span>bytes = <span class="self">self</span>.<span class="number">0.0</span>.serialize();
-<a href=#129 id=129 data-nosnippet>129</a>        fedimint_core::format_hex(<span class="kw-2">&amp;</span>bytes, f)
+<a href=#129 id=129 data-nosnippet>129</a>        fmt::Display::fmt(<span class="kw-2">&amp;</span>bytes.as_hex(), f)
 <a href=#130 id=130 data-nosnippet>130</a>    }
 <a href=#131 id=131 data-nosnippet>131</a>}
 <a href=#132 id=132 data-nosnippet>132</a>
@@ -163,9 +163,9 @@
 <a href=#163 id=163 data-nosnippet>163</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>BlindNonceShortFmt&lt;<span class="lifetime">'_</span>&gt; {
 <a href=#164 id=164 data-nosnippet>164</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
 <a href=#165 id=165 data-nosnippet>165</a>        <span class="kw">let </span>bytes = <span class="self">self</span>.<span class="number">0.0</span>.consensus_hash_sha256().to_byte_array();
-<a href=#166 id=166 data-nosnippet>166</a>        fedimint_core::format_hex(<span class="kw-2">&amp;</span>bytes[..<span class="number">4</span>], f)<span class="question-mark">?</span>;
+<a href=#166 id=166 data-nosnippet>166</a>        fmt::Display::fmt(<span class="kw-2">&amp;</span>bytes[..<span class="number">4</span>].as_hex(), f)<span class="question-mark">?</span>;
 <a href=#167 id=167 data-nosnippet>167</a>        f.write_str(<span class="string">"_"</span>)<span class="question-mark">?</span>;
-<a href=#168 id=168 data-nosnippet>168</a>        fedimint_core::format_hex(<span class="kw-2">&amp;</span>bytes[<span class="number">28</span>..], f)
+<a href=#168 id=168 data-nosnippet>168</a>        fmt::Display::fmt(<span class="kw-2">&amp;</span>bytes[<span class="number">28</span>..].as_hex(), f)
 <a href=#169 id=169 data-nosnippet>169</a>    }
 <a href=#170 id=170 data-nosnippet>170</a>}
 <a href=#171 id=171 data-nosnippet>171</a>
@@ -339,4 +339,7 @@
 <a href=#339 id=339 data-nosnippet>339</a>    <span class="attr">#[error(<span class="string">"The mint output blind nonce was already used before"</span>)]
 <a href=#340 id=340 data-nosnippet>340</a>    </span>BlindNonceAlreadyUsed,
 <a href=#341 id=341 data-nosnippet>341</a>}
+<a href=#342 id=342 data-nosnippet>342</a>
+<a href=#343 id=343 data-nosnippet>343</a><span class="attr">#[cfg(test)]
+<a href=#344 id=344 data-nosnippet>344</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>
