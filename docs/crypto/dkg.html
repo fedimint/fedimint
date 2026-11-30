@@ -57,18 +57,18 @@ exactly the Shamir-shared key that the
 <strong>Two instances, one protocol.</strong>
 The ceremony is run separately for each pairing group: <code>run_dkg_g1</code> produces a
 key whose public material lives in $\mathbb{G}_1$ (as <a href="./tpe.html">tpe</a> needs),
-and <code>run_dkg_g2</code> produces one whose public material lives in $\mathbb{G}_2$ (as
-<a href="./tbs.html">tbs</a> needs). The two are identical line for line apart from the
+and <code>run_dkg_g2</code> produces one or more keys whose public material lives in
+$\mathbb{G}_2$ (as <a href="./tbs.html">tbs</a> needs). The two are identical line for line apart from the
 group in which commitments are formed, so we describe a single generic instance over a
 group $\mathbb{G}$ with generator $g$.
 </div>
 <div class="box">
 <strong>Where this is used.</strong>
 The ceremony runs once, during federation setup, before consensus begins. Each module that
-needs a threshold key drives one run per key: the mint module runs a $\mathbb{G}_2$ ceremony
-<em>per denomination tier</em> to obtain that tier's blind-signing key
-(<a href="./tbs.html">tbs</a>), and lnv2 runs a $\mathbb{G}_1$ ceremony for its decryption
-key (<a href="./tpe.html">tpe</a>). In each case the module's secret key exists only as the
+needs threshold keys drives one run: the mint module runs one $\mathbb{G}_2$ ceremony that
+produces a blind-signing key <em>per denomination tier</em> (<a href="./tbs.html">tbs</a>,
+§3.5), and lnv2 runs a $\mathbb{G}_1$ ceremony for its decryption key
+(<a href="./tpe.html">tpe</a>). In each case the module's secret key exists only as the
 resulting threshold sharing — no guardian ever holds it.
 </div>
 
