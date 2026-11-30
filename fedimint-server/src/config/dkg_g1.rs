@@ -45,12 +45,8 @@ impl DkgG1 {
         }
     }
 
-    fn commitment(&self) -> Vec<G1Projective> {
-        self.polynomial.iter().map(g1).collect()
-    }
-
     fn initial_message(&self) -> DkgMessageG1 {
-        DkgMessageG1::Hash(self.commitment().consensus_hash_sha256())
+        DkgMessageG1::Hash(self.hash_commitments[&self.identity])
     }
 
     /// Checks the share `s` that `peer` sent us against its polynomial
@@ -71,7 +67,7 @@ impl DkgG1 {
 
                 if self.hash_commitments.len() == self.num_peers.total() {
                     return Ok(DkgStepG1::Broadcast(DkgMessageG1::Commitment(
-                        self.commitment(),
+                        self.commitments[&self.identity].clone(),
                     )));
                 }
             }
