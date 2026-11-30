@@ -121,6 +121,11 @@ let
       build_arch_underscores =
         lib.strings.replaceStrings [ "-" ] [ "_" ]
           pkgs.stdenv.buildPlatform.config;
+      # Keep the existing on-disk format. Drop this backport when the
+      # selected RocksDB includes facebook/rocksdb#14069.
+      rocksdb = (pkgs.rocksdb_8_11.override { enableLiburing = false; }).overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./patches/rocksdb-checkpoint-wakeup.patch ];
+      });
     in
     {
       # for cargo-deluxe
@@ -138,9 +143,7 @@ let
     }
     // pkgs.lib.optionalAttrs (!pkgs.stdenv.isDarwin) {
       "ROCKSDB_${build_arch_underscores}_STATIC" = "true";
-      "ROCKSDB_${build_arch_underscores}_LIB_DIR" = "${
-        pkgs.rocksdb_8_11.override { enableLiburing = false; }
-      }/lib/";
+      "ROCKSDB_${build_arch_underscores}_LIB_DIR" = "${rocksdb}/lib/";
 
       # does not produce static lib in most versions
       "SNAPPY_${build_arch_underscores}_STATIC" = "true";
@@ -332,12 +335,41 @@ in
 (flakeboxLib.craneMultiBuild { inherit toolchains profiles; }) (
   craneLib':
   let
+    cargoLock = builtins.fromTOML (builtins.readFile ../Cargo.lock);
+    lockedRocksdb = builtins.filter (p: p.name == "librocksdb-sys") cargoLock.package;
+    needsRocksdbBackport =
+      p:
+      p.name == "librocksdb-sys"
+      && p.version == "0.17.3+10.4.2"
+      && (p.source or "") == "registry+https://github.com/rust-lang/crates.io-index"
+      && p ? checksum;
     craneLib =
       (craneLib'.overrideArgs (
         commonEnvsBuild
         // commonArgs
         // {
           src = filterWorkspaceBuildFiles commonSrc;
+          # Release builds compile the bundled RocksDB.
+          cargoVendorDir =
+            assert lib.assertMsg (map needsRocksdbBackport lockedRocksdb == [ true ]) ''
+              The locked librocksdb-sys no longer matches the RocksDB checkpoint backport.
+              Check the bundled RocksDB for meta/rocksdb#14069; remove the vendor backport
+              if the fix is present, otherwise update it for the new dependency.
+            '';
+            craneLib'.vendorCargoDeps {
+              cargoLockParsed = cargoLock;
+              src = filterWorkspaceDepsBuildFiles commonSrc;
+              overrideVendorCargoPackage =
+                package: drv:
+                if needsRocksdbBackport package then
+                  drv.overrideAttrs (old: {
+                    postPatch = (old.postPatch or "") + ''
+                      patch --fuzz=0 --no-backup-if-mismatch -p1 -d rocksdb < ${./patches/rocksdb-checkpoint-wakeup.patch}
+                    '';
+                  })
+                else
+                  drv;
+            };
         }
       )).overrideArgs''
         (
