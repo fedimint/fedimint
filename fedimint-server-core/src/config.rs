@@ -47,7 +47,9 @@ pub trait PeerHandleOps {
 
     async fn run_dkg_g1(&self) -> anyhow::Result<(Vec<G1Projective>, Scalar)>;
 
-    async fn run_dkg_g2(&self) -> anyhow::Result<(Vec<G2Projective>, Scalar)>;
+    /// Generates `keys` independent G2 keys in one DKG run, so the cost in
+    /// message rounds does not grow with the number of keys.
+    async fn run_dkg_g2(&self, keys: usize) -> anyhow::Result<Vec<(Vec<G2Projective>, Scalar)>>;
 
     /// Exchanges a `DkgPeerMsg::Module(Vec<u8>)` with all peers. All peers are
     /// required to be online and submit a response for this to return

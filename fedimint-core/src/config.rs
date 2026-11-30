@@ -810,8 +810,10 @@ pub enum DkgMessageG1 {
 #[derive(Debug, PartialEq, Eq, Clone, Encodable, Decodable)]
 pub enum DkgMessageG2 {
     Hash(sha256::Hash),
-    Commitment(Vec<G2Projective>),
-    Share(Scalar),
+    /// One polynomial commitment per generated key
+    Commitment(Vec<Vec<G2Projective>>),
+    /// One share per generated key
+    Share(Vec<Scalar>),
 }
 
 // TODO: Remove the Serde encoding as soon as the p2p layer drops it as
