@@ -800,18 +800,38 @@ pub enum P2PMessage {
     },
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Encodable, Decodable)]
+#[derive(PartialEq, Eq, Clone, Encodable, Decodable)]
 pub enum DkgMessageG1 {
     Hash(sha256::Hash),
     Commitment(Vec<G1Projective>),
     Share(Scalar),
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Encodable, Decodable)]
+impl Debug for DkgMessageG1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hash(hash) => f.debug_tuple("Hash").field(hash).finish(),
+            Self::Commitment(commitment) => f.debug_tuple("Commitment").field(commitment).finish(),
+            Self::Share(_) => f.write_str("Share(<redacted>)"),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Encodable, Decodable)]
 pub enum DkgMessageG2 {
     Hash(sha256::Hash),
     Commitment(Vec<G2Projective>),
     Share(Scalar),
+}
+
+impl Debug for DkgMessageG2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hash(hash) => f.debug_tuple("Hash").field(hash).finish(),
+            Self::Commitment(commitment) => f.debug_tuple("Commitment").field(commitment).finish(),
+            Self::Share(_) => f.write_str("Share(<redacted>)"),
+        }
+    }
 }
 
 // TODO: Remove the Serde encoding as soon as the p2p layer drops it as
