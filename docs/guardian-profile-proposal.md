@@ -6,17 +6,8 @@ changes to the client config.
 
 Add an optional `profile` object to the JSON payload of
 [`GuardianMetadata`](../fedimint-core/src/net/guardian_metadata.rs). It maps
-string keys to string values. For example, this would sit alongside
-`api_urls`, `pkarr_id_z32`, and `timestamp_secs` in the signed `content`:
-
-```json
-{
-  "profile": {
-    "domain": "guardian.example",
-    "avatar_url": "https://guardian.example/avatar.png"
-  }
-}
-```
+string keys to string values. The profile sits alongside `api_urls`,
+`pkarr_id_z32`, and `timestamp_secs` in the signed `content`.
 
 Each guardian supplies its map locally and publishes it through the existing
 signed metadata path. In the existing signing request, omitting `profile` leaves
@@ -30,9 +21,8 @@ don't use. Older clients ignore the additional JSON field and still verify the
 original signed bytes. There is no new endpoint or change to the signature
 format.
 
-A signature attributes the claim to a guardian; it does not verify ownership of
-a domain, handle, or avatar. Treat the strings as untrusted display data, never
-as inputs to routing or trust decisions. UI, external verification, and fetching
-profile URLs are outside this proposal.
+A signature attributes profile data to a guardian; it does not verify the
+claims. Treat profile data as untrusted display data, not as input to routing or
+trust decisions. Clients should not automatically resolve or fetch profile values.
 
 [#3124]: https://github.com/fedimint/fedimint/issues/3124
