@@ -41,6 +41,30 @@ fn test_safe_url() {
             "SafeUrl(fedimint://REDACTEDUSER@1.2.3.4:1000/foo)",
             "fedimint://1.2.3.4:1000/foo",
         ),
+        (
+            "http://[::1]:80/foo",
+            "http://[::1]/foo",
+            "SafeUrl(http://[::1]/foo)",
+            "http://[::1]/foo",
+        ),
+        (
+            "http://[::1]:81/foo",
+            "http://[::1]:81/foo",
+            "SafeUrl(http://[::1]:81/foo)",
+            "http://[::1]:81/foo",
+        ),
+        (
+            "fedimint://[2001:db8::1]:1000/foo",
+            "fedimint://[2001:db8::1]:1000/foo",
+            "SafeUrl(fedimint://[2001:db8::1]:1000/foo)",
+            "fedimint://[2001:db8::1]:1000/foo",
+        ),
+        (
+            "fedimint://foo:bar@[::1]:1000/foo",
+            "fedimint://REDACTEDUSER:REDACTEDPASS@[::1]:1000/foo",
+            "SafeUrl(fedimint://REDACTEDUSER:REDACTEDPASS@[::1]:1000/foo)",
+            "fedimint://[::1]:1000/foo",
+        ),
     ];
 
     for (url_str, safe_display_expected, safe_debug_expected, without_auth_expected) in test_cases {
@@ -64,6 +88,9 @@ fn test_safe_url() {
             without_auth_expected,
             "Without auth implementation out of spec"
         );
+
+        let reparsed = SafeUrl::parse(&safe_display).expect("formatted SafeUrl must be valid URL");
+        assert_eq!(format!("{reparsed}"), safe_display);
     }
 
     // Exercise `From`-trait via `Into`
