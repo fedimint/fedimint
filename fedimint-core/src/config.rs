@@ -7,13 +7,14 @@ use std::str::FromStr;
 use bitcoin::hashes::sha256::HashEngine;
 use bitcoin::hashes::{Hash as BitcoinHash, hex, sha256};
 use bls12_381::Scalar;
+use fedimint_core::ModuleDecoderRegistry;
 use fedimint_core::core::{ModuleInstanceId, ModuleKind};
 use fedimint_core::encoding::{DynRawFallback, Encodable};
 use fedimint_core::module::registry::ModuleRegistry;
 use fedimint_core::util::SafeUrl;
-use fedimint_core::{ModuleDecoderRegistry, format_hex};
 use fedimint_logging::LOG_CORE;
 use hex::FromHex;
+use hex_conservative::DisplayHex;
 use secp256k1::PublicKey;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -353,13 +354,13 @@ pub struct FederationIdPrefix([u8; 4]);
 
 impl Display for FederationIdPrefix {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        format_hex(&self.0, f)
+        Display::fmt(&self.0.as_hex(), f)
     }
 }
 
 impl Display for FederationId {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        format_hex(&self.0.to_byte_array(), f)
+        Display::fmt(&self.0.to_byte_array().as_hex(), f)
     }
 }
 
@@ -800,17 +801,24 @@ pub enum P2PMessage {
     },
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Encodable, Decodable)]
+#[derive(PartialEq, Eq, Clone, Encodable, Decodable)]
 pub enum DkgMessageG1 {
     Hash(sha256::Hash),
     Commitment(Vec<G1Projective>),
     Share(Scalar),
 }
 
-/// Messages of the G2 DKG, which generates a batch of independent keys in a
-/// single run. The payloads hold one entry per key, in the same order for all
-/// peers.
-#[derive(Debug, PartialEq, Eq, Clone, Encodable, Decodable)]
+impl Debug for DkgMessageG1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hash(hash) => f.debug_tuple("Hash").field(hash).finish(),
+            Self::Commitment(commitment) => f.debug_tuple("Commitment").field(commitment).finish(),
+            Self::Share(_) => f.write_str("Share(<redacted>)"),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Encodable, Decodable)]
 pub enum DkgMessageG2 {
     /// Hash of the `Commitment` payload that will follow
     Hash(sha256::Hash),
@@ -818,6 +826,16 @@ pub enum DkgMessageG2 {
     Commitment(Vec<Vec<G2Projective>>),
     /// One share per key for the receiving peer
     Share(Vec<Scalar>),
+}
+
+impl Debug for DkgMessageG2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hash(hash) => f.debug_tuple("Hash").field(hash).finish(),
+            Self::Commitment(commitment) => f.debug_tuple("Commitment").field(commitment).finish(),
+            Self::Share(_) => f.write_str("Share(<redacted>)"),
+        }
+    }
 }
 
 // TODO: Remove the Serde encoding as soon as the p2p layer drops it as

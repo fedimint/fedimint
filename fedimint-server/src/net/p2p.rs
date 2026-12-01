@@ -23,8 +23,8 @@ use fedimint_logging::{LOG_CONSENSUS, LOG_NET_PEER};
 use fedimint_server_core::dashboard_ui::P2PConnectionStatus;
 use futures::future::select_all;
 use futures::{FutureExt, StreamExt};
-use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until};
+use tokio::sync::{Notify, watch};
+use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::metrics::{PEER_CONNECT_COUNT, PEER_DISCONNECT_COUNT, PEER_MESSAGES_COUNT};
@@ -254,11 +254,12 @@ struct P2PConnectionSMCommon<M> {
     connector: DynP2PConnector<M>,
     incoming_connections: Receiver<DynP2PConnection<M>>,
     status_sender: watch::Sender<P2PConnectionState>,
-    /// Drop a connection once it exceeds this age so it is re-established;
-    /// disabled if `None`.
+    /// Request connection retirement after this age so it is re-established.
+    ///
+    /// The send loop checks the deadline between sends; disabled if `None`.
     max_connection_age: Option<Duration>,
-    /// Point in time at which the current connection exceeds the maximum
-    /// age; set whenever a new connection is established.
+    /// Deadline after which the send loop requests max-age retirement; set when
+    /// a new connection is established.
     connection_deadline: Option<Instant>,
 }
 
@@ -274,6 +275,17 @@ enum P2PConnectionSMState<M> {
 /// re-published while a connection stays up.
 const METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How long a halted send half waits for a frame that is already being read.
+/// A peer that stalls part way through a frame must not hold the state machine
+/// forever, so the wait is bounded. The same grace was proposed for both halves
+/// in #9121.
+const RECEIVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound for sending a single message. P2P messages are small compared
+/// to what a live connection moves in this time, so a send that takes longer
+/// means the peer no longer reads the connection.
+const SEND_TIMEOUT: Duration = Duration::from_mins(1);
+
 /// Why the send half of the connection stopped.
 enum SendHalt<M> {
     /// The state machine is shutting down.
@@ -284,6 +296,13 @@ enum SendHalt<M> {
     Replaced(DynP2PConnection<M>),
     /// The connection exceeded the maximum age and should be re-established.
     MaxAge,
+}
+
+enum ReceiveHalt {
+    /// The connection failed and should be re-established.
+    Failed(anyhow::Error),
+    /// The send half halted and the receive half stopped between frames.
+    Stopped,
 }
 
 impl<M: Send + 'static> P2PConnectionStateMachine<M> {
@@ -325,20 +344,27 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
         connection: DynP2PConnection<M>,
         mut status_updates: Option<DynConnectionStatusUpdates>,
     ) -> Option<P2PConnectionSMState<M>> {
-        // The send and receive halves are driven as two long-lived futures that
-        // are never cancelled part-way through a message. Multiplexing a single
-        // send and a single receive in one `select!` meant that a send parked on
-        // transport flow control could no longer poll `receive`, so two peers
-        // that both started writing a message larger than the transport window
-        // deadlocked permanently and silently.
+        // The send and receive halves are driven as two long-lived futures during
+        // ordinary operation. Multiplexing a single send and a single receive in
+        // one `select!` meant that a send parked on transport flow control could
+        // no longer poll `receive`, so two peers that both started writing a
+        // message larger than the transport window deadlocked permanently and
+        // silently.
         //
         // Interleaving reads inside the parked send is *not* sufficient: it just
         // turns a write/write deadlock into a read/read one. The halves have to
         // be genuinely concurrent.
         //
-        // Replacement connections and the max-age deadline are observed inside
-        // the send half, between messages, so they can never cancel a send that
-        // is already in flight.
+        // The send half checks for replacement and max-age retirement between
+        // messages, so neither event cancels an active non-cancel-safe send.
+        // A pending send defers retirement until it completes, fails, or exceeds
+        // SEND_TIMEOUT; a send timeout fails the connection.
+        //
+        // When the send half halts, allow the receive half up to
+        // RECEIVE_DRAIN_TIMEOUT to finish its current frame and stop between
+        // frames. Shutdown skips this grace. A timeout or connection failure can
+        // still discard in-flight traffic; this is not a delivery guarantee.
+        // See `SPEC-guardian-p2p-delivery`.
         let send_loop = Self::send_loop(
             &connection,
             &self.outgoing_receiver,
@@ -347,9 +373,12 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
             &self.our_id_str,
             &self.peer_id_str,
         );
+        let stop_receiving = Notify::new();
+
         let receive_loop = Self::receive_loop(
             &connection,
             &self.incoming_sender,
+            &stop_receiving,
             &self.our_id_str,
             &self.peer_id_str,
         );
@@ -359,6 +388,17 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
         loop {
             tokio::select! {
                 halt = &mut send_loop => {
+                    // A frame may be part way through `read_to_end`, which is not
+                    // cancel-safe, so give the receive half bounded time to stop
+                    // between frames rather than dropping it immediately.
+                    // Shutdown skips the grace: nothing reads the incoming queue
+                    // after it.
+                    if !matches!(halt, SendHalt::Shutdown) {
+                        stop_receiving.notify_one();
+
+                        let _ = timeout(RECEIVE_DRAIN_TIMEOUT, &mut receive_loop).await;
+                    }
+
                     return match halt {
                         SendHalt::Shutdown => None,
                         SendHalt::Failed(e) => Some(self.disconnect(e)),
@@ -375,8 +415,11 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
                         }
                     };
                 },
-                e = &mut receive_loop => {
-                    return Some(self.disconnect(e));
+                halt = &mut receive_loop => {
+                    return Some(self.disconnect(match halt {
+                        ReceiveHalt::Failed(e) => e,
+                        ReceiveHalt::Stopped => anyhow!("Receive half stopped unprompted"),
+                    }));
                 },
                 Some(()) = async {
                     match status_updates.as_mut() {
@@ -397,12 +440,14 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
         }
     }
 
-    /// Drains the outgoing queue onto the connection. Replacement connections
-    /// and the max-age deadline are observed here, between sends, so they can
-    /// never cancel the non-cancel-safe `send` and silently drop a message
-    /// that the DKG would not resend. Only a failure of the connection itself
-    /// can still lose the message in flight; the networking layer is
-    /// unreliable by design.
+    /// Drains the outgoing queue onto the connection.
+    ///
+    /// Checks for replacement and max-age retirement between sends, so neither
+    /// event cancels an active non-cancel-safe `send`. Each send has a
+    /// [`SEND_TIMEOUT`] limit; exceeding it fails the connection and can lose
+    /// the message in flight. This loop does not acknowledge delivery or
+    /// recover messages after reconnecting. See
+    /// `SPEC-guardian-p2p-delivery`.
     async fn send_loop(
         connection: &DynP2PConnection<M>,
         outgoing_receiver: &Receiver<M>,
@@ -435,24 +480,43 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
                 .with_label_values(&[our_id_str, peer_id_str, "outgoing"])
                 .inc();
 
-            if let Err(e) = connection.send(message).await {
-                return SendHalt::Failed(e);
+            // A peer that stops reading this connection, for example because
+            // it moved to a newer connection to us, parks the send for good
+            // while keepalives hold the connection open. Bound it, so the link
+            // is re-established instead of looking connected while every
+            // further message is dropped.
+            match timeout(SEND_TIMEOUT, connection.send(message)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return SendHalt::Failed(e),
+                Err(_) => {
+                    return SendHalt::Failed(anyhow!(
+                        "Sending a message did not complete within {SEND_TIMEOUT:?}"
+                    ));
+                }
             }
         }
     }
 
-    /// Drains the connection into the incoming queue. Only returns when the
-    /// connection fails.
+    /// Drains the connection into the incoming queue until the connection fails
+    /// or the send half requests a stop between frames.
     async fn receive_loop(
         connection: &DynP2PConnection<M>,
         incoming_sender: &Sender<M>,
+        stop: &Notify,
         our_id_str: &str,
         peer_id_str: &str,
-    ) -> anyhow::Error {
+    ) -> ReceiveHalt {
         loop {
-            let mut frame = match connection.receive().await {
-                Ok(frame) => frame,
-                Err(e) => return e,
+            // `receive` is cancel-safe, `read_to_end` below is not, so this is
+            // the point at which we honor the stop request. The caller can still
+            // cancel this loop on drain timeout or shutdown.
+            let mut frame = tokio::select! {
+                biased;
+                () = stop.notified() => return ReceiveHalt::Stopped,
+                frame = connection.receive() => match frame {
+                    Ok(frame) => frame,
+                    Err(e) => return ReceiveHalt::Failed(e),
+                },
             };
 
             match frame.read_to_end().await {
@@ -465,7 +529,7 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
                         debug!(target: LOG_NET_PEER, "Incoming message channel is full");
                     }
                 }
-                Err(e) => return e,
+                Err(e) => return ReceiveHalt::Failed(e),
             }
         }
     }

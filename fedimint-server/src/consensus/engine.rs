@@ -51,6 +51,7 @@ use crate::consensus::db::{
     SignedSessionOutcomeKey, SignedSessionOutcomePrefix,
 };
 use crate::consensus::debug::{DebugConsensusItem, DebugConsensusItemCompact};
+use crate::consensus::peer_availability::PeerActivity;
 use crate::consensus::transaction::{TxProcessingMode, process_transaction_with_dbtx};
 use crate::metrics::{
     CONSENSUS_ITEM_PROCESSING_DURATION_SECONDS,
@@ -68,6 +69,35 @@ const DB_CHECKPOINTS_DIR: &str = "db_checkpoints";
 /// than a couple of these means something is wrong beyond a stale snapshot.
 const MAX_ITEM_PROCESSING_ATTEMPTS: usize = 10;
 
+/// How an admin scheduled a shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownRequest {
+    /// `shutdown` for a given session.
+    AtSession,
+    /// `shutdown_after_current_session`.
+    AfterCurrentSession,
+}
+
+/// A shutdown scheduled through the admin API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduledShutdown {
+    /// Consensus shuts down at the first session boundary at or after the
+    /// completion of this session.
+    pub session: u64,
+    pub request: ShutdownRequest,
+}
+
+/// Why the consensus loop returned without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsensusStop {
+    /// The task group is shutting down; the current session may be
+    /// unfinished.
+    TaskShutdown,
+    /// A scheduled shutdown took effect after its session completed, so this
+    /// guardian holds no units of an unfinished session.
+    ScheduledShutdown(ShutdownRequest),
+}
+
 /// Runs the main server consensus loop
 pub struct ConsensusEngine {
     pub modules: ServerModuleRegistry,
@@ -75,14 +105,19 @@ pub struct ConsensusEngine {
     pub federation_api: DynGlobalApi,
     pub cfg: ServerConfig,
     pub submission_receiver: Receiver<ConsensusItem>,
-    pub shutdown_receiver: watch::Receiver<Option<u64>>,
+    pub shutdown_receiver: watch::Receiver<Option<ScheduledShutdown>>,
     pub connections: DynP2PConnections<P2PMessage>,
     pub ci_status_senders: BTreeMap<PeerId, watch::Sender<Option<u64>>>,
     pub ord_latency_sender: watch::Sender<Option<Duration>>,
+    /// Notified whenever consensus accepts an item.
+    pub accepted_item_sender: watch::Sender<()>,
+    /// Notified whenever consensus completes a session.
+    pub completed_session_sender: watch::Sender<super::session_cache::CompletedSession>,
     pub task_group: TaskGroup,
     pub data_dir: PathBuf,
     pub db_checkpoint_retention: u64,
     pub session_timeout: Duration,
+    pub peer_activity: Arc<std::sync::Mutex<PeerActivity>>,
 }
 
 impl ConsensusEngine {
@@ -95,7 +130,7 @@ impl ConsensusEngine {
     }
 
     #[instrument(target = LOG_CONSENSUS, name = "run", skip_all, fields(id=%self.cfg.local.identity))]
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(self) -> anyhow::Result<ConsensusStop> {
         if self.num_peers().total() == 1 {
             self.run_single_guardian(self.task_group.make_handle())
                 .await
@@ -104,7 +139,10 @@ impl ConsensusEngine {
         }
     }
 
-    pub async fn run_single_guardian(&self, task_handle: TaskHandle) -> anyhow::Result<()> {
+    pub async fn run_single_guardian(
+        &self,
+        task_handle: TaskHandle,
+    ) -> anyhow::Result<ConsensusStop> {
         assert_eq!(self.num_peers(), NumPeers::from(1));
 
         self.initialize_checkpoint_directory(self.get_finished_session_count().await)?;
@@ -154,17 +192,18 @@ impl ConsensusEngine {
 
             info!(target: LOG_CONSENSUS, "Session {session_index} completed");
 
-            if Some(session_index) == self.shutdown_receiver.borrow().to_owned() {
-                break;
+            let due = due_shutdown(*self.shutdown_receiver.borrow(), session_index);
+            if let Some(request) = due {
+                return Ok(ConsensusStop::ScheduledShutdown(request));
             }
         }
 
         info!(target: LOG_CONSENSUS, "Consensus task shut down");
 
-        Ok(())
+        Ok(ConsensusStop::TaskShutdown)
     }
 
-    pub async fn run_consensus(&self, task_handle: TaskHandle) -> anyhow::Result<()> {
+    pub async fn run_consensus(&self, task_handle: TaskHandle) -> anyhow::Result<ConsensusStop> {
         // We need four peers to run the atomic broadcast
         assert!(self.num_peers().total() >= 4);
 
@@ -197,23 +236,24 @@ impl ConsensusEngine {
             .context("Consensus session timed out, exiting...")?;
 
             if session.is_none() {
-                return Ok(());
+                return Ok(ConsensusStop::TaskShutdown);
             }
 
             info!(target: LOG_CONSENSUS, ?session_index, "Completed consensus session");
 
-            if Some(session_index) == self.shutdown_receiver.borrow().to_owned() {
+            let due = due_shutdown(*self.shutdown_receiver.borrow(), session_index);
+            if let Some(request) = due {
                 info!(target: LOG_CONSENSUS, "Initiating shutdown, waiting for peers to complete the session...");
 
                 sleep(Duration::from_mins(1)).await;
 
-                break;
+                return Ok(ConsensusStop::ScheduledShutdown(request));
             }
         }
 
         info!(target: LOG_CONSENSUS, "Consensus task shut down");
 
-        Ok(())
+        Ok(ConsensusStop::TaskShutdown)
     }
 
     pub async fn run_session(
@@ -250,7 +290,7 @@ impl ConsensusEngine {
             // In a test environment all peers are started in lockstep, so we
             // add jitter to the unit creation delay to break it; in production
             // the peers' timing drifts naturally.
-            let jitter = if is_running_in_test_env() {
+            let jitter = if is_running_in_test_env!() {
                 rand::thread_rng().gen_range(0.5..=1.5)
             } else {
                 1.0
@@ -309,8 +349,10 @@ impl ConsensusEngine {
                 ),
                 Network::new(
                     connections.clone(),
+                    self.peer_activity.clone(),
                     signed_outcomes_sender,
                     signatures_sender,
+                    self.decoders(),
                     self.db.clone(),
                 ),
                 Keychain::new(&self.cfg),
@@ -342,8 +384,9 @@ impl ConsensusEngine {
 
         // We can terminate the session instead of waiting for other peers to complete
         // it since they can always download the signed session outcome from us
-        terminator_sender.send(()).ok();
-        aleph_handle.await.ok();
+        // Preserve best-effort shutdown, but always wait before removing the backup.
+        let _ = terminator_sender.send(());
+        let _ = aleph_handle.await;
 
         // This method removes the backup of the current session from the database
         // and therefore has to be called after we have waited for the session to
@@ -432,7 +475,7 @@ impl ConsensusEngine {
                                     if let Ok(()) = self.process_consensus_item(
                                         session_index,
                                         item_index,
-                                        item.clone(),
+                                        item,
                                         ordered_unit.creator
                                     ).await {
                                         item_index += 1;
@@ -794,6 +837,12 @@ impl ConsensusEngine {
             panic!("We tried to overwrite a signed session outcome");
         }
 
+        super::session_cache::publish_on_commit(
+            &mut dbtx,
+            self.completed_session_sender.clone(),
+            session_index,
+            &signed_session_outcome,
+        );
         dbtx.commit_tx_result()
             .await
             .expect("This is the only place where we write to this key");
@@ -996,7 +1045,7 @@ impl ConsensusEngine {
         }
 
         if let Err(err) = self
-            .process_consensus_item_with_db_transaction(&mut dbtx.to_ref_nc(), item.clone(), peer)
+            .process_consensus_item_with_db_transaction(&mut dbtx.to_ref_nc(), item, peer)
             .await
         {
             // Rejected items are very common, so only trace level
@@ -1068,6 +1117,8 @@ impl ConsensusEngine {
 
         dbtx.commit_tx_result().await?;
 
+        self.accepted_item_sender.send_replace(());
+
         // Counted here rather than in the caller so that only an attempt that actually
         // committed is counted: the replay and rejection paths above return early, and
         // a failed attempt loops back around to a fresh transaction.
@@ -1081,7 +1132,7 @@ impl ConsensusEngine {
     async fn process_consensus_item_with_db_transaction(
         &self,
         dbtx: &mut DatabaseTransaction<'_>,
-        consensus_item: ConsensusItem,
+        consensus_item: &ConsensusItem,
         peer_id: PeerId,
     ) -> anyhow::Result<()> {
         // We rely on decoding rejecting any unknown module instance ids to avoid
@@ -1096,7 +1147,7 @@ impl ConsensusEngine {
 
                 self.modules
                     .get_expect(instance_id)
-                    .process_consensus_item(module_dbtx, &module_item, peer_id)
+                    .process_consensus_item(module_dbtx, module_item, peer_id)
                     .await
             }
             ConsensusItem::Transaction(transaction) => {
@@ -1123,7 +1174,7 @@ impl ConsensusEngine {
                 process_transaction_with_dbtx(
                     self.modules.clone(),
                     dbtx,
-                    &transaction,
+                    transaction,
                     self.cfg.consensus.version,
                     TxProcessingMode::Consensus,
                 )
@@ -1195,6 +1246,19 @@ impl ConsensusEngine {
     }
 }
 
+/// The request of a shutdown that takes effect now that `completed_session`
+/// has completed: at the first session boundary at or after the scheduled
+/// session, so a schedule that arrives after its session completed still
+/// stops at the next boundary rather than never.
+fn due_shutdown(
+    scheduled: Option<ScheduledShutdown>,
+    completed_session: u64,
+) -> Option<ShutdownRequest> {
+    scheduled
+        .filter(|scheduled| scheduled.session <= completed_session)
+        .map(|scheduled| scheduled.request)
+}
+
 pub async fn get_finished_session_count_static(dbtx: &mut DatabaseTransaction<'_>) -> u64 {
     dbtx.find_by_prefix_sorted_descending(&SignedSessionOutcomePrefix)
         .await
@@ -1202,3 +1266,6 @@ pub async fn get_finished_session_count_static(dbtx: &mut DatabaseTransaction<'_
         .await
         .map_or(0, |entry| (entry.0.0) + 1)
 }
+
+#[cfg(test)]
+mod tests;

@@ -51,7 +51,9 @@ use fedimint_client_module::transaction::{
     TransactionBuilder, max_affordable_send_amount,
 };
 use fedimint_client_module::{DynGlobalClientContext, sm_enum_variant_translation};
-use fedimint_core::core::{Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
+use fedimint_core::core::{
+    Account, Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId,
+};
 use fedimint_core::db::{
     Committable, Database, DatabaseError, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped,
 };
@@ -72,6 +74,7 @@ use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_logging::LOG_CLIENT_MODULE_WALLET;
 pub use fedimint_wallet_common as common;
 use fedimint_wallet_common::config::{FeeConsensus, WalletClientConfig};
+use fedimint_wallet_common::endpoint_constants::RECOVERY_SLICE_SIZE;
 use fedimint_wallet_common::tweakable::Tweakable;
 pub use fedimint_wallet_common::*;
 use futures::{Stream, StreamExt, TryStreamExt as _};
@@ -91,8 +94,9 @@ use crate::client_db::{
 };
 use crate::deposit::DepositStateMachine;
 pub use crate::error::{
-    ConsensusVersionVotingError, DepositAddressError, MaxWithdrawableAmountError, PegInError,
-    PegOutError, SubscribeDepositError, SubscribeWithdrawError, WithdrawFeesError,
+    ConsensusVersionVotingError, DepositAddressError, DepositProgressError,
+    MaxWithdrawableAmountError, PegInError, PegOutError, SubscribeDepositError,
+    SubscribeWithdrawError, WithdrawFeesError,
 };
 use crate::withdraw::{CreatedWithdrawState, WithdrawStateMachine, WithdrawStates};
 
@@ -114,6 +118,20 @@ pub enum DepositStateV1 {
     Confirmed(BitcoinTransactionData),
     Claimed(BitcoinTransactionData),
     Failed(String),
+}
+
+/// How far an unclaimed deposit is from being claimable, as reported by
+/// [`WalletClientModule::deposit_progress`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DepositProgress {
+    pub outpoint: bitcoin::OutPoint,
+    pub value: bitcoin::Amount,
+    /// Zero while unmined. Reaches `required` exactly when the deposit can be
+    /// claimed and stays there.
+    pub confirmations: u64,
+    /// Confirmations at which the deposit becomes claimable. A deposit that
+    /// does not cover the peg-in fee is never claimed.
+    pub required: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
@@ -202,8 +220,6 @@ where
 // TODO: should probably move to DB
 pub struct WalletClientInit(pub Option<DynBitcoindRpc>);
 
-const SLICE_SIZE: u64 = 1000;
-
 impl WalletClientInit {
     pub fn new(rpc: DynBitcoindRpc) -> Self {
         Self(Some(rpc))
@@ -223,8 +239,8 @@ impl WalletClientInit {
 
         state.refill_pending_pool_up_to(&data, TweakIdx(FEDERATION_RECOVER_MAX_GAP));
 
-        for start in (0..total_items).step_by(SLICE_SIZE as usize) {
-            let end = std::cmp::min(start + SLICE_SIZE, total_items);
+        for start in (0..total_items).step_by(RECOVERY_SLICE_SIZE as usize) {
+            let end = std::cmp::min(start + RECOVERY_SLICE_SIZE, total_items);
 
             let items = args.module_api().fetch_recovery_slice(start, end).await;
 
@@ -242,40 +258,87 @@ impl WalletClientInit {
             });
         }
 
-        let mut dbtx = args.db().begin_transaction().await;
+        let entries = (0..state.new_start_idx().0)
+            .map(|tweak_idx| {
+                let operation_id = data.derive_peg_in_script(TweakIdx(tweak_idx)).3;
 
-        for tweak_idx in 0..state.new_start_idx().0 {
-            let operation_id = data.derive_peg_in_script(TweakIdx(tweak_idx)).3;
+                let claimed = state
+                    .claimed_outpoints
+                    .get(&TweakIdx(tweak_idx))
+                    .cloned()
+                    .unwrap_or_default();
 
-            let claimed = state
-                .claimed_outpoints
-                .get(&TweakIdx(tweak_idx))
-                .cloned()
-                .unwrap_or_default();
+                (
+                    TweakIdx(tweak_idx),
+                    PegInTweakIndexData {
+                        operation_id,
+                        creation_time: fedimint_core::time::now(),
+                        last_check_time: None,
+                        next_check_time: Some(fedimint_core::time::now()),
+                        claimed,
+                    },
+                )
+            })
+            .collect();
 
-            dbtx.insert_new_entry(
-                &PegInTweakIndexKey(TweakIdx(tweak_idx)),
-                &PegInTweakIndexData {
-                    operation_id,
-                    creation_time: fedimint_core::time::now(),
-                    last_check_time: None,
-                    next_check_time: Some(fedimint_core::time::now()),
-                    claimed,
-                },
-            )
-            .await;
-        }
-
-        dbtx.insert_new_entry(&NextPegInTweakIndexKey, &state.new_start_idx())
-            .await;
-
-        dbtx.commit_tx().await;
+        store_recovered_peg_in_indexes(args.db(), entries, state.new_start_idx()).await;
 
         // The wallet only discovers which on-chain outputs belonged to the
         // client during recovery; their value isn't known until the deposits
         // are later claimed, so no amount is reported here.
         None
     }
+}
+
+/// Whether an earlier recovery run already committed its results.
+///
+/// The marker is the same one the history-based recovery stores through
+/// `store_finalized`. Older slices recoveries wrote no marker, but both
+/// recovery paths commit the next tweak index atomically with the recovered
+/// entries.
+///
+/// This is only a completion check during pending recovery: ordinary deposit
+/// address allocation also writes the cursor, but requires an initialized
+/// wallet. The wallet is unusable until recovery finishes.
+async fn recovery_already_finalized(db: &Database) -> bool {
+    let mut dbtx = db.begin_transaction_nc().await;
+    dbtx.get_value(&RecoveryFinalizedKey).await == Some(true)
+        || dbtx.get_value(&NextPegInTweakIndexKey).await.is_some()
+}
+
+/// Writes what a recovery run found together with the marker saying it
+/// finished, in one transaction, and reports whether it wrote anything.
+///
+/// Returns false without writing when a previous run already finalized.
+/// That case is reachable because the client only records a module's
+/// recovery as done after `recover()` returns, so a crash in between
+/// reruns this with the keys already present, and `insert_new_entry`
+/// panics on an existing key, on that open and every open after it.
+async fn store_recovered_peg_in_indexes(
+    db: &Database,
+    entries: Vec<(TweakIdx, PegInTweakIndexData)>,
+    new_start_idx: TweakIdx,
+) -> bool {
+    let mut dbtx = db.begin_transaction().await;
+
+    if dbtx.get_value(&RecoveryFinalizedKey).await == Some(true)
+        || dbtx.get_value(&NextPegInTweakIndexKey).await.is_some()
+    {
+        return false;
+    }
+
+    for (tweak_idx, entry) in entries {
+        dbtx.insert_new_entry(&PegInTweakIndexKey(tweak_idx), &entry)
+            .await;
+    }
+
+    dbtx.insert_new_entry(&NextPegInTweakIndexKey, &new_start_idx)
+        .await;
+    dbtx.insert_entry(&RecoveryFinalizedKey, &true).await;
+
+    dbtx.commit_tx().await;
+
+    true
 }
 
 impl ModuleInit for WalletClientInit {
@@ -431,6 +494,18 @@ impl ClientModuleInit for WalletClientInit {
         args: &ClientModuleRecoverArgs<Self>,
         snapshot: Option<&<Self::Module as ClientModule>::Backup>,
     ) -> Result<Option<fedimint_core::Amount>, ClientModuleError> {
+        // The client records completion only after this method returns. A prior
+        // run may have committed wallet data before being interrupted. Check
+        // before resuming history recovery or making any federation requests,
+        // including for older slices recoveries that did not write a marker.
+        if recovery_already_finalized(args.db()).await {
+            debug!(
+                target: LOG_CLIENT_MODULE_WALLET,
+                "Wallet recovery already finalized by an earlier run, nothing to redo"
+            );
+            return Ok(None);
+        }
+
         // Check if V1 (session-based) recovery state exists (resuming interrupted
         // recovery)
         if args
@@ -855,6 +930,11 @@ impl WalletClientModule {
         self.cfg().finality_delay
     }
 
+    /// Confirmations a deposit needs before this client can claim it.
+    pub fn required_confirmations(&self) -> u64 {
+        pegin_monitor::required_confirmations(self.cfg().finality_delay)
+    }
+
     pub fn get_fee_consensus(&self) -> FeeConsensus {
         self.cfg().fee_consensus
     }
@@ -934,6 +1014,7 @@ impl WalletClientModule {
                     output_amount: Amounts::new_bitcoin(amount),
                     input_fee: Amounts::ZERO,
                     output_fee: Amounts::new_bitcoin(self.cfg().fee_consensus.peg_out_abs),
+                    account: Account::Primary,
                 },
             )
             .await
@@ -1208,6 +1289,7 @@ impl WalletClientModule {
                             .manual_operation_start_dbtx(
                                 dbtx,
                                 deposit_address.operation_id,
+                                Account::Primary,
                                 WalletCommonInit::KIND.as_str(),
                                 WalletOperationMeta {
                                     variant: WalletOperationMetaVariant::Deposit {
@@ -1327,6 +1409,7 @@ impl WalletClientModule {
                             .manual_operation_start_dbtx(
                                 dbtx,
                                 deposit_address.operation_id,
+                                Account::Primary,
                                 WalletCommonInit::KIND.as_str(),
                                 WalletOperationMeta {
                                     variant: WalletOperationMetaVariant::Deposit {
@@ -1621,6 +1704,29 @@ impl WalletClientModule {
         }}))
     }
 
+    /// The progress of every output the bitcoin backend reports paying the
+    /// address of this deposit operation that this client has no claim record
+    /// for, re-read from the backend and the federation on each call, so poll
+    /// it sparingly. An entry with no confirmations is not proof that its
+    /// transaction is in a mempool, and a reorged or replaced deposit stays
+    /// listed for as long as the backend keeps reporting it.
+    ///
+    /// Only for display: claiming stays with the peg-in monitor.
+    pub async fn deposit_progress(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<Vec<DepositProgress>, DepositProgressError> {
+        let tweak_idx = self.find_tweak_idx_by_operation_id(operation_id).await?;
+        pegin_monitor::deposit_progress(
+            &self.data,
+            tweak_idx,
+            &self.rpc,
+            &self.module_api,
+            &self.db,
+        )
+        .await
+    }
+
     pub async fn list_peg_in_tweak_idxes(&self) -> BTreeMap<TweakIdx, PegInTweakIndexData> {
         self.client_ctx
             .module_db()
@@ -1872,13 +1978,13 @@ impl WalletClientModule {
 
             let withdraw_output =
                 self.create_withdraw_output(operation_id, address.clone(), amount, fee);
-            let tx_builder = TransactionBuilder::new()
+            let tx_builder = TransactionBuilder::new(Account::Primary)
                 .with_outputs(self.client_ctx.make_client_outputs(withdraw_output));
 
             let extra_meta =
                 serde_json::to_value(extra_meta).expect("Failed to serialize extra meta");
             self.client_ctx
-                .finalize_and_submit_transaction(
+                .finalize_and_submit_transaction_with_events(
                     operation_id,
                     WalletCommonInit::KIND.as_str(),
                     {
@@ -1894,23 +2000,13 @@ impl WalletClientModule {
                         }
                     },
                     tx_builder,
-                )
-                .await?;
-
-            let mut dbtx = self.client_ctx.module_db().begin_transaction().await;
-
-            self.client_ctx
-                .log_event(
-                    &mut dbtx,
-                    SendPaymentEvent {
+                    vec![self.client_ctx.make_event(SendPaymentEvent {
                         operation_id,
                         amount: amount + fee.amount(),
                         fee: fee.amount(),
-                    },
+                    })],
                 )
-                .await;
-
-            dbtx.commit_tx().await;
+                .await?;
 
             Ok(operation_id)
         }
@@ -1932,7 +2028,7 @@ impl WalletClientModule {
         let operation_id = OperationId(thread_rng().r#gen());
 
         let withdraw_output = self.create_rbf_withdraw_output(operation_id, &rbf);
-        let tx_builder = TransactionBuilder::new()
+        let tx_builder = TransactionBuilder::new(Account::Primary)
             .with_outputs(self.client_ctx.make_client_outputs(withdraw_output));
 
         let extra_meta = serde_json::to_value(extra_meta).expect("Failed to serialize extra meta");
@@ -2060,7 +2156,7 @@ async fn poll_supports_safe_deposit_version(db: Database, module_api: DynModuleA
             break;
         }
 
-        if is_running_in_test_env() {
+        if is_running_in_test_env!() {
             // Even in tests we don't want to spam the federation with requests about it
             sleep(Duration::from_secs(10)).await;
         } else {

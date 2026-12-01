@@ -103,6 +103,7 @@
 //! | Prevented           | Prevented      | Prevented   |
 
 use std::any;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Debug};
@@ -315,8 +316,16 @@ where
 pub trait IDatabase: Debug + MaybeSend + MaybeSync + 'static {
     /// Start a database transaction
     async fn begin_transaction<'a>(&'a self) -> Box<dyn IDatabaseTransaction + 'a>;
-    /// Register (and wait) for `key` updates
-    async fn register(&self, key: &[u8]);
+    /// Register for `key` updates, returning a future that waits for an update.
+    ///
+    /// Await registration before taking the database snapshot used to check a
+    /// condition. Once registration completes, updates must be remembered even
+    /// before the returned future is polled. The future may wake spuriously;
+    /// register again before checking a fresh snapshot after each wake.
+    ///
+    /// The returned future borrows the database, not the key. Dropping it
+    /// cancels the wait.
+    async fn register<'a>(&'a self, key: &[u8]) -> BoxFuture<'a, ()>;
     /// Notify about `key` update (creation, modification, deletion)
     async fn notify(&self, key: &[u8]);
 
@@ -336,8 +345,8 @@ where
     async fn begin_transaction<'a>(&'a self) -> Box<dyn IDatabaseTransaction + 'a> {
         (**self).begin_transaction().await
     }
-    async fn register(&self, key: &[u8]) {
-        (**self).register(key).await;
+    async fn register<'a>(&'a self, key: &[u8]) -> BoxFuture<'a, ()> {
+        (**self).register(key).await
     }
     async fn notify(&self, key: &[u8]) {
         (**self).notify(key).await;
@@ -374,8 +383,8 @@ impl<RawDatabase: IRawDatabase + MaybeSend + 'static> IDatabase for BaseDatabase
             self.notifications.clone(),
         ))
     }
-    async fn register(&self, key: &[u8]) {
-        self.notifications.register(key).await;
+    async fn register<'a>(&'a self, key: &[u8]) -> BoxFuture<'a, ()> {
+        Box::pin(self.notifications.register(key))
     }
     async fn notify(&self, key: &[u8]) {
         self.notifications.notify(key);
@@ -640,7 +649,7 @@ impl Database {
         let key_bytes = key.to_bytes();
         loop {
             // register for notification
-            let notify = self.inner.register(&key_bytes);
+            let notify = self.inner.register(&key_bytes).await;
 
             // check for value in db
             let mut tx = self.inner.begin_transaction().await;
@@ -720,8 +729,8 @@ where
             prefix: self.prefix.clone(),
         })
     }
-    async fn register(&self, key: &[u8]) {
-        self.inner.register(&self.get_full_key(key)).await;
+    async fn register<'a>(&'a self, key: &[u8]) -> BoxFuture<'a, ()> {
+        self.inner.register(&self.get_full_key(key)).await
     }
 
     async fn notify(&self, key: &[u8]) {
@@ -770,7 +779,10 @@ impl<Inner> PrefixDatabaseTransaction<Inner> {
     }
 
     fn adapt_prefix_stream(stream: PrefixStream<'_>, prefix_len: usize) -> PrefixStream<'_> {
-        Box::pin(stream.map(move |(k, v)| (k[prefix_len..].to_owned(), v)))
+        Box::pin(stream.map(move |(mut k, v)| {
+            k.drain(..prefix_len);
+            (k, v)
+        }))
     }
 }
 
@@ -812,6 +824,20 @@ impl<Inner> IDatabaseTransactionOpsCore for PrefixDatabaseTransaction<Inner>
 where
     Inner: IDatabaseTransactionOpsCore,
 {
+    async fn raw_insert_bytes_no_previous(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> DatabaseResult<()> {
+        let key = self.get_full_key(key);
+        self.inner.raw_insert_bytes_no_previous(&key, value).await
+    }
+
+    async fn raw_remove_entry_no_previous(&mut self, key: &[u8]) -> DatabaseResult<()> {
+        let key = self.get_full_key(key);
+        self.inner.raw_remove_entry_no_previous(&key).await
+    }
+
     async fn raw_insert_bytes(
         &mut self,
         key: &[u8],
@@ -887,8 +913,24 @@ pub trait IDatabaseTransactionOpsCore: MaybeSend {
     /// Get key value
     async fn raw_get_bytes(&mut self, key: &[u8]) -> DatabaseResult<Option<Vec<u8>>>;
 
+    /// Insert without returning the previous bytes. Backends may avoid reading
+    /// them, but must retain the same write-conflict tracking.
+    async fn raw_insert_bytes_no_previous(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> DatabaseResult<()> {
+        self.raw_insert_bytes(key, value).await.map(|_| ())
+    }
+
     /// Remove entry by `key`
     async fn raw_remove_entry(&mut self, key: &[u8]) -> DatabaseResult<Option<Vec<u8>>>;
+
+    /// Remove without returning the previous bytes. Backends may avoid reading
+    /// them, but must retain the same write-conflict tracking.
+    async fn raw_remove_entry_no_previous(&mut self, key: &[u8]) -> DatabaseResult<()> {
+        self.raw_remove_entry(key).await.map(|_| ())
+    }
 
     /// Returns an stream of key-value pairs with keys that start with
     /// `key_prefix`, sorted by key.
@@ -914,6 +956,18 @@ impl<T> IDatabaseTransactionOpsCore for Box<T>
 where
     T: IDatabaseTransactionOpsCore + ?Sized,
 {
+    async fn raw_insert_bytes_no_previous(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> DatabaseResult<()> {
+        (**self).raw_insert_bytes_no_previous(key, value).await
+    }
+
+    async fn raw_remove_entry_no_previous(&mut self, key: &[u8]) -> DatabaseResult<()> {
+        (**self).raw_remove_entry_no_previous(key).await
+    }
+
     async fn raw_insert_bytes(
         &mut self,
         key: &[u8],
@@ -957,6 +1011,18 @@ impl<T> IDatabaseTransactionOpsCore for &mut T
 where
     T: IDatabaseTransactionOpsCore + ?Sized,
 {
+    async fn raw_insert_bytes_no_previous(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> DatabaseResult<()> {
+        (**self).raw_insert_bytes_no_previous(key, value).await
+    }
+
+    async fn raw_remove_entry_no_previous(&mut self, key: &[u8]) -> DatabaseResult<()> {
+        (**self).raw_remove_entry_no_previous(key).await
+    }
+
     async fn raw_insert_bytes(
         &mut self,
         key: &[u8],
@@ -1022,6 +1088,15 @@ pub trait IDatabaseTransactionOpsCoreTyped<'a> {
         K: DatabaseKey + DatabaseRecord + MaybeSend + MaybeSync,
         K::Value: MaybeSend + MaybeSync;
 
+    /// Overwrite without returning or decoding the previous value.
+    ///
+    /// Unlike [`Self::insert_entry`], this does not validate existing bytes.
+    /// Do not use it when the previous value or its validity is a guard.
+    async fn insert_entry_no_previous<K>(&mut self, key: &K, value: &K::Value)
+    where
+        K: DatabaseKey + DatabaseRecord + MaybeSend + MaybeSync,
+        K::Value: MaybeSend + MaybeSync;
+
     async fn insert_new_entry<K>(&mut self, key: &K, value: &K::Value)
     where
         K: DatabaseKey + DatabaseRecord + MaybeSend + MaybeSync,
@@ -1077,6 +1152,15 @@ pub trait IDatabaseTransactionOpsCoreTyped<'a> {
     where
         K: DatabaseKey + DatabaseRecord + MaybeSend + MaybeSync;
 
+    /// Remove without returning or decoding the previous value.
+    ///
+    /// Unlike [`Self::remove_entry`], this does not validate existing bytes.
+    /// Do not use it when existence or validity of the previous value is a
+    /// guard.
+    async fn remove_entry_no_previous<K>(&mut self, key: &K)
+    where
+        K: DatabaseKey + DatabaseRecord + MaybeSend + MaybeSync;
+
     async fn remove_by_prefix<KP>(&mut self, key_prefix: &KP)
     where
         KP: DatabaseLookup + MaybeSend + MaybeSync;
@@ -1115,6 +1199,16 @@ where
             .map(|value_bytes| {
                 decode_value_expect::<K::Value>(&value_bytes, self.decoders(), &key_bytes)
             })
+    }
+
+    async fn insert_entry_no_previous<K>(&mut self, key: &K, value: &K::Value)
+    where
+        K: DatabaseKey + DatabaseRecord + MaybeSend + MaybeSync,
+        K::Value: MaybeSend + MaybeSync,
+    {
+        self.raw_insert_bytes_no_previous(&key.to_bytes(), &value.to_bytes())
+            .await
+            .expect("Unrecoverable error occurred while inserting entry into the database");
     }
 
     async fn insert_new_entry<K>(&mut self, key: &K, value: &K::Value)
@@ -1228,6 +1322,15 @@ where
                 decode_value_expect::<K::Value>(&value_bytes, self.decoders(), &key_bytes)
             })
     }
+    async fn remove_entry_no_previous<K>(&mut self, key: &K)
+    where
+        K: DatabaseKey + DatabaseRecord + MaybeSend + MaybeSync,
+    {
+        self.raw_remove_entry_no_previous(&key.to_bytes())
+            .await
+            .expect("Unrecoverable error occurred while removing entry from the database");
+    }
+
     async fn remove_by_prefix<KP>(&mut self, key_prefix: &KP)
     where
         KP: DatabaseLookup + MaybeSend + MaybeSync,
@@ -1352,6 +1455,28 @@ where
 
 #[apply(async_trait_maybe_send!)]
 impl<Tx: IRawDatabaseTransaction> IDatabaseTransactionOpsCore for BaseDatabaseTransaction<Tx> {
+    async fn raw_insert_bytes_no_previous(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> DatabaseResult<()> {
+        self.add_notification_key(key)?;
+        self.raw
+            .as_mut()
+            .ok_or(DatabaseError::TransactionConsumed)?
+            .raw_insert_bytes_no_previous(key, value)
+            .await
+    }
+
+    async fn raw_remove_entry_no_previous(&mut self, key: &[u8]) -> DatabaseResult<()> {
+        self.add_notification_key(key)?;
+        self.raw
+            .as_mut()
+            .ok_or(DatabaseError::TransactionConsumed)?
+            .raw_remove_entry_no_previous(key)
+            .await
+    }
+
     async fn raw_insert_bytes(
         &mut self,
         key: &[u8],
@@ -1525,7 +1650,10 @@ pub struct NonCommittable;
 /// `Cap` is a session type
 pub struct DatabaseTransaction<'tx, Cap = NonCommittable> {
     tx: Box<dyn IDatabaseTransaction + 'tx>,
-    decoders: ModuleDecoderRegistry,
+    // Owning transactions keep their decoder context; references borrow it for
+    // the same lifetime as the underlying transaction instead of cloning the
+    // registry's outer map. Decoder metadata is immutable through this handle.
+    decoders: Cow<'tx, ModuleDecoderRegistry>,
     commit_tracker: MaybeRef<'tx, CommitTracker>,
     on_commit_hooks: MaybeRef<'tx, Vec<Box<maybe_add_send!(dyn FnOnce())>>>,
     capability: marker::PhantomData<Cap>,
@@ -1662,7 +1790,7 @@ impl<'tx, Cap> DatabaseTransaction<'tx, Cap> {
     where
         's: 'a,
     {
-        let decoders = self.decoders.clone();
+        let decoders = Cow::Borrowed(&*self.decoders);
 
         DatabaseTransaction {
             tx: Box::new(&mut self.tx),
@@ -1690,7 +1818,7 @@ impl<'tx, Cap> DatabaseTransaction<'tx, Cap> {
                 global_dbtx_access_token: None,
                 prefix,
             }),
-            decoders: self.decoders.clone(),
+            decoders: Cow::Borrowed(&*self.decoders),
             commit_tracker: match self.commit_tracker {
                 MaybeRef::Owned(ref mut o) => MaybeRef::Borrowed(o),
                 MaybeRef::Borrowed(ref mut b) => MaybeRef::Borrowed(b),
@@ -1719,7 +1847,7 @@ impl<'tx, Cap> DatabaseTransaction<'tx, Cap> {
                     global_dbtx_access_token: Some(global_dbtx_access_token),
                     prefix,
                 }),
-                decoders: self.decoders.clone(),
+                decoders: Cow::Borrowed(&*self.decoders),
                 commit_tracker: match self.commit_tracker {
                     MaybeRef::Owned(ref mut o) => MaybeRef::Borrowed(o),
                     MaybeRef::Borrowed(ref mut b) => MaybeRef::Borrowed(b),
@@ -1769,6 +1897,11 @@ impl<'tx, Cap> DatabaseTransaction<'tx, Cap> {
         self
     }
 
+    /// Returns whether this transaction has performed any write operations
+    pub fn has_writes(&self) -> bool {
+        self.commit_tracker.has_writes
+    }
+
     /// Register a hook that will be run after commit succeeds.
     #[instrument(target = LOG_DB, level = "trace", skip_all)]
     pub fn on_commit(&mut self, f: maybe_add_send!(impl FnOnce() + 'static)) {
@@ -1782,7 +1915,7 @@ impl<'tx, Cap> DatabaseTransaction<'tx, Cap> {
     where
         'tx: 'a,
     {
-        let decoders = self.decoders.clone();
+        let decoders = Cow::Borrowed(&*self.decoders);
 
         DatabaseTransaction {
             tx: Box::new(self.tx.global_dbtx(access_token)),
@@ -1824,7 +1957,7 @@ impl<'tx> DatabaseTransaction<'tx, Committable> {
     pub fn new(dbtx: Box<dyn IDatabaseTransaction + 'tx>, decoders: ModuleDecoderRegistry) -> Self {
         Self {
             tx: dbtx,
-            decoders,
+            decoders: Cow::Owned(decoders),
             commit_tracker: MaybeRef::Owned(CommitTracker {
                 is_committed: false,
                 has_writes: false,
@@ -1862,6 +1995,20 @@ impl<Cap> IDatabaseTransactionOpsCore for DatabaseTransaction<'_, Cap>
 where
     Cap: Send,
 {
+    async fn raw_insert_bytes_no_previous(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> DatabaseResult<()> {
+        self.commit_tracker.has_writes = true;
+        self.tx.raw_insert_bytes_no_previous(key, value).await
+    }
+
+    async fn raw_remove_entry_no_previous(&mut self, key: &[u8]) -> DatabaseResult<()> {
+        self.commit_tracker.has_writes = true;
+        self.tx.raw_remove_entry_no_previous(key).await
+    }
+
     async fn raw_insert_bytes(
         &mut self,
         key: &[u8],
@@ -1876,6 +2023,7 @@ where
     }
 
     async fn raw_remove_entry(&mut self, key: &[u8]) -> DatabaseResult<Option<Vec<u8>>> {
+        self.commit_tracker.has_writes = true;
         self.tx.raw_remove_entry(key).await
     }
 
@@ -2452,7 +2600,7 @@ where
     let db_version = if let Some(disk_version) = disk_version {
         let mut current_db_version = disk_version;
 
-        if current_db_version > target_db_version {
+        if target_db_version < current_db_version {
             return Err(DbMigrationError::VersionTooHigh {
                 kind,
                 on_disk: current_db_version,

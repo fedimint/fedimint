@@ -1,5 +1,9 @@
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 use std::ffi;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,7 +15,7 @@ use fedimint_bip39::Mnemonic;
 use fedimint_client::backup::Metadata;
 use fedimint_client::{Client, ClientHandleArc};
 use fedimint_core::config::{ClientModuleConfig, FederationId};
-use fedimint_core::core::{ModuleInstanceId, ModuleKind, OperationId};
+use fedimint_core::core::{Account, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::encoding::Encodable;
 use fedimint_core::{Amount, BitcoinAmountOrAll, TieredCounts, TieredMulti};
 use fedimint_ln_client::cli::LnInvoiceResponse;
@@ -79,11 +83,18 @@ impl FromStr for ModuleSelector {
 #[derive(Debug, Clone, Subcommand)]
 pub enum ClientCmd {
     /// Display wallet info (holdings, tiers)
-    Info,
+    Info {
+        /// The account whose holdings to display
+        #[arg(long, default_value_t = Account::Primary)]
+        account: Account,
+    },
     /// Reissue notes received from a third party to avoid double spends
     #[clap(hide = true)]
     Reissue {
-        oob_notes: OOBNotes,
+        oob_notes: Option<OOBNotes>,
+        /// Read serialized notes from a file, or '-' for stdin.
+        #[arg(long)]
+        notes_file: Option<PathBuf>,
         #[arg(long = "no-wait", action = clap::ArgAction::SetFalse)]
         wait: bool,
     },
@@ -108,12 +119,20 @@ pub enum ClientCmd {
     /// Splits a string containing multiple e-cash notes (e.g. from the `spend`
     /// command) into ones that contain exactly one.
     #[clap(hide = true)]
-    Split { oob_notes: OOBNotes },
+    Split {
+        oob_notes: Option<OOBNotes>,
+        /// Read serialized notes from a file, or '-' for stdin.
+        #[arg(long)]
+        notes_file: Option<PathBuf>,
+    },
     /// Combines two or more serialized e-cash notes strings
     #[clap(hide = true)]
     Combine {
-        #[clap(required = true)]
         oob_notes: Vec<OOBNotes>,
+        /// Read one serialized notes string per file. May be repeated; '-'
+        /// reads stdin once. Cannot be combined with positional notes.
+        #[arg(long)]
+        notes_file: Vec<PathBuf>,
     },
     /// Create a lightning invoice to receive payment via gateway
     #[clap(hide = true)]
@@ -191,8 +210,14 @@ pub enum ClientCmd {
         /// If omitted, use global `--federation-secret-hex` instead.
         #[clap(long)]
         mnemonic: Option<String>,
+        /// Read the mnemonic from a protected UTF-8 file (`-` for stdin).
         #[clap(long)]
-        invite_code: String,
+        mnemonic_file: Option<std::path::PathBuf>,
+        #[clap(long)]
+        invite_code: Option<String>,
+        /// Read an invite code from a file (`-` for stdin).
+        #[clap(long)]
+        invite_code_file: Option<std::path::PathBuf>,
     },
     /// Print the secret key of the client
     PrintSecret,
@@ -215,152 +240,369 @@ pub enum ClientCmd {
     /// Gets the current fedimint AlephBFT session count
     #[clap(hide = true)]
     SessionCount,
+    /// Shows how available each guardian has been, as combined from all
+    /// guardians' views of each other
+    PeerAvailability,
+}
+
+/// Reissue legacy mint notes, optionally waiting for the operation stream.
+async fn reissue_notes(
+    client: &Client,
+    oob_notes: OOBNotes,
+    wait: bool,
+) -> anyhow::Result<serde_json::Value> {
+    warn!(
+        target: LOG_CLIENT,
+        "Command deprecated. Use `fedimint-cli module mint reissue` instead."
+    );
+    let amount = oob_notes.total_amount();
+
+    let mint = client.get_first_module::<MintClientModule>()?;
+
+    let operation_id = mint.reissue_external_notes(oob_notes, ()).await?;
+    if wait {
+        let mut updates = mint
+            .subscribe_reissue_external_notes(operation_id)
+            .await
+            .expect("just created operation can't already be deleted")
+            .into_stream();
+
+        while let Some(update) = updates.next().await {
+            if let fedimint_mint_client::ReissueExternalNotesState::Failed(e) = update {
+                bail!("Reissue failed: {e}");
+            }
+
+            debug!(target: LOG_CLIENT, ?update, "Reissue external notes state update");
+        }
+    }
+
+    Ok(serde_json::to_value(amount).expect("Amount is serializable"))
+}
+
+/// Select and spend legacy notes, preserving overpay and cancellation policy.
+async fn spend_notes(
+    client: &Client,
+    amount: Amount,
+    allow_overpay: bool,
+    timeout: u64,
+    include_invite: bool,
+) -> anyhow::Result<serde_json::Value> {
+    warn!(
+        target: LOG_CLIENT,
+        "Command deprecated. Use `fedimint-cli module mint spend` instead."
+    );
+    warn!(
+        target: LOG_CLIENT,
+        "The client will try to double-spend these notes after the duration specified by the --timeout option to recover any unclaimed e-cash."
+    );
+
+    let mint_module = client.get_first_module::<MintClientModule>()?;
+    let timeout = Duration::from_secs(timeout);
+    let (operation, notes) = if allow_overpay {
+        let (operation, notes) = mint_module
+            .spend_notes_with_selector(
+                &SelectNotesWithAtleastAmount,
+                amount,
+                Some(timeout),
+                include_invite,
+                (),
+            )
+            .await?;
+
+        let overspend_amount = notes.total_amount().saturating_sub(amount);
+        if overspend_amount != Amount::ZERO {
+            warn!(
+                target: LOG_CLIENT,
+                "Selected notes {} worth more than requested",
+                overspend_amount
+            );
+        }
+
+        (operation, notes)
+    } else {
+        mint_module
+            .spend_notes_with_selector(
+                &SelectNotesWithExactAmount,
+                amount,
+                Some(timeout),
+                include_invite,
+                (),
+            )
+            .await?
+    };
+    info!(target: LOG_CLIENT, "Spend e-cash operation: {}", operation.fmt_short());
+
+    Ok(json!({
+        "notes": notes,
+    }))
+}
+
+/// Split legacy notes into individual notes grouped by denomination.
+fn split_notes(oob_notes: &OOBNotes) -> serde_json::Value {
+    warn!(
+        target: LOG_CLIENT,
+        "Command deprecated. Use `fedimint-cli module mint split` instead."
+    );
+    let federation = oob_notes.federation_id_prefix();
+    let notes = oob_notes
+        .notes()
+        .iter()
+        .map(|(amount, notes)| {
+            let notes = notes
+                .iter()
+                .map(|note| {
+                    OOBNotes::new(
+                        federation,
+                        TieredMulti::new(vec![(amount, vec![*note])].into_iter().collect()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (amount, notes)
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    json!({
+        "notes": notes,
+    })
+}
+
+/// Combine legacy notes only when all inputs belong to the same federation.
+fn combine_notes(oob_notes: &[OOBNotes]) -> anyhow::Result<serde_json::Value> {
+    warn!(
+        target: LOG_CLIENT,
+        "Command deprecated. Use `fedimint-cli module mint combine` instead."
+    );
+    let federation_id_prefix = match oob_notes
+        .iter()
+        .map(OOBNotes::federation_id_prefix)
+        .all_equal_value()
+    {
+        Ok(id) => id,
+        Err(None) => panic!("At least one e-cash notes string expected"),
+        Err(Some((a, b))) => {
+            bail!("Trying to combine e-cash from different federations: {a} and {b}");
+        }
+    };
+
+    let combined_notes = oob_notes
+        .iter()
+        .flat_map(|notes| notes.notes().iter_items().map(|(amt, note)| (amt, *note)))
+        .collect();
+
+    let combined_oob_notes = OOBNotes::new(federation_id_prefix, combined_notes);
+
+    Ok(json!({
+        "notes": combined_oob_notes,
+    }))
+}
+
+/// Create a legacy Lightning invoice through the selected gateway.
+async fn create_invoice(
+    client: &Client,
+    amount: Amount,
+    description: String,
+    expiry_time: Option<u64>,
+    gateway_id: Option<secp256k1::PublicKey>,
+    force_internal: bool,
+) -> anyhow::Result<serde_json::Value> {
+    warn!(
+        target: LOG_CLIENT,
+        "Command deprecated. Use `fedimint-cli module ln invoice` instead."
+    );
+    let lightning_module = client.get_first_module::<LightningClientModule>()?;
+    let ln_gateway = lightning_module
+        .get_gateway(gateway_id, force_internal)
+        .await?;
+
+    let lightning_module = client.get_first_module::<LightningClientModule>()?;
+    let desc = Description::new(description)?;
+    let (operation_id, invoice, _) = lightning_module
+        .create_bolt11_invoice(
+            amount,
+            Bolt11InvoiceDescription::Direct(desc),
+            expiry_time,
+            (),
+            ln_gateway,
+        )
+        .await?;
+    Ok(serde_json::to_value(LnInvoiceResponse {
+        operation_id,
+        invoice: invoice.to_string(),
+    })
+    .expect("LnInvoiceResponse is serializable"))
+}
+
+/// Wait for invoice receipt, preserving terminal stream outcomes.
+async fn await_invoice(
+    client: &ClientHandleArc,
+    operation_id: OperationId,
+) -> anyhow::Result<serde_json::Value> {
+    warn!(
+        target: LOG_CLIENT,
+        "Command deprecated. Use `fedimint-cli module ln await-invoice` instead."
+    );
+    let lightning_module = &client.get_first_module::<LightningClientModule>()?;
+    let mut updates = lightning_module
+        .subscribe_ln_receive(operation_id)
+        .await?
+        .into_stream();
+    while let Some(update) = updates.next().await {
+        match update {
+            LnReceiveState::Claimed => {
+                return get_note_summary(client, Account::Primary).await;
+            }
+            LnReceiveState::Canceled { reason } => {
+                return Err(reason.into());
+            }
+            _ => {}
+        }
+
+        debug!(target: LOG_CLIENT, ?update, "Await invoice state update");
+    }
+
+    Err(anyhow::anyhow!(
+        "Unexpected end of update stream. Lightning receive failed"
+    ))
+}
+
+/// Pay a legacy Lightning invoice or LNURL and wait for its final outcome.
+async fn pay_invoice(
+    client: &Client,
+    payment_info: String,
+    amount: Option<Amount>,
+    lnurl_comment: Option<String>,
+    gateway_id: Option<secp256k1::PublicKey>,
+    force_internal: bool,
+) -> anyhow::Result<serde_json::Value> {
+    warn!(
+        target: LOG_CLIENT,
+        "Command deprecated. Use `fedimint-cli module ln pay` instead."
+    );
+    let bolt11 = fedimint_ln_client::get_invoice(&payment_info, amount, lnurl_comment).await?;
+    info!(target: LOG_CLIENT, "Paying invoice: {bolt11}");
+    let lightning_module = client.get_first_module::<LightningClientModule>()?;
+    let ln_gateway = lightning_module
+        .get_gateway(gateway_id, force_internal)
+        .await?;
+
+    let lightning_module = client.get_first_module::<LightningClientModule>()?;
+    let OutgoingLightningPayment {
+        payment_type,
+        contract_id: _,
+        fee,
+    } = lightning_module
+        .pay_bolt11_invoice(ln_gateway, bolt11, ())
+        .await?;
+    let operation_id = payment_type.operation_id();
+    info!(
+        target: LOG_CLIENT,
+        "Gateway fee: {fee}, payment operation id: {}",
+        operation_id.fmt_short()
+    );
+    let lnv1 = client.get_first_module::<LightningClientModule>()?;
+    let outcome = lnv1.await_outgoing_payment(operation_id).await?;
+    Ok(serde_json::to_value(outcome).expect("Cant fail"))
+}
+
+/// Dispatch client commands using the already-open client.
+impl ClientCmd {
+    /// Secret note files to include in preflight stdin checks.
+    pub fn notes_file_paths(&self) -> Vec<&Path> {
+        match self {
+            Self::Reissue { notes_file, .. } | Self::Split { notes_file, .. } => {
+                notes_file.iter().map(PathBuf::as_path).collect()
+            }
+            Self::Combine { notes_file, .. } => notes_file.iter().map(PathBuf::as_path).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Check sources before any global credential consumes stdin.
+    pub fn validate_notes_sources(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Reissue {
+                oob_notes,
+                notes_file,
+                ..
+            }
+            | Self::Split {
+                oob_notes,
+                notes_file,
+            } => {
+                validate_notes_sources(oob_notes.is_some(), notes_file.is_some())?;
+            }
+            Self::Combine {
+                oob_notes,
+                notes_file,
+            } => {
+                validate_notes_sources(!oob_notes.is_empty(), !notes_file.is_empty())?;
+            }
+            _ => {}
+        }
+        fedimint_core::util::ensure_single_stdin(self.notes_file_paths())?;
+        Ok(())
+    }
+}
+
+fn validate_notes_sources(has_notes: bool, has_file: bool) -> anyhow::Result<()> {
+    match (has_notes, has_file) {
+        (true, true) => bail!("Provide either positional notes or --notes-file, not both"),
+        (false, false) => bail!("Provide positional notes or --notes-file"),
+        _ => Ok(()),
+    }
+}
+
+fn read_notes_file(path: &Path) -> anyhow::Result<OOBNotes> {
+    fedimint_core::util::read_secret_file(path, 16 * 1024 * 1024)?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid e-cash notes in secret input"))
+}
+
+fn resolve_notes(notes: Option<OOBNotes>, file: Option<PathBuf>) -> anyhow::Result<OOBNotes> {
+    validate_notes_sources(notes.is_some(), file.is_some())?;
+    match (notes, file) {
+        (Some(notes), None) => Ok(notes),
+        (None, Some(file)) => read_notes_file(&file),
+        _ => unreachable!("Sources validated"),
+    }
+}
+
+fn resolve_notes_list(notes: Vec<OOBNotes>, files: &[PathBuf]) -> anyhow::Result<Vec<OOBNotes>> {
+    validate_notes_sources(!notes.is_empty(), !files.is_empty())?;
+    fedimint_core::util::ensure_single_stdin(files.iter().map(PathBuf::as_path))?;
+    if notes.is_empty() {
+        files.iter().map(|file| read_notes_file(file)).collect()
+    } else {
+        Ok(notes)
+    }
 }
 
 pub async fn handle_command(
     command: ClientCmd,
     client: ClientHandleArc,
 ) -> anyhow::Result<serde_json::Value> {
+    command.validate_notes_sources()?;
     match command {
-        ClientCmd::Info => get_note_summary(&client).await,
-        ClientCmd::Reissue { oob_notes, wait } => {
-            warn!(
-                target: LOG_CLIENT,
-                "Command deprecated. Use `fedimint-cli module mint reissue` instead."
-            );
-            let amount = oob_notes.total_amount();
-
-            let mint = client.get_first_module::<MintClientModule>()?;
-
-            let operation_id = mint.reissue_external_notes(oob_notes, ()).await?;
-            if wait {
-                let mut updates = mint
-                    .subscribe_reissue_external_notes(operation_id)
-                    .await
-                    .expect("just created operation can't already be deleted")
-                    .into_stream();
-
-                while let Some(update) = updates.next().await {
-                    if let fedimint_mint_client::ReissueExternalNotesState::Failed(e) = update {
-                        bail!("Reissue failed: {e}");
-                    }
-
-                    debug!(target: LOG_CLIENT, ?update, "Reissue external notes state update");
-                }
-            }
-
-            Ok(serde_json::to_value(amount).expect("Amount is serializable"))
-        }
+        ClientCmd::Info { account } => get_note_summary(&client, account).await,
+        ClientCmd::Reissue {
+            oob_notes,
+            notes_file,
+            wait,
+        } => reissue_notes(&client, resolve_notes(oob_notes, notes_file)?, wait).await,
         ClientCmd::Spend {
             amount,
             allow_overpay,
             timeout,
             include_invite,
-        } => {
-            warn!(
-                target: LOG_CLIENT,
-                "Command deprecated. Use `fedimint-cli module mint spend` instead."
-            );
-            warn!(
-                target: LOG_CLIENT,
-                "The client will try to double-spend these notes after the duration specified by the --timeout option to recover any unclaimed e-cash."
-            );
-
-            let mint_module = client.get_first_module::<MintClientModule>()?;
-            let timeout = Duration::from_secs(timeout);
-            let (operation, notes) = if allow_overpay {
-                let (operation, notes) = mint_module
-                    .spend_notes_with_selector(
-                        &SelectNotesWithAtleastAmount,
-                        amount,
-                        Some(timeout),
-                        include_invite,
-                        (),
-                    )
-                    .await?;
-
-                let overspend_amount = notes.total_amount().saturating_sub(amount);
-                if overspend_amount != Amount::ZERO {
-                    warn!(
-                        target: LOG_CLIENT,
-                        "Selected notes {} worth more than requested",
-                        overspend_amount
-                    );
-                }
-
-                (operation, notes)
-            } else {
-                mint_module
-                    .spend_notes_with_selector(
-                        &SelectNotesWithExactAmount,
-                        amount,
-                        Some(timeout),
-                        include_invite,
-                        (),
-                    )
-                    .await?
-            };
-            info!(target: LOG_CLIENT, "Spend e-cash operation: {}", operation.fmt_short());
-
-            Ok(json!({
-                "notes": notes,
-            }))
-        }
-        ClientCmd::Split { oob_notes } => {
-            warn!(
-                target: LOG_CLIENT,
-                "Command deprecated. Use `fedimint-cli module mint split` instead."
-            );
-            let federation = oob_notes.federation_id_prefix();
-            let notes = oob_notes
-                .notes()
-                .iter()
-                .map(|(amount, notes)| {
-                    let notes = notes
-                        .iter()
-                        .map(|note| {
-                            OOBNotes::new(
-                                federation,
-                                TieredMulti::new(vec![(amount, vec![*note])].into_iter().collect()),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    (amount, notes)
-                })
-                .collect::<BTreeMap<_, _>>();
-
-            Ok(json!({
-                "notes": notes,
-            }))
-        }
-        ClientCmd::Combine { oob_notes } => {
-            warn!(
-                target: LOG_CLIENT,
-                "Command deprecated. Use `fedimint-cli module mint combine` instead."
-            );
-            let federation_id_prefix = match oob_notes
-                .iter()
-                .map(OOBNotes::federation_id_prefix)
-                .all_equal_value()
-            {
-                Ok(id) => id,
-                Err(None) => panic!("At least one e-cash notes string expected"),
-                Err(Some((a, b))) => {
-                    bail!("Trying to combine e-cash from different federations: {a} and {b}");
-                }
-            };
-
-            let combined_notes = oob_notes
-                .iter()
-                .flat_map(|notes| notes.notes().iter_items().map(|(amt, note)| (amt, *note)))
-                .collect();
-
-            let combined_oob_notes = OOBNotes::new(federation_id_prefix, combined_notes);
-
-            Ok(json!({
-                "notes": combined_oob_notes,
-            }))
-        }
+        } => spend_notes(&client, amount, allow_overpay, timeout, include_invite).await,
+        ClientCmd::Split {
+            oob_notes,
+            notes_file,
+        } => Ok(split_notes(&resolve_notes(oob_notes, notes_file)?)),
+        ClientCmd::Combine {
+            oob_notes,
+            notes_file,
+        } => combine_notes(&resolve_notes_list(oob_notes, &notes_file)?),
         ClientCmd::LnInvoice {
             amount,
             description,
@@ -368,60 +610,17 @@ pub async fn handle_command(
             gateway_id,
             force_internal,
         } => {
-            warn!(
-                target: LOG_CLIENT,
-                "Command deprecated. Use `fedimint-cli module ln invoice` instead."
-            );
-            let lightning_module = client.get_first_module::<LightningClientModule>()?;
-            let ln_gateway = lightning_module
-                .get_gateway(gateway_id, force_internal)
-                .await?;
-
-            let lightning_module = client.get_first_module::<LightningClientModule>()?;
-            let desc = Description::new(description)?;
-            let (operation_id, invoice, _) = lightning_module
-                .create_bolt11_invoice(
-                    amount,
-                    Bolt11InvoiceDescription::Direct(desc),
-                    expiry_time,
-                    (),
-                    ln_gateway,
-                )
-                .await?;
-            Ok(serde_json::to_value(LnInvoiceResponse {
-                operation_id,
-                invoice: invoice.to_string(),
-            })
-            .expect("LnInvoiceResponse is serializable"))
+            create_invoice(
+                &client,
+                amount,
+                description,
+                expiry_time,
+                gateway_id,
+                force_internal,
+            )
+            .await
         }
-        ClientCmd::AwaitInvoice { operation_id } => {
-            warn!(
-                target: LOG_CLIENT,
-                "Command deprecated. Use `fedimint-cli module ln await-invoice` instead."
-            );
-            let lightning_module = &client.get_first_module::<LightningClientModule>()?;
-            let mut updates = lightning_module
-                .subscribe_ln_receive(operation_id)
-                .await?
-                .into_stream();
-            while let Some(update) = updates.next().await {
-                match update {
-                    LnReceiveState::Claimed => {
-                        return get_note_summary(&client).await;
-                    }
-                    LnReceiveState::Canceled { reason } => {
-                        return Err(reason.into());
-                    }
-                    _ => {}
-                }
-
-                debug!(target: LOG_CLIENT, ?update, "Await invoice state update");
-            }
-
-            Err(anyhow::anyhow!(
-                "Unexpected end of update stream. Lightning receive failed"
-            ))
-        }
+        ClientCmd::AwaitInvoice { operation_id } => await_invoice(&client, operation_id).await,
         ClientCmd::LnPay {
             payment_info,
             amount,
@@ -429,35 +628,15 @@ pub async fn handle_command(
             gateway_id,
             force_internal,
         } => {
-            warn!(
-                target: LOG_CLIENT,
-                "Command deprecated. Use `fedimint-cli module ln pay` instead."
-            );
-            let bolt11 =
-                fedimint_ln_client::get_invoice(&payment_info, amount, lnurl_comment).await?;
-            info!(target: LOG_CLIENT, "Paying invoice: {bolt11}");
-            let lightning_module = client.get_first_module::<LightningClientModule>()?;
-            let ln_gateway = lightning_module
-                .get_gateway(gateway_id, force_internal)
-                .await?;
-
-            let lightning_module = client.get_first_module::<LightningClientModule>()?;
-            let OutgoingLightningPayment {
-                payment_type,
-                contract_id: _,
-                fee,
-            } = lightning_module
-                .pay_bolt11_invoice(ln_gateway, bolt11, ())
-                .await?;
-            let operation_id = payment_type.operation_id();
-            info!(
-                target: LOG_CLIENT,
-                "Gateway fee: {fee}, payment operation id: {}",
-                operation_id.fmt_short()
-            );
-            let lnv1 = client.get_first_module::<LightningClientModule>()?;
-            let outcome = lnv1.await_outgoing_payment(operation_id).await?;
-            Ok(serde_json::to_value(outcome).expect("Cant fail"))
+            pay_invoice(
+                &client,
+                payment_info,
+                amount,
+                lnurl_comment,
+                gateway_id,
+                force_internal,
+            )
+            .await
         }
         ClientCmd::AwaitLnPay { operation_id } => {
             warn!(
@@ -572,62 +751,7 @@ pub async fn handle_command(
                 "operations": operations,
             }))
         }
-        ClientCmd::Withdraw { amount, address } => {
-            warn!(
-                target: LOG_CLIENT,
-                "Command deprecated. Use `fedimint-cli module wallet withdraw` instead."
-            );
-            let wallet_module = client.get_first_module::<WalletClientModule>()?;
-            let address = address.require_network(wallet_module.get_network())?;
-            let (amount, fees) = match amount {
-                // The on-chain fee is only part of the cost of withdrawing
-                // everything: funding the peg-out output also incurs the
-                // federation's per-note fees. The returned fees are quoted at
-                // the returned amount, so they must be used together.
-                BitcoinAmountOrAll::All => {
-                    let balance = client.get_balance_for_btc().await?;
-                    wallet_module
-                        .max_withdrawable_amount(&address, balance)
-                        .await?
-                }
-                BitcoinAmountOrAll::Amount(amount) => (
-                    amount,
-                    wallet_module.get_withdraw_fees(&address, amount).await?,
-                ),
-            };
-            let absolute_fees = fees.amount();
-
-            info!(
-                target: LOG_CLIENT,
-                "Attempting withdraw with fees: {fees:?}"
-            );
-
-            let operation_id = wallet_module.withdraw(&address, amount, fees, ()).await?;
-
-            let mut updates = wallet_module
-                .subscribe_withdraw_updates(operation_id)
-                .await?
-                .into_stream();
-
-            while let Some(update) = updates.next().await {
-                debug!(target: LOG_CLIENT, ?update, "Withdraw state update");
-
-                match update {
-                    WithdrawState::Succeeded(txid) => {
-                        return Ok(json!({
-                            "txid": txid.consensus_encode_to_hex(),
-                            "fees_sat": absolute_fees.to_sat(),
-                        }));
-                    }
-                    WithdrawState::Failed(e) => {
-                        bail!("Withdraw failed: {e}");
-                    }
-                    WithdrawState::Created => {}
-                }
-            }
-
-            unreachable!("Update stream ended without outcome");
-        }
+        ClientCmd::Withdraw { amount, address } => withdraw(&client, amount, address).await,
         ClientCmd::DiscoverVersion => {
             Ok(json!({ "versions": client.load_and_refresh_common_api_version().await? }))
         }
@@ -677,10 +801,69 @@ pub async fn handle_command(
             let count = client.api().session_count().await?;
             Ok(json!({ "count": count }))
         }
+        ClientCmd::PeerAvailability => Ok(serde_json::to_value(client.peer_availability().await)
+            .expect("Peer availability is serializable")),
     }
 }
 
-async fn get_note_summary(client: &ClientHandleArc) -> anyhow::Result<serde_json::Value> {
+/// Quote and execute a legacy withdrawal, keeping its amount and fees paired.
+async fn withdraw(
+    client: &Client,
+    amount: BitcoinAmountOrAll,
+    address: bitcoin::Address<NetworkUnchecked>,
+) -> anyhow::Result<serde_json::Value> {
+    warn!(
+        target: LOG_CLIENT,
+        "Command deprecated. Use `fedimint-cli module wallet withdraw` instead."
+    );
+    let wallet_module = client.get_first_module::<WalletClientModule>()?;
+    let address = address.require_network(wallet_module.get_network())?;
+    let (amount, fees) = match amount {
+        // The on-chain fee is only part of the cost of withdrawing
+        // everything: funding the peg-out output also incurs the
+        // federation's per-note fees. The returned fees are quoted at
+        // the returned amount, so they must be used together.
+        BitcoinAmountOrAll::All => {
+            let balance = client.get_balance_for_btc(Account::Primary).await?;
+            wallet_module
+                .max_withdrawable_amount(&address, balance)
+                .await?
+        }
+        BitcoinAmountOrAll::Amount(amount) => (
+            amount,
+            wallet_module.get_withdraw_fees(&address, amount).await?,
+        ),
+    };
+    let absolute_fees = fees.amount();
+    info!(
+        target: LOG_CLIENT,
+        "Attempting withdraw with fees: {fees:?}"
+    );
+    let operation_id = wallet_module.withdraw(&address, amount, fees, ()).await?;
+    let mut updates = wallet_module
+        .subscribe_withdraw_updates(operation_id)
+        .await?
+        .into_stream();
+    while let Some(update) = updates.next().await {
+        debug!(target: LOG_CLIENT, ?update, "Withdraw state update");
+        match update {
+            WithdrawState::Succeeded(txid) => {
+                return Ok(json!({
+                    "txid": txid.consensus_encode_to_hex(),
+                    "fees_sat": absolute_fees.to_sat(),
+                }));
+            }
+            WithdrawState::Failed(e) => bail!("Withdraw failed: {e}"),
+            WithdrawState::Created => {}
+        }
+    }
+    unreachable!("Update stream ended without outcome");
+}
+
+async fn get_note_summary(
+    client: &ClientHandleArc,
+    account: Account,
+) -> anyhow::Result<serde_json::Value> {
     // Try wallet v1 first, then walletv2
     let network = if let Ok(wallet_client) = client.get_first_module::<WalletClientModule>() {
         wallet_client.get_network()
@@ -693,6 +876,12 @@ async fn get_note_summary(client: &ClientHandleArc) -> anyhow::Result<serde_json
     };
 
     let summary = if let Ok(mint_client) = client.get_first_module::<MintClientModule>() {
+        // The legacy mint holds a single balance, so only primary exists.
+        anyhow::ensure!(
+            account == Account::Primary,
+            "The mint module only supports the primary account"
+        );
+
         let mint_module_id = client
             .get_first_instance(&fedimint_mint_client::KIND)
             .context("Mint module not found")?;
@@ -709,7 +898,7 @@ async fn get_note_summary(client: &ClientHandleArc) -> anyhow::Result<serde_json
     } else if let Ok(mintv2_client) =
         client.get_first_module::<fedimint_mintv2_client::MintClientModule>()
     {
-        let counts = mintv2_client.get_count_by_denomination().await;
+        let counts = mintv2_client.get_count_by_denomination(account).await;
         let mut summary = TieredCounts::default();
         #[allow(clippy::cast_possible_truncation)]
         for (denomination, count) in counts {

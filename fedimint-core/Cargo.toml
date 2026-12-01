@@ -8,9 +8,6 @@ readme = { workspace = true }
 repository = { workspace = true }
 version = { workspace = true }
 
-[package.metadata.cargo-udeps.ignore]
-development = ["tokio-test"]
-
 [lib]
 name = "fedimint_core"
 path = "src/lib.rs"
@@ -70,6 +67,10 @@ aws-lc-sys = { version = "0.41", features = ["bindgen"] }
 iroh = { workspace = true, default-features = false, features = [
     "discovery-pkarr-dht",
 ] }
+# Rustls 0.23.46 still permits WebPKI versions without the compromised-SPKI
+# distrust fix (rustls/webpki#546). Keep this published, native-only floor until
+# our TLS dependencies require the fixed verifier themselves.
+rustls-webpki = { workspace = true }
 tokio = { workspace = true, features = ["full", "tracing"] }
 tokio-rustls = { workspace = true }
 
