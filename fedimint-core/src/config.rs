@@ -807,11 +807,17 @@ pub enum DkgMessageG1 {
     Share(Scalar),
 }
 
+/// Messages of the G2 DKG, which generates a batch of independent keys in a
+/// single run. The payloads hold one entry per key, in the same order for all
+/// peers.
 #[derive(Debug, PartialEq, Eq, Clone, Encodable, Decodable)]
 pub enum DkgMessageG2 {
+    /// Hash of the `Commitment` payload that will follow
     Hash(sha256::Hash),
-    Commitment(Vec<G2Projective>),
-    Share(Scalar),
+    /// One polynomial commitment per key
+    Commitment(Vec<Vec<G2Projective>>),
+    /// One share per key for the receiving peer
+    Share(Vec<Scalar>),
 }
 
 // TODO: Remove the Serde encoding as soon as the p2p layer drops it as
