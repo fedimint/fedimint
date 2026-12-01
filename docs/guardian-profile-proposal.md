@@ -1,28 +1,19 @@
-# Proposal: Guardian profiles in signed metadata
+# Proposal: Guardian profiles via API
 
-Guardians can already set a name at federation setup. For [#3124], let each
-guardian publish and update optional public profile fields without consensus or
-changes to the client config.
+For [#3124], this proposal lets each guardian maintain optional public profile
+metadata without consensus or changes to the client config.
 
-Add an optional `profile` object to the JSON payload of
-[`GuardianMetadata`](../fedimint-core/src/net/guardian_metadata.rs). It maps
-string keys to string values. The profile sits alongside `api_urls`,
-`pkarr_id_z32`, and `timestamp_secs` in the signed `content`.
+Expose a separate public read endpoint for each guardian's profile. Provide
+create, read, update, and delete operations for each guardian’s own profile
+through both the authenticated guardian API and the authenticated admin UI.
+Each guardian maintains their profile locally, separate from federation-wide
+metadata. This proposal does not prescribe a fixed set of fields.
 
-Each guardian supplies its map locally and publishes it through the existing
-signed metadata path. In the existing signing request, omitting `profile` leaves
-it unchanged; a supplied map replaces it, and `{}` clears it. A profile edit
-publishes a newer signed payload. Clients that use profiles read them from the
-latest verified metadata for each peer via `guardian_metadata`, not from
-federation-wide metadata.
+Profile metadata is separate from signed guardian metadata and is not published
+via pkarr. Clients should treat it as untrusted, self-asserted display data, not
+as input to routing or trust decisions. Clients should not automatically resolve
+or fetch profile values.
 
-Clients treat a missing or empty profile as no profile and ignore keys they
-don't use. Older clients ignore the additional JSON field and still verify the
-original signed bytes. There is no new endpoint or change to the signature
-format.
-
-A signature attributes profile data to a guardian; it does not verify the
-claims. Treat profile data as untrusted display data, not as input to routing or
-trust decisions. Clients should not automatically resolve or fetch profile values.
+This is a proposal only; it does not implement the API or admin UI.
 
 [#3124]: https://github.com/fedimint/fedimint/issues/3124
