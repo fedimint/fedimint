@@ -5,7 +5,10 @@ use bitcoin::hashes::Hash;
 use bitcoin::{Address, Amount, OutPoint, Txid, secp256k1};
 use fedimint_core::Feerate;
 use fedimint_core::encoding::btc::NetworkLegacyEncodingWrapper;
-use fedimint_core::envs::is_automatic_consensus_version_voting_disabled;
+use fedimint_core::envs::{
+    FM_WALLET_DISABLE_AUTOMATIC_CONSENSUS_VERSION_VOTING_ENV,
+    is_automatic_consensus_version_voting_disabled,
+};
 use fedimint_wallet_common::{PegOut, PegOutFees, Rbf, WalletOutputV0};
 use miniscript::descriptor::Wsh;
 
@@ -299,19 +302,48 @@ fn rbf(sats_per_kvb: u64, total_weight: u64) -> WalletOutputV0 {
 
 #[test]
 fn automatic_vote_suppressed_when_env_set() {
-    unsafe {
-        std::env::set_var("FM_WALLET_DISABLE_AUTOMATIC_CONSENSUS_VERSION_VOTING", "1");
-    }
-    assert!(is_automatic_consensus_version_voting_disabled());
-    unsafe {
-        std::env::remove_var("FM_WALLET_DISABLE_AUTOMATIC_CONSENSUS_VERSION_VOTING");
-    }
+    check_vote_environment(
+        "tests::automatic_vote_suppressed_when_env_set",
+        Some("1"),
+        true,
+    );
 }
 
 #[test]
 fn automatic_vote_active_when_env_unset() {
-    unsafe {
-        std::env::remove_var("FM_WALLET_DISABLE_AUTOMATIC_CONSENSUS_VERSION_VOTING");
+    check_vote_environment("tests::automatic_vote_active_when_env_unset", None, false);
+}
+
+// libtest runs both cases concurrently. Give each one its own process
+// environment while exercising the same getter as the wallet.
+fn check_vote_environment(test: &str, setting: Option<&str>, expected: bool) {
+    const PROBE: &str = "FEDIMINT_TEST_WALLET_VOTE_ENV_PROBE";
+    const CHECKED: &str = "checked wallet voting environment";
+    if std::env::var(PROBE).as_deref() == Ok(test) {
+        assert_eq!(is_automatic_consensus_version_voting_disabled(), expected);
+        eprintln!("{CHECKED}");
+        return;
     }
-    assert!(!is_automatic_consensus_version_voting_disabled());
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", test, "--nocapture"])
+        .env(PROBE, test);
+    if let Some(value) = setting {
+        child.env(
+            FM_WALLET_DISABLE_AUTOMATIC_CONSENSUS_VERSION_VOTING_ENV,
+            value,
+        );
+    } else {
+        child.env_remove(FM_WALLET_DISABLE_AUTOMATIC_CONSENSUS_VERSION_VOTING_ENV);
+    }
+    let output = child.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{test} failed: {stderr}");
+    // Require the probe's acknowledgement: libtest exits successfully even if
+    // an exact test name no longer matches anything.
+    assert!(
+        stderr.lines().any(|line| line == CHECKED),
+        "{test} didn't check the wallet voting environment: {stderr}"
+    );
 }
