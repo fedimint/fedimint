@@ -1032,15 +1032,10 @@ impl ConsensusEngine {
         // When we recover from a mid-session crash aleph bft will replay the units that
         // were already processed before the crash. We therefore skip all consensus
         // items until we have seen every previously accepted items again.
-        if let Some(existing_item) = dbtx.get_value(&AcceptedItemKey(item_index)).await {
-            if existing_item.item == *item && existing_item.peer == peer {
-                return Ok(Ok(()));
-            }
-
-            return Ok(Err(anyhow!(
-                "Item was discarded previously: existing: {existing_item:?} {}, current: {item:?}, {peer}",
-                existing_item.peer
-            )));
+        if let Some(replay) =
+            check_replayed_item(&mut dbtx.to_ref_nc(), item_index, item, peer).await
+        {
+            return Ok(replay);
         }
 
         if let Err(err) = self
@@ -1264,6 +1259,29 @@ pub async fn get_finished_session_count_static(dbtx: &mut DatabaseTransaction<'_
         .next()
         .await
         .map_or(0, |entry| (entry.0.0) + 1)
+}
+
+/// Looks up an ordered item among the items this session already accepted.
+///
+/// `None` means the item is new and has to be processed. `Some(Ok(()))` means
+/// it is an exact replay of an accepted item, which is skipped. `Some(Err(_))`
+/// means a different item was accepted at this index, which is discarded.
+async fn check_replayed_item(
+    dbtx: &mut DatabaseTransaction<'_>,
+    item_index: u64,
+    item: &ConsensusItem,
+    peer: PeerId,
+) -> Option<anyhow::Result<()>> {
+    let existing_item = dbtx.get_value(&AcceptedItemKey(item_index)).await?;
+
+    if existing_item.item == *item && existing_item.peer == peer {
+        return Some(Ok(()));
+    }
+
+    Some(Err(anyhow!(
+        "Item was discarded previously: existing: {existing_item:?} {}, current: {item:?}, {peer}",
+        existing_item.peer
+    )))
 }
 
 #[cfg(test)]
