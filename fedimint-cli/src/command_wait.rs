@@ -51,9 +51,10 @@ impl FedimintCli {
         client
             .task_group()
             .spawn_cancellable("fedimint-cli dev wait: init networking", {
-                let client = client.clone();
+                // The command owns the handle that shuts down this task group.
+                let api = client.api_clone();
                 async move {
-                    let _ = client.api().session_count().await;
+                    let _ = api.session_count().await;
                 }
             });
         if let Some(duration) = seconds {
