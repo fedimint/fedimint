@@ -801,163 +801,183 @@
 <a href=#801 id=801 data-nosnippet>801</a>    },
 <a href=#802 id=802 data-nosnippet>802</a>}
 <a href=#803 id=803 data-nosnippet>803</a>
-<a href=#804 id=804 data-nosnippet>804</a><span class="attr">#[derive(Debug, PartialEq, Eq, Clone, Encodable, Decodable)]
+<a href=#804 id=804 data-nosnippet>804</a><span class="attr">#[derive(PartialEq, Eq, Clone, Encodable, Decodable)]
 <a href=#805 id=805 data-nosnippet>805</a></span><span class="kw">pub enum </span>DkgMessageG1 {
 <a href=#806 id=806 data-nosnippet>806</a>    Hash(sha256::Hash),
 <a href=#807 id=807 data-nosnippet>807</a>    Commitment(Vec&lt;G1Projective&gt;),
 <a href=#808 id=808 data-nosnippet>808</a>    Share(Scalar),
 <a href=#809 id=809 data-nosnippet>809</a>}
 <a href=#810 id=810 data-nosnippet>810</a>
-<a href=#811 id=811 data-nosnippet>811</a><span class="attr">#[derive(Debug, PartialEq, Eq, Clone, Encodable, Decodable)]
-<a href=#812 id=812 data-nosnippet>812</a></span><span class="kw">pub enum </span>DkgMessageG2 {
-<a href=#813 id=813 data-nosnippet>813</a>    Hash(sha256::Hash),
-<a href=#814 id=814 data-nosnippet>814</a>    Commitment(Vec&lt;G2Projective&gt;),
-<a href=#815 id=815 data-nosnippet>815</a>    Share(Scalar),
-<a href=#816 id=816 data-nosnippet>816</a>}
-<a href=#817 id=817 data-nosnippet>817</a>
-<a href=#818 id=818 data-nosnippet>818</a><span class="comment">// TODO: Remove the Serde encoding as soon as the p2p layer drops it as
-<a href=#819 id=819 data-nosnippet>819</a>// requirement
-<a href=#820 id=820 data-nosnippet>820</a></span><span class="kw">impl </span>Serialize <span class="kw">for </span>DkgMessageG1 {
-<a href=#821 id=821 data-nosnippet>821</a>    <span class="kw">fn </span>serialize&lt;S&gt;(<span class="kw-2">&amp;</span><span class="self">self</span>, serializer: S) -&gt; <span class="prelude-ty">Result</span>&lt;S::Ok, S::Error&gt;
-<a href=#822 id=822 data-nosnippet>822</a>    <span class="kw">where
-<a href=#823 id=823 data-nosnippet>823</a>        </span>S: Serializer,
-<a href=#824 id=824 data-nosnippet>824</a>    {
-<a href=#825 id=825 data-nosnippet>825</a>        <span class="self">self</span>.consensus_encode_to_hex().serialize(serializer)
-<a href=#826 id=826 data-nosnippet>826</a>    }
-<a href=#827 id=827 data-nosnippet>827</a>}
-<a href=#828 id=828 data-nosnippet>828</a>
-<a href=#829 id=829 data-nosnippet>829</a><span class="kw">impl</span>&lt;<span class="lifetime">'de</span>&gt; Deserialize&lt;<span class="lifetime">'de</span>&gt; <span class="kw">for </span>DkgMessageG1 {
-<a href=#830 id=830 data-nosnippet>830</a>    <span class="kw">fn </span>deserialize&lt;D&gt;(deserializer: D) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, D::Error&gt;
-<a href=#831 id=831 data-nosnippet>831</a>    <span class="kw">where
-<a href=#832 id=832 data-nosnippet>832</a>        </span>D: Deserializer&lt;<span class="lifetime">'de</span>&gt;,
-<a href=#833 id=833 data-nosnippet>833</a>    {
-<a href=#834 id=834 data-nosnippet>834</a>        <span class="self">Self</span>::consensus_decode_hex(
-<a href=#835 id=835 data-nosnippet>835</a>            <span class="kw-2">&amp;</span>String::deserialize(deserializer)<span class="question-mark">?</span>,
-<a href=#836 id=836 data-nosnippet>836</a>            <span class="kw-2">&amp;</span>ModuleDecoderRegistry::default(),
-<a href=#837 id=837 data-nosnippet>837</a>        )
-<a href=#838 id=838 data-nosnippet>838</a>        .map_err(|e| serde::de::Error::custom(e.fmt_compact()))
-<a href=#839 id=839 data-nosnippet>839</a>    }
-<a href=#840 id=840 data-nosnippet>840</a>}
-<a href=#841 id=841 data-nosnippet>841</a>
-<a href=#842 id=842 data-nosnippet>842</a><span class="comment">// TODO: Remove the Serde encoding as soon as the p2p layer drops it as
-<a href=#843 id=843 data-nosnippet>843</a>// requirement
-<a href=#844 id=844 data-nosnippet>844</a></span><span class="kw">impl </span>Serialize <span class="kw">for </span>DkgMessageG2 {
-<a href=#845 id=845 data-nosnippet>845</a>    <span class="kw">fn </span>serialize&lt;S&gt;(<span class="kw-2">&amp;</span><span class="self">self</span>, serializer: S) -&gt; <span class="prelude-ty">Result</span>&lt;S::Ok, S::Error&gt;
-<a href=#846 id=846 data-nosnippet>846</a>    <span class="kw">where
-<a href=#847 id=847 data-nosnippet>847</a>        </span>S: Serializer,
-<a href=#848 id=848 data-nosnippet>848</a>    {
-<a href=#849 id=849 data-nosnippet>849</a>        <span class="self">self</span>.consensus_encode_to_hex().serialize(serializer)
-<a href=#850 id=850 data-nosnippet>850</a>    }
-<a href=#851 id=851 data-nosnippet>851</a>}
-<a href=#852 id=852 data-nosnippet>852</a>
-<a href=#853 id=853 data-nosnippet>853</a><span class="kw">impl</span>&lt;<span class="lifetime">'de</span>&gt; Deserialize&lt;<span class="lifetime">'de</span>&gt; <span class="kw">for </span>DkgMessageG2 {
-<a href=#854 id=854 data-nosnippet>854</a>    <span class="kw">fn </span>deserialize&lt;D&gt;(deserializer: D) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, D::Error&gt;
-<a href=#855 id=855 data-nosnippet>855</a>    <span class="kw">where
-<a href=#856 id=856 data-nosnippet>856</a>        </span>D: Deserializer&lt;<span class="lifetime">'de</span>&gt;,
-<a href=#857 id=857 data-nosnippet>857</a>    {
-<a href=#858 id=858 data-nosnippet>858</a>        <span class="self">Self</span>::consensus_decode_hex(
-<a href=#859 id=859 data-nosnippet>859</a>            <span class="kw-2">&amp;</span>String::deserialize(deserializer)<span class="question-mark">?</span>,
-<a href=#860 id=860 data-nosnippet>860</a>            <span class="kw-2">&amp;</span>ModuleDecoderRegistry::default(),
-<a href=#861 id=861 data-nosnippet>861</a>        )
-<a href=#862 id=862 data-nosnippet>862</a>        .map_err(|e| serde::de::Error::custom(e.fmt_compact()))
-<a href=#863 id=863 data-nosnippet>863</a>    }
-<a href=#864 id=864 data-nosnippet>864</a>}
-<a href=#865 id=865 data-nosnippet>865</a>
-<a href=#866 id=866 data-nosnippet>866</a><span class="doccomment">/// Key under which the federation name can be sent to client in the `meta` part
-<a href=#867 id=867 data-nosnippet>867</a>/// of the config
-<a href=#868 id=868 data-nosnippet>868</a></span><span class="kw">pub const </span>META_FEDERATION_NAME_KEY: <span class="kw-2">&amp;</span>str = <span class="string">"federation_name"</span>;
-<a href=#869 id=869 data-nosnippet>869</a>
-<a href=#870 id=870 data-nosnippet>870</a><span class="kw">pub fn </span>load_from_file&lt;T: DeserializeOwned&gt;(path: <span class="kw-2">&amp;</span>Path) -&gt; <span class="prelude-ty">Result</span>&lt;T, ConfigFileError&gt; {
-<a href=#871 id=871 data-nosnippet>871</a>    <span class="kw">let </span>contents = std::fs::read(path).map_err(|source| ConfigFileError::Io {
-<a href=#872 id=872 data-nosnippet>872</a>        path: path.to_owned(),
-<a href=#873 id=873 data-nosnippet>873</a>        source,
-<a href=#874 id=874 data-nosnippet>874</a>    })<span class="question-mark">?</span>;
-<a href=#875 id=875 data-nosnippet>875</a>
-<a href=#876 id=876 data-nosnippet>876</a>    serde_json::from_slice(<span class="kw-2">&amp;</span>contents).map_err(|source| ConfigFileError::Json {
-<a href=#877 id=877 data-nosnippet>877</a>        path: path.to_owned(),
-<a href=#878 id=878 data-nosnippet>878</a>        source,
-<a href=#879 id=879 data-nosnippet>879</a>    })
-<a href=#880 id=880 data-nosnippet>880</a>}
-<a href=#881 id=881 data-nosnippet>881</a>
-<a href=#882 id=882 data-nosnippet>882</a><span class="doccomment">/// A module's configured relative fee is above what the module accepts.
-<a href=#883 id=883 data-nosnippet>883</a>///
-<a href=#884 id=884 data-nosnippet>884</a>/// Every module that charges a relative fee validates it the same way in its
-<a href=#885 id=885 data-nosnippet>885</a>/// own `FeeConsensus::new`, so the failure is named once here rather than once
-<a href=#886 id=886 data-nosnippet>886</a>/// per module.
-<a href=#887 id=887 data-nosnippet>887</a></span><span class="attr">#[derive(Debug, Error)]
-<a href=#888 id=888 data-nosnippet>888</a>#[error(<span class="string">"The relative fee of {parts_per_million} parts per million is over the limit of {max}"</span>)]
-<a href=#889 id=889 data-nosnippet>889</a></span><span class="kw">pub struct </span>ExcessiveRelativeFeeError {
-<a href=#890 id=890 data-nosnippet>890</a>    <span class="doccomment">/// The fee that was asked for.
-<a href=#891 id=891 data-nosnippet>891</a>    </span><span class="kw">pub </span>parts_per_million: u64,
-<a href=#892 id=892 data-nosnippet>892</a>    <span class="doccomment">/// The largest relative fee the module accepts.
-<a href=#893 id=893 data-nosnippet>893</a>    </span><span class="kw">pub </span>max: u64,
-<a href=#894 id=894 data-nosnippet>894</a>}
+<a href=#811 id=811 data-nosnippet>811</a><span class="kw">impl </span>Debug <span class="kw">for </span>DkgMessageG1 {
+<a href=#812 id=812 data-nosnippet>812</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>std::fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; std::fmt::Result {
+<a href=#813 id=813 data-nosnippet>813</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#814 id=814 data-nosnippet>814</a>            <span class="self">Self</span>::Hash(hash) =&gt; f.debug_tuple(<span class="string">"Hash"</span>).field(hash).finish(),
+<a href=#815 id=815 data-nosnippet>815</a>            <span class="self">Self</span>::Commitment(commitment) =&gt; f.debug_tuple(<span class="string">"Commitment"</span>).field(commitment).finish(),
+<a href=#816 id=816 data-nosnippet>816</a>            <span class="self">Self</span>::Share(<span class="kw">_</span>) =&gt; f.write_str(<span class="string">"Share(&lt;redacted&gt;)"</span>),
+<a href=#817 id=817 data-nosnippet>817</a>        }
+<a href=#818 id=818 data-nosnippet>818</a>    }
+<a href=#819 id=819 data-nosnippet>819</a>}
+<a href=#820 id=820 data-nosnippet>820</a>
+<a href=#821 id=821 data-nosnippet>821</a><span class="attr">#[derive(PartialEq, Eq, Clone, Encodable, Decodable)]
+<a href=#822 id=822 data-nosnippet>822</a></span><span class="kw">pub enum </span>DkgMessageG2 {
+<a href=#823 id=823 data-nosnippet>823</a>    Hash(sha256::Hash),
+<a href=#824 id=824 data-nosnippet>824</a>    Commitment(Vec&lt;G2Projective&gt;),
+<a href=#825 id=825 data-nosnippet>825</a>    Share(Scalar),
+<a href=#826 id=826 data-nosnippet>826</a>}
+<a href=#827 id=827 data-nosnippet>827</a>
+<a href=#828 id=828 data-nosnippet>828</a><span class="kw">impl </span>Debug <span class="kw">for </span>DkgMessageG2 {
+<a href=#829 id=829 data-nosnippet>829</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>std::fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; std::fmt::Result {
+<a href=#830 id=830 data-nosnippet>830</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#831 id=831 data-nosnippet>831</a>            <span class="self">Self</span>::Hash(hash) =&gt; f.debug_tuple(<span class="string">"Hash"</span>).field(hash).finish(),
+<a href=#832 id=832 data-nosnippet>832</a>            <span class="self">Self</span>::Commitment(commitment) =&gt; f.debug_tuple(<span class="string">"Commitment"</span>).field(commitment).finish(),
+<a href=#833 id=833 data-nosnippet>833</a>            <span class="self">Self</span>::Share(<span class="kw">_</span>) =&gt; f.write_str(<span class="string">"Share(&lt;redacted&gt;)"</span>),
+<a href=#834 id=834 data-nosnippet>834</a>        }
+<a href=#835 id=835 data-nosnippet>835</a>    }
+<a href=#836 id=836 data-nosnippet>836</a>}
+<a href=#837 id=837 data-nosnippet>837</a>
+<a href=#838 id=838 data-nosnippet>838</a><span class="comment">// TODO: Remove the Serde encoding as soon as the p2p layer drops it as
+<a href=#839 id=839 data-nosnippet>839</a>// requirement
+<a href=#840 id=840 data-nosnippet>840</a></span><span class="kw">impl </span>Serialize <span class="kw">for </span>DkgMessageG1 {
+<a href=#841 id=841 data-nosnippet>841</a>    <span class="kw">fn </span>serialize&lt;S&gt;(<span class="kw-2">&amp;</span><span class="self">self</span>, serializer: S) -&gt; <span class="prelude-ty">Result</span>&lt;S::Ok, S::Error&gt;
+<a href=#842 id=842 data-nosnippet>842</a>    <span class="kw">where
+<a href=#843 id=843 data-nosnippet>843</a>        </span>S: Serializer,
+<a href=#844 id=844 data-nosnippet>844</a>    {
+<a href=#845 id=845 data-nosnippet>845</a>        <span class="self">self</span>.consensus_encode_to_hex().serialize(serializer)
+<a href=#846 id=846 data-nosnippet>846</a>    }
+<a href=#847 id=847 data-nosnippet>847</a>}
+<a href=#848 id=848 data-nosnippet>848</a>
+<a href=#849 id=849 data-nosnippet>849</a><span class="kw">impl</span>&lt;<span class="lifetime">'de</span>&gt; Deserialize&lt;<span class="lifetime">'de</span>&gt; <span class="kw">for </span>DkgMessageG1 {
+<a href=#850 id=850 data-nosnippet>850</a>    <span class="kw">fn </span>deserialize&lt;D&gt;(deserializer: D) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, D::Error&gt;
+<a href=#851 id=851 data-nosnippet>851</a>    <span class="kw">where
+<a href=#852 id=852 data-nosnippet>852</a>        </span>D: Deserializer&lt;<span class="lifetime">'de</span>&gt;,
+<a href=#853 id=853 data-nosnippet>853</a>    {
+<a href=#854 id=854 data-nosnippet>854</a>        <span class="self">Self</span>::consensus_decode_hex(
+<a href=#855 id=855 data-nosnippet>855</a>            <span class="kw-2">&amp;</span>String::deserialize(deserializer)<span class="question-mark">?</span>,
+<a href=#856 id=856 data-nosnippet>856</a>            <span class="kw-2">&amp;</span>ModuleDecoderRegistry::default(),
+<a href=#857 id=857 data-nosnippet>857</a>        )
+<a href=#858 id=858 data-nosnippet>858</a>        .map_err(|e| serde::de::Error::custom(e.fmt_compact()))
+<a href=#859 id=859 data-nosnippet>859</a>    }
+<a href=#860 id=860 data-nosnippet>860</a>}
+<a href=#861 id=861 data-nosnippet>861</a>
+<a href=#862 id=862 data-nosnippet>862</a><span class="comment">// TODO: Remove the Serde encoding as soon as the p2p layer drops it as
+<a href=#863 id=863 data-nosnippet>863</a>// requirement
+<a href=#864 id=864 data-nosnippet>864</a></span><span class="kw">impl </span>Serialize <span class="kw">for </span>DkgMessageG2 {
+<a href=#865 id=865 data-nosnippet>865</a>    <span class="kw">fn </span>serialize&lt;S&gt;(<span class="kw-2">&amp;</span><span class="self">self</span>, serializer: S) -&gt; <span class="prelude-ty">Result</span>&lt;S::Ok, S::Error&gt;
+<a href=#866 id=866 data-nosnippet>866</a>    <span class="kw">where
+<a href=#867 id=867 data-nosnippet>867</a>        </span>S: Serializer,
+<a href=#868 id=868 data-nosnippet>868</a>    {
+<a href=#869 id=869 data-nosnippet>869</a>        <span class="self">self</span>.consensus_encode_to_hex().serialize(serializer)
+<a href=#870 id=870 data-nosnippet>870</a>    }
+<a href=#871 id=871 data-nosnippet>871</a>}
+<a href=#872 id=872 data-nosnippet>872</a>
+<a href=#873 id=873 data-nosnippet>873</a><span class="kw">impl</span>&lt;<span class="lifetime">'de</span>&gt; Deserialize&lt;<span class="lifetime">'de</span>&gt; <span class="kw">for </span>DkgMessageG2 {
+<a href=#874 id=874 data-nosnippet>874</a>    <span class="kw">fn </span>deserialize&lt;D&gt;(deserializer: D) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, D::Error&gt;
+<a href=#875 id=875 data-nosnippet>875</a>    <span class="kw">where
+<a href=#876 id=876 data-nosnippet>876</a>        </span>D: Deserializer&lt;<span class="lifetime">'de</span>&gt;,
+<a href=#877 id=877 data-nosnippet>877</a>    {
+<a href=#878 id=878 data-nosnippet>878</a>        <span class="self">Self</span>::consensus_decode_hex(
+<a href=#879 id=879 data-nosnippet>879</a>            <span class="kw-2">&amp;</span>String::deserialize(deserializer)<span class="question-mark">?</span>,
+<a href=#880 id=880 data-nosnippet>880</a>            <span class="kw-2">&amp;</span>ModuleDecoderRegistry::default(),
+<a href=#881 id=881 data-nosnippet>881</a>        )
+<a href=#882 id=882 data-nosnippet>882</a>        .map_err(|e| serde::de::Error::custom(e.fmt_compact()))
+<a href=#883 id=883 data-nosnippet>883</a>    }
+<a href=#884 id=884 data-nosnippet>884</a>}
+<a href=#885 id=885 data-nosnippet>885</a>
+<a href=#886 id=886 data-nosnippet>886</a><span class="doccomment">/// Key under which the federation name can be sent to client in the `meta` part
+<a href=#887 id=887 data-nosnippet>887</a>/// of the config
+<a href=#888 id=888 data-nosnippet>888</a></span><span class="kw">pub const </span>META_FEDERATION_NAME_KEY: <span class="kw-2">&amp;</span>str = <span class="string">"federation_name"</span>;
+<a href=#889 id=889 data-nosnippet>889</a>
+<a href=#890 id=890 data-nosnippet>890</a><span class="kw">pub fn </span>load_from_file&lt;T: DeserializeOwned&gt;(path: <span class="kw-2">&amp;</span>Path) -&gt; <span class="prelude-ty">Result</span>&lt;T, ConfigFileError&gt; {
+<a href=#891 id=891 data-nosnippet>891</a>    <span class="kw">let </span>contents = std::fs::read(path).map_err(|source| ConfigFileError::Io {
+<a href=#892 id=892 data-nosnippet>892</a>        path: path.to_owned(),
+<a href=#893 id=893 data-nosnippet>893</a>        source,
+<a href=#894 id=894 data-nosnippet>894</a>    })<span class="question-mark">?</span>;
 <a href=#895 id=895 data-nosnippet>895</a>
-<a href=#896 id=896 data-nosnippet>896</a><span class="doccomment">/// Failure to look up or cast a module configuration.
-<a href=#897 id=897 data-nosnippet>897</a></span><span class="attr">#[derive(Debug, Error)]
-<a href=#898 id=898 data-nosnippet>898</a>#[non_exhaustive]
-<a href=#899 id=899 data-nosnippet>899</a></span><span class="kw">pub enum </span>ModuleConfigError {
-<a href=#900 id=900 data-nosnippet>900</a>    <span class="doccomment">/// No module with this instance id exists in the config.
-<a href=#901 id=901 data-nosnippet>901</a>    </span><span class="attr">#[error(<span class="string">"Client config for module id {id} not found"</span>)]
-<a href=#902 id=902 data-nosnippet>902</a>    </span>ModuleNotFound { id: ModuleInstanceId },
-<a href=#903 id=903 data-nosnippet>903</a>    <span class="doccomment">/// No module of this kind exists in the config.
-<a href=#904 id=904 data-nosnippet>904</a>    </span><span class="attr">#[error(<span class="string">"Module kind {kind} not found"</span>)]
-<a href=#905 id=905 data-nosnippet>905</a>    </span>KindNotFound { kind: ModuleKind },
-<a href=#906 id=906 data-nosnippet>906</a>    <span class="doccomment">/// The decoded module config is not of the requested type.
-<a href=#907 id=907 data-nosnippet>907</a>    </span><span class="attr">#[error(<span class="string">"Client module config of kind {kind} is not a {expected}"</span>)]
-<a href=#908 id=908 data-nosnippet>908</a>    </span>WrongType {
-<a href=#909 id=909 data-nosnippet>909</a>        kind: ModuleKind,
-<a href=#910 id=910 data-nosnippet>910</a>        expected: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
-<a href=#911 id=911 data-nosnippet>911</a>    },
-<a href=#912 id=912 data-nosnippet>912</a>    <span class="doccomment">/// The module config is still in its raw, undecoded form because no
-<a href=#913 id=913 data-nosnippet>913</a>    /// decoder for its kind was available; see
-<a href=#914 id=914 data-nosnippet>914</a>    /// [`ClientModuleConfig::redecode_raw`].
-<a href=#915 id=915 data-nosnippet>915</a>    </span><span class="attr">#[error(<span class="string">"Client module config for module id {id} of kind {kind} has not been decoded"</span>)]
-<a href=#916 id=916 data-nosnippet>916</a>    </span>NotDecoded {
-<a href=#917 id=917 data-nosnippet>917</a>        id: ModuleInstanceId,
-<a href=#918 id=918 data-nosnippet>918</a>        kind: ModuleKind,
-<a href=#919 id=919 data-nosnippet>919</a>    },
-<a href=#920 id=920 data-nosnippet>920</a>    <span class="doccomment">/// The config references a module kind this build has no support for.
-<a href=#921 id=921 data-nosnippet>921</a>    </span><span class="attr">#[error(<span class="string">"Detected configuration for unsupported module id: {id}, kind: {kind}"</span>)]
-<a href=#922 id=922 data-nosnippet>922</a>    </span>UnsupportedModule {
-<a href=#923 id=923 data-nosnippet>923</a>        id: ModuleInstanceId,
-<a href=#924 id=924 data-nosnippet>924</a>        kind: ModuleKind,
-<a href=#925 id=925 data-nosnippet>925</a>    },
-<a href=#926 id=926 data-nosnippet>926</a>    <span class="doccomment">/// A meta field exists but does not deserialize to the requested type.
-<a href=#927 id=927 data-nosnippet>927</a>    </span><span class="attr">#[error(<span class="string">"Decoding meta field '{key}' failed"</span>)]
-<a href=#928 id=928 data-nosnippet>928</a>    </span>Meta {
-<a href=#929 id=929 data-nosnippet>929</a>        key: String,
-<a href=#930 id=930 data-nosnippet>930</a>        <span class="attr">#[source]
-<a href=#931 id=931 data-nosnippet>931</a>        </span>source: serde_json::Error,
-<a href=#932 id=932 data-nosnippet>932</a>    },
-<a href=#933 id=933 data-nosnippet>933</a>    <span class="doccomment">/// A JSON part of the config failed to (de)serialize.
-<a href=#934 id=934 data-nosnippet>934</a>    </span><span class="attr">#[error(<span class="string">"Invalid JSON in module config"</span>)]
-<a href=#935 id=935 data-nosnippet>935</a>    </span>Json(<span class="attr">#[from] </span>serde_json::Error),
-<a href=#936 id=936 data-nosnippet>936</a>    <span class="doccomment">/// A consensus-encoded part of the config failed to decode.
-<a href=#937 id=937 data-nosnippet>937</a>    </span><span class="attr">#[error(<span class="string">"Invalid consensus encoding in module config"</span>)]
-<a href=#938 id=938 data-nosnippet>938</a>    </span>Decode(<span class="attr">#[from] </span>DecodeError),
-<a href=#939 id=939 data-nosnippet>939</a>}
-<a href=#940 id=940 data-nosnippet>940</a>
-<a href=#941 id=941 data-nosnippet>941</a><span class="doccomment">/// Failure to load a JSON config file.
-<a href=#942 id=942 data-nosnippet>942</a></span><span class="attr">#[derive(Debug, Error)]
-<a href=#943 id=943 data-nosnippet>943</a>#[non_exhaustive]
-<a href=#944 id=944 data-nosnippet>944</a></span><span class="kw">pub enum </span>ConfigFileError {
-<a href=#945 id=945 data-nosnippet>945</a>    <span class="doccomment">/// The file could not be opened or read.
-<a href=#946 id=946 data-nosnippet>946</a>    </span><span class="attr">#[error(<span class="string">"Failed to read config file {}"</span>, path.display())]
-<a href=#947 id=947 data-nosnippet>947</a>    </span>Io {
-<a href=#948 id=948 data-nosnippet>948</a>        path: PathBuf,
-<a href=#949 id=949 data-nosnippet>949</a>        <span class="attr">#[source]
-<a href=#950 id=950 data-nosnippet>950</a>        </span>source: std::io::Error,
-<a href=#951 id=951 data-nosnippet>951</a>    },
-<a href=#952 id=952 data-nosnippet>952</a>    <span class="doccomment">/// The file is not valid JSON for the requested type.
-<a href=#953 id=953 data-nosnippet>953</a>    </span><span class="attr">#[error(<span class="string">"Invalid JSON in config file {}"</span>, path.display())]
-<a href=#954 id=954 data-nosnippet>954</a>    </span>Json {
-<a href=#955 id=955 data-nosnippet>955</a>        path: PathBuf,
-<a href=#956 id=956 data-nosnippet>956</a>        <span class="attr">#[source]
-<a href=#957 id=957 data-nosnippet>957</a>        </span>source: serde_json::Error,
-<a href=#958 id=958 data-nosnippet>958</a>    },
+<a href=#896 id=896 data-nosnippet>896</a>    serde_json::from_slice(<span class="kw-2">&amp;</span>contents).map_err(|source| ConfigFileError::Json {
+<a href=#897 id=897 data-nosnippet>897</a>        path: path.to_owned(),
+<a href=#898 id=898 data-nosnippet>898</a>        source,
+<a href=#899 id=899 data-nosnippet>899</a>    })
+<a href=#900 id=900 data-nosnippet>900</a>}
+<a href=#901 id=901 data-nosnippet>901</a>
+<a href=#902 id=902 data-nosnippet>902</a><span class="doccomment">/// A module's configured relative fee is above what the module accepts.
+<a href=#903 id=903 data-nosnippet>903</a>///
+<a href=#904 id=904 data-nosnippet>904</a>/// Every module that charges a relative fee validates it the same way in its
+<a href=#905 id=905 data-nosnippet>905</a>/// own `FeeConsensus::new`, so the failure is named once here rather than once
+<a href=#906 id=906 data-nosnippet>906</a>/// per module.
+<a href=#907 id=907 data-nosnippet>907</a></span><span class="attr">#[derive(Debug, Error)]
+<a href=#908 id=908 data-nosnippet>908</a>#[error(<span class="string">"The relative fee of {parts_per_million} parts per million is over the limit of {max}"</span>)]
+<a href=#909 id=909 data-nosnippet>909</a></span><span class="kw">pub struct </span>ExcessiveRelativeFeeError {
+<a href=#910 id=910 data-nosnippet>910</a>    <span class="doccomment">/// The fee that was asked for.
+<a href=#911 id=911 data-nosnippet>911</a>    </span><span class="kw">pub </span>parts_per_million: u64,
+<a href=#912 id=912 data-nosnippet>912</a>    <span class="doccomment">/// The largest relative fee the module accepts.
+<a href=#913 id=913 data-nosnippet>913</a>    </span><span class="kw">pub </span>max: u64,
+<a href=#914 id=914 data-nosnippet>914</a>}
+<a href=#915 id=915 data-nosnippet>915</a>
+<a href=#916 id=916 data-nosnippet>916</a><span class="doccomment">/// Failure to look up or cast a module configuration.
+<a href=#917 id=917 data-nosnippet>917</a></span><span class="attr">#[derive(Debug, Error)]
+<a href=#918 id=918 data-nosnippet>918</a>#[non_exhaustive]
+<a href=#919 id=919 data-nosnippet>919</a></span><span class="kw">pub enum </span>ModuleConfigError {
+<a href=#920 id=920 data-nosnippet>920</a>    <span class="doccomment">/// No module with this instance id exists in the config.
+<a href=#921 id=921 data-nosnippet>921</a>    </span><span class="attr">#[error(<span class="string">"Client config for module id {id} not found"</span>)]
+<a href=#922 id=922 data-nosnippet>922</a>    </span>ModuleNotFound { id: ModuleInstanceId },
+<a href=#923 id=923 data-nosnippet>923</a>    <span class="doccomment">/// No module of this kind exists in the config.
+<a href=#924 id=924 data-nosnippet>924</a>    </span><span class="attr">#[error(<span class="string">"Module kind {kind} not found"</span>)]
+<a href=#925 id=925 data-nosnippet>925</a>    </span>KindNotFound { kind: ModuleKind },
+<a href=#926 id=926 data-nosnippet>926</a>    <span class="doccomment">/// The decoded module config is not of the requested type.
+<a href=#927 id=927 data-nosnippet>927</a>    </span><span class="attr">#[error(<span class="string">"Client module config of kind {kind} is not a {expected}"</span>)]
+<a href=#928 id=928 data-nosnippet>928</a>    </span>WrongType {
+<a href=#929 id=929 data-nosnippet>929</a>        kind: ModuleKind,
+<a href=#930 id=930 data-nosnippet>930</a>        expected: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
+<a href=#931 id=931 data-nosnippet>931</a>    },
+<a href=#932 id=932 data-nosnippet>932</a>    <span class="doccomment">/// The module config is still in its raw, undecoded form because no
+<a href=#933 id=933 data-nosnippet>933</a>    /// decoder for its kind was available; see
+<a href=#934 id=934 data-nosnippet>934</a>    /// [`ClientModuleConfig::redecode_raw`].
+<a href=#935 id=935 data-nosnippet>935</a>    </span><span class="attr">#[error(<span class="string">"Client module config for module id {id} of kind {kind} has not been decoded"</span>)]
+<a href=#936 id=936 data-nosnippet>936</a>    </span>NotDecoded {
+<a href=#937 id=937 data-nosnippet>937</a>        id: ModuleInstanceId,
+<a href=#938 id=938 data-nosnippet>938</a>        kind: ModuleKind,
+<a href=#939 id=939 data-nosnippet>939</a>    },
+<a href=#940 id=940 data-nosnippet>940</a>    <span class="doccomment">/// The config references a module kind this build has no support for.
+<a href=#941 id=941 data-nosnippet>941</a>    </span><span class="attr">#[error(<span class="string">"Detected configuration for unsupported module id: {id}, kind: {kind}"</span>)]
+<a href=#942 id=942 data-nosnippet>942</a>    </span>UnsupportedModule {
+<a href=#943 id=943 data-nosnippet>943</a>        id: ModuleInstanceId,
+<a href=#944 id=944 data-nosnippet>944</a>        kind: ModuleKind,
+<a href=#945 id=945 data-nosnippet>945</a>    },
+<a href=#946 id=946 data-nosnippet>946</a>    <span class="doccomment">/// A meta field exists but does not deserialize to the requested type.
+<a href=#947 id=947 data-nosnippet>947</a>    </span><span class="attr">#[error(<span class="string">"Decoding meta field '{key}' failed"</span>)]
+<a href=#948 id=948 data-nosnippet>948</a>    </span>Meta {
+<a href=#949 id=949 data-nosnippet>949</a>        key: String,
+<a href=#950 id=950 data-nosnippet>950</a>        <span class="attr">#[source]
+<a href=#951 id=951 data-nosnippet>951</a>        </span>source: serde_json::Error,
+<a href=#952 id=952 data-nosnippet>952</a>    },
+<a href=#953 id=953 data-nosnippet>953</a>    <span class="doccomment">/// A JSON part of the config failed to (de)serialize.
+<a href=#954 id=954 data-nosnippet>954</a>    </span><span class="attr">#[error(<span class="string">"Invalid JSON in module config"</span>)]
+<a href=#955 id=955 data-nosnippet>955</a>    </span>Json(<span class="attr">#[from] </span>serde_json::Error),
+<a href=#956 id=956 data-nosnippet>956</a>    <span class="doccomment">/// A consensus-encoded part of the config failed to decode.
+<a href=#957 id=957 data-nosnippet>957</a>    </span><span class="attr">#[error(<span class="string">"Invalid consensus encoding in module config"</span>)]
+<a href=#958 id=958 data-nosnippet>958</a>    </span>Decode(<span class="attr">#[from] </span>DecodeError),
 <a href=#959 id=959 data-nosnippet>959</a>}
 <a href=#960 id=960 data-nosnippet>960</a>
-<a href=#961 id=961 data-nosnippet>961</a><span class="attr">#[cfg(test)]
-<a href=#962 id=962 data-nosnippet>962</a></span><span class="kw">mod </span>tests;
+<a href=#961 id=961 data-nosnippet>961</a><span class="doccomment">/// Failure to load a JSON config file.
+<a href=#962 id=962 data-nosnippet>962</a></span><span class="attr">#[derive(Debug, Error)]
+<a href=#963 id=963 data-nosnippet>963</a>#[non_exhaustive]
+<a href=#964 id=964 data-nosnippet>964</a></span><span class="kw">pub enum </span>ConfigFileError {
+<a href=#965 id=965 data-nosnippet>965</a>    <span class="doccomment">/// The file could not be opened or read.
+<a href=#966 id=966 data-nosnippet>966</a>    </span><span class="attr">#[error(<span class="string">"Failed to read config file {}"</span>, path.display())]
+<a href=#967 id=967 data-nosnippet>967</a>    </span>Io {
+<a href=#968 id=968 data-nosnippet>968</a>        path: PathBuf,
+<a href=#969 id=969 data-nosnippet>969</a>        <span class="attr">#[source]
+<a href=#970 id=970 data-nosnippet>970</a>        </span>source: std::io::Error,
+<a href=#971 id=971 data-nosnippet>971</a>    },
+<a href=#972 id=972 data-nosnippet>972</a>    <span class="doccomment">/// The file is not valid JSON for the requested type.
+<a href=#973 id=973 data-nosnippet>973</a>    </span><span class="attr">#[error(<span class="string">"Invalid JSON in config file {}"</span>, path.display())]
+<a href=#974 id=974 data-nosnippet>974</a>    </span>Json {
+<a href=#975 id=975 data-nosnippet>975</a>        path: PathBuf,
+<a href=#976 id=976 data-nosnippet>976</a>        <span class="attr">#[source]
+<a href=#977 id=977 data-nosnippet>977</a>        </span>source: serde_json::Error,
+<a href=#978 id=978 data-nosnippet>978</a>    },
+<a href=#979 id=979 data-nosnippet>979</a>}
+<a href=#980 id=980 data-nosnippet>980</a>
+<a href=#981 id=981 data-nosnippet>981</a><span class="attr">#[cfg(test)]
+<a href=#982 id=982 data-nosnippet>982</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>
