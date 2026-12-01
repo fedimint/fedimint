@@ -67,27 +67,27 @@
 <a href=#67 id=67 data-nosnippet>67</a><span class="kw">use </span>fedimint_core::{Amount, OutPoint, PeerId, apply, async_trait_maybe_send};
 <a href=#68 id=68 data-nosnippet>68</a><span class="kw">use </span>fedimint_derive_secret::DerivableSecret;
 <a href=#69 id=69 data-nosnippet>69</a><span class="kw">use </span>fedimint_mintv2_common::config::{FeeConsensus, MintClientConfig, client_denominations};
-<a href=#70 id=70 data-nosnippet>70</a><span class="kw">use </span>fedimint_mintv2_common::{
-<a href=#71 id=71 data-nosnippet>71</a>    Denomination, KIND, MintCommonInit, MintInput, MintModuleTypes, MintOutput, Note, RecoveryItem,
-<a href=#72 id=72 data-nosnippet>72</a>    verify_note,
-<a href=#73 id=73 data-nosnippet>73</a>};
-<a href=#74 id=74 data-nosnippet>74</a><span class="kw">use </span>futures::{StreamExt, pin_mut};
-<a href=#75 id=75 data-nosnippet>75</a><span class="kw">use </span>itertools::Itertools;
-<a href=#76 id=76 data-nosnippet>76</a><span class="kw">use </span>serde::{Deserialize, Serialize};
-<a href=#77 id=77 data-nosnippet>77</a><span class="kw">use </span>serde_json::Value;
-<a href=#78 id=78 data-nosnippet>78</a><span class="kw">use </span>tbs::AggregatePublicKey;
-<a href=#79 id=79 data-nosnippet>79</a><span class="kw">use </span>thiserror::Error;
-<a href=#80 id=80 data-nosnippet>80</a>
-<a href=#81 id=81 data-nosnippet>81</a><span class="kw">use </span><span class="kw">crate</span>::api::MintV2ModuleApi;
-<a href=#82 id=82 data-nosnippet>82</a><span class="kw">use </span><span class="kw">crate</span>::client_db::SpendableNoteKey;
-<a href=#83 id=83 data-nosnippet>83</a><span class="kw">pub use </span><span class="kw">crate</span>::ecash::ECash;
-<a href=#84 id=84 data-nosnippet>84</a><span class="kw">use </span><span class="kw">crate</span>::input::{InputSMCommon, InputSMState, InputStateMachine};
-<a href=#85 id=85 data-nosnippet>85</a><span class="kw">use </span><span class="kw">crate</span>::issuance::NoteIssuanceRequest;
-<a href=#86 id=86 data-nosnippet>86</a><span class="kw">use </span><span class="kw">crate</span>::output::{MintOutputStateMachine, OutputSMCommon, OutputSMState};
-<a href=#87 id=87 data-nosnippet>87</a><span class="kw">use </span><span class="kw">crate</span>::receive::{ReceiveSMState, ReceiveStateMachine};
-<a href=#88 id=88 data-nosnippet>88</a>
-<a href=#89 id=89 data-nosnippet>89</a><span class="kw">const </span>TARGET_PER_DENOMINATION: usize = <span class="number">3</span>;
-<a href=#90 id=90 data-nosnippet>90</a><span class="kw">const </span>SLICE_SIZE: u64 = <span class="number">10000</span>;
+<a href=#70 id=70 data-nosnippet>70</a><span class="kw">use </span>fedimint_mintv2_common::endpoint_constants::RECOVERY_SLICE_SIZE;
+<a href=#71 id=71 data-nosnippet>71</a><span class="kw">use </span>fedimint_mintv2_common::{
+<a href=#72 id=72 data-nosnippet>72</a>    Denomination, KIND, MintCommonInit, MintInput, MintModuleTypes, MintOutput, Note, RecoveryItem,
+<a href=#73 id=73 data-nosnippet>73</a>    verify_note,
+<a href=#74 id=74 data-nosnippet>74</a>};
+<a href=#75 id=75 data-nosnippet>75</a><span class="kw">use </span>futures::{StreamExt, pin_mut};
+<a href=#76 id=76 data-nosnippet>76</a><span class="kw">use </span>itertools::Itertools;
+<a href=#77 id=77 data-nosnippet>77</a><span class="kw">use </span>serde::{Deserialize, Serialize};
+<a href=#78 id=78 data-nosnippet>78</a><span class="kw">use </span>serde_json::Value;
+<a href=#79 id=79 data-nosnippet>79</a><span class="kw">use </span>tbs::AggregatePublicKey;
+<a href=#80 id=80 data-nosnippet>80</a><span class="kw">use </span>thiserror::Error;
+<a href=#81 id=81 data-nosnippet>81</a>
+<a href=#82 id=82 data-nosnippet>82</a><span class="kw">use </span><span class="kw">crate</span>::api::MintV2ModuleApi;
+<a href=#83 id=83 data-nosnippet>83</a><span class="kw">use </span><span class="kw">crate</span>::client_db::SpendableNoteKey;
+<a href=#84 id=84 data-nosnippet>84</a><span class="kw">pub use </span><span class="kw">crate</span>::ecash::ECash;
+<a href=#85 id=85 data-nosnippet>85</a><span class="kw">use </span><span class="kw">crate</span>::input::{InputSMCommon, InputSMState, InputStateMachine};
+<a href=#86 id=86 data-nosnippet>86</a><span class="kw">use </span><span class="kw">crate</span>::issuance::NoteIssuanceRequest;
+<a href=#87 id=87 data-nosnippet>87</a><span class="kw">use </span><span class="kw">crate</span>::output::{MintOutputStateMachine, OutputSMCommon, OutputSMState};
+<a href=#88 id=88 data-nosnippet>88</a><span class="kw">use </span><span class="kw">crate</span>::receive::{ReceiveSMState, ReceiveStateMachine};
+<a href=#89 id=89 data-nosnippet>89</a>
+<a href=#90 id=90 data-nosnippet>90</a><span class="kw">const </span>TARGET_PER_DENOMINATION: usize = <span class="number">3</span>;
 <a href=#91 id=91 data-nosnippet>91</a><span class="doccomment">/// How long a guardian sits out after failing to answer a slice request.
 <a href=#92 id=92 data-nosnippet>92</a></span><span class="kw">const </span>PEER_READMISSION: Duration = Duration::from_secs(<span class="number">60</span>);
 <a href=#93 id=93 data-nosnippet>93</a><span class="doccomment">/// How long a single peer is given to answer a slice request.
@@ -287,11 +287,11 @@
 <a href=#287 id=287 data-nosnippet>287</a>        <span class="kw">let </span>peer_pool = PeerPool::new(args.api().all_peers());
 <a href=#288 id=288 data-nosnippet>288</a>
 <a href=#289 id=289 data-nosnippet>289</a>        <span class="kw">let </span><span class="kw-2">mut </span>recovery_stream = futures::stream::iter(
-<a href=#290 id=290 data-nosnippet>290</a>            (state.next_index..state.total_items).step_by(SLICE_SIZE <span class="kw">as </span>usize),
+<a href=#290 id=290 data-nosnippet>290</a>            (state.next_index..state.total_items).step_by(RECOVERY_SLICE_SIZE <span class="kw">as </span>usize),
 <a href=#291 id=291 data-nosnippet>291</a>        )
 <a href=#292 id=292 data-nosnippet>292</a>        .map(|start| {
 <a href=#293 id=293 data-nosnippet>293</a>            <span class="kw">let </span>api = args.module_api().clone();
-<a href=#294 id=294 data-nosnippet>294</a>            <span class="kw">let </span>end = std::cmp::min(start + SLICE_SIZE, state.total_items);
+<a href=#294 id=294 data-nosnippet>294</a>            <span class="kw">let </span>end = std::cmp::min(start + RECOVERY_SLICE_SIZE, state.total_items);
 <a href=#295 id=295 data-nosnippet>295</a>
 <a href=#296 id=296 data-nosnippet>296</a>            <span class="kw">async move </span>{ (start, end, api.fetch_recovery_slice_hash(start, end).<span class="kw">await</span>) }
 <a href=#297 id=297 data-nosnippet>297</a>        })
