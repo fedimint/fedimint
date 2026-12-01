@@ -1915,34 +1915,13 @@ impl Client {
         task_group: &TaskGroup,
         client_span: &Span,
     ) -> Result<ApiVersionSet, ApiVersionDiscoveryError> {
-        if let Some(mut v) = db
-            .begin_transaction_nc()
-            .await
-            .get_value(&CachedApiVersionSetKey)
-            .await
+        if let Some(cached) = Self::load_cached_api_version_set(
+            db,
+            &Self::supported_api_versions_summary_static(config, module_init),
+            NumPeers::from(config.global.api_endpoints.len()),
+        )
+        .await
         {
-            let client_versions = Self::supported_api_versions_summary_static(config, module_init);
-            if Self::api_version_set_lacks_modules(&client_versions, &v.0)
-                && let Some(healed) = Self::heal_cached_api_version_set(
-                    &client_versions,
-                    &v.0,
-                    &Self::load_peers_last_api_versions(
-                        db,
-                        NumPeers::from(config.global.api_endpoints.len()),
-                    )
-                    .await,
-                )
-            {
-                info!(
-                    target: LOG_CLIENT,
-                    "Cached common api versions lacked supported modules, rewriting"
-                );
-                let mut dbtx = db.begin_transaction().await;
-                Self::write_api_version_cache(&mut dbtx.to_ref_nc(), healed.clone()).await;
-                dbtx.commit_tx().await;
-                v = CachedApiVersionSet(healed);
-            }
-
             client_span.in_scope(|| {
                 debug!(
                     target: LOG_CLIENT,
@@ -1982,7 +1961,7 @@ impl Client {
                 },
             );
 
-            return Ok(v.0);
+            return Ok(cached);
         }
 
         info!(
@@ -1999,6 +1978,38 @@ impl Client {
             true,
         )
         .await
+    }
+
+    /// The cached common api versions, with any module the client supports
+    /// but the cache lacks added from the stored peer summaries. The repair
+    /// stays in memory and the background refresh rewrites the cache, since
+    /// a write here could put an older set over a refresh that just
+    /// committed.
+    async fn load_cached_api_version_set(
+        db: &Database,
+        client_versions: &SupportedApiVersionsSummary,
+        num_peers: NumPeers,
+    ) -> Option<ApiVersionSet> {
+        let cached = db
+            .begin_transaction_nc()
+            .await
+            .get_value(&CachedApiVersionSetKey)
+            .await?
+            .0;
+        if Self::api_version_set_lacks_modules(client_versions, &cached)
+            && let Some(healed) = Self::heal_cached_api_version_set(
+                client_versions,
+                &cached,
+                &Self::load_peers_last_api_versions(db, num_peers).await,
+            )
+        {
+            info!(
+                target: LOG_CLIENT,
+                "Cached common api versions lacked supported modules, adding them from stored peer versions"
+            );
+            return Some(healed);
+        }
+        Some(cached)
     }
 
     fn api_version_set_lacks_modules(

@@ -30,7 +30,7 @@ use fedimint_core::module::{
 };
 use fedimint_core::runtime::timeout;
 use fedimint_core::task::TaskGroup;
-use fedimint_core::{Amount, PeerId};
+use fedimint_core::{Amount, NumPeers, PeerId};
 use fedimint_derive_secret::DerivableSecret;
 use futures::{StreamExt as _, poll};
 use tokio::select;
@@ -39,7 +39,10 @@ use tokio::task::yield_now;
 
 use super::{Client, ModuleRecoveryFuture, RecoveryStatus};
 use crate::ClientHandle;
-use crate::db::ClientModuleRecovery;
+use crate::db::{
+    CachedApiVersionSet, CachedApiVersionSetKey, ClientModuleRecovery, PeerLastApiVersionsSummary,
+    PeerLastApiVersionsSummaryKey,
+};
 use crate::error::RecoveryError;
 use crate::meta::MetaService;
 use crate::oplog::OperationLog;
@@ -1119,6 +1122,47 @@ fn heal_cached_api_version_set_adds_missing_module() {
     assert!(
         Client::heal_cached_api_version_set(&client_versions, &cached, &BTreeMap::new()).is_none(),
         "Without stored peer summaries the cache is left alone"
+    );
+}
+
+#[tokio::test]
+async fn cached_api_version_set_is_healed_on_load_without_a_write() {
+    let db = Database::new(MemDatabase::new(), ModuleRegistry::default());
+    let mut dbtx = db.begin_transaction().await;
+    dbtx.insert_entry(
+        &CachedApiVersionSetKey,
+        &CachedApiVersionSet(ApiVersionSet {
+            core: ApiVersion { major: 0, minor: 0 },
+            modules: BTreeMap::new(),
+        }),
+    )
+    .await;
+    dbtx.insert_entry(
+        &PeerLastApiVersionsSummaryKey(PeerId::from(0)),
+        &PeerLastApiVersionsSummary(api_versions_summary(&[1, 2])),
+    )
+    .await;
+    dbtx.commit_tx().await;
+
+    // No peer is reachable here, so only the stored summary can add them.
+    let loaded =
+        Client::load_cached_api_version_set(&db, &api_versions_summary(&[1, 2]), NumPeers::from(1))
+            .await
+            .expect("A cache is stored");
+    assert_eq!(
+        loaded.modules.keys().copied().collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    let stored = db
+        .begin_transaction_nc()
+        .await
+        .get_value(&CachedApiVersionSetKey)
+        .await
+        .expect("The cache is still stored");
+    assert!(
+        stored.0.modules.is_empty(),
+        "The repair stays in memory, so it can't write over a newer refresh"
     );
 }
 
