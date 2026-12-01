@@ -42,7 +42,7 @@ You can create a Fedimint in two ways:
 ### Step By Step Ceremony
 1. **Install & Launch `fedimintd`:**
     Each participating guardian runs their own instance of fedimintd.
-	See below [self-hosted solutions](#self-hosted-solutions) or [hosted solutions](#hosted-solutions) for installation options.
+	See [self-hosted solutions](#self-hosted-solutions) below for installation options.
 2. **Set Passwords:**
 	Each guardian sets two environment variables before starting fedimintd: `FM_PASSWORD_UI` (gates the admin UI login form) and `FM_PASSWORD_API` (gates admin RPCs on the public WS/iroh API). They can be the same value. Either is optional: unset `FM_PASSWORD_UI` serves the UI without a login form (only safe when `FM_BIND_UI` stays on a trusted interface — the default `127.0.0.1`), and unset `FM_PASSWORD_API` makes admin RPCs return 401 unconditionally. `FM_PASSWORD_UI` falls back to a `password.private` file in the data dir for backwards compatibility; `FM_PASSWORD_API` never does, since the public API is always network-reachable and must be enabled explicitly.
 3. **Generate Setup Code:**
@@ -84,10 +84,6 @@ and solutions for variety of cases.
 * [`./docker` directory](../docker/README.md) - for information regarding Docker support.
 * [Fedimint NixOS Deployment Repo](https://github.com/fedimint/nixos-deployment) - an example template for setting up Fedimint using NixOS server.
 
-
-## Hosted solutions
-
-* [Clovyr hosted Fedimint](https://clovyr.app/tag/fedimint)
 
 ## Help and support
 
