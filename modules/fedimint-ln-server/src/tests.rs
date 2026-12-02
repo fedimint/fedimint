@@ -12,6 +12,7 @@ use fedimint_core::envs::BitcoinRpcConfig;
 use fedimint_core::module::registry::{ModuleDecoderRegistry, ModuleRegistry};
 use fedimint_core::module::{Amounts, ApiEndpointContext, InputMeta, TransactionItemAmounts};
 use fedimint_core::secp256k1::{Keypair, PublicKey, SECP256K1, generate_keypair};
+use fedimint_core::setup_code::WalletDescriptorKind;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::SafeUrl;
 use fedimint_core::{Amount, ChainId, Feerate, InPoint, NumPeers, OutPoint, PeerId, TransactionId};
@@ -102,6 +103,7 @@ fn build_configs_for(peer_count: u16) -> (Vec<LightningConfig>, LightningClientC
     let args = fedimint_server_core::ConfigGenModuleArgs {
         network: Network::Regtest,
         disable_base_fees: false,
+        descriptor_kind: WalletDescriptorKind::default(),
     };
     let server_cfg = ServerModuleInit::trusted_dealer_gen(&LightningInit, &peers, &args);
 
