@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use async_channel::Sender;
+use async_channel::{Receiver, Sender};
 use bitcoin::hashes::{Hash, sha256};
 use fedimint_core::PeerId;
 use fedimint_core::config::P2PMessage;
@@ -23,6 +23,12 @@ use super::keychain::Keychain;
 
 #[cfg(test)]
 mod tests;
+
+// Only one session is being completed at a time. Allow a small burst of
+// replies without retaining a large backlog of whole session outcomes.
+const PENDING_SESSION_OUTCOMES: usize = 4;
+
+type PeerOutcome = (PeerId, SignedSessionOutcome);
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Hasher;
@@ -53,6 +59,11 @@ pub struct Network {
 }
 
 impl Network {
+    pub(in crate::consensus) fn signed_outcome_channel()
+    -> (Sender<PeerOutcome>, Receiver<PeerOutcome>) {
+        async_channel::bounded(PENDING_SESSION_OUTCOMES)
+    }
+
     /// Connect the Aleph session to guardian P2P and the engine's catch-up
     /// channels.
     pub fn new(
@@ -157,7 +168,8 @@ impl aleph_bft::Network<NetworkData> for Network {
                 P2PMessage::SignedSessionOutcome(encoded_outcome) => {
                     match encoded_outcome.try_into_inner(&self.decoders) {
                         Ok(outcome) => {
-                            // The unbounded session channel may close before Aleph stops.
+                            // Drop the reply if the queue is full or closed. Waiting for space
+                            // here would block Aleph traffic; API catch-up can recover the session.
                             let _ = self.signed_outcomes_sender.try_send((peer_id, outcome));
                         }
                         Err(err) => {
