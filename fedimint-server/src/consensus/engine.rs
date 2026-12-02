@@ -957,23 +957,11 @@ impl ConsensusEngine {
             "Processing consensus item"
         );
 
-        self.ci_status_senders
-            .get(&peer)
-            .expect("No ci status sender for peer")
-            .send_replace(Some(session_index));
-
-        CONSENSUS_PEER_CONTRIBUTION_SESSION_IDX
-            .with_label_values(&[
-                &self.cfg.local.identity.to_usize().to_string(),
-                &peer.to_usize().to_string(),
-            ])
-            .set(session_index as i64);
-
         let mut attempt: usize = 1;
 
         let outcome = loop {
             match self
-                .process_consensus_item_attempt(item_index, &item, peer)
+                .process_consensus_item_attempt(session_index, item_index, &item, peer)
                 .await
             {
                 Ok(outcome) => break outcome,
@@ -1014,6 +1002,22 @@ impl ConsensusEngine {
         Ok(())
     }
 
+    /// Records that `peer` contributed an ordered item to `session_index`, for
+    /// the peer status API and the contribution gauge.
+    fn record_contribution(&self, session_index: u64, peer: PeerId) {
+        self.ci_status_senders
+            .get(&peer)
+            .expect("No ci status sender for peer")
+            .send_replace(Some(session_index));
+
+        CONSENSUS_PEER_CONTRIBUTION_SESSION_IDX
+            .with_label_values(&[
+                &self.cfg.local.identity.to_usize().to_string(),
+                &peer.to_usize().to_string(),
+            ])
+            .set(session_index as i64);
+    }
+
     /// Process a single ordered consensus item in one database transaction.
     ///
     /// The outer `Err` means the transaction could not be committed and the
@@ -1021,6 +1025,7 @@ impl ConsensusEngine {
     /// means the item itself was rejected, which is a normal, final outcome.
     async fn process_consensus_item_attempt(
         &self,
+        session_index: u64,
         item_index: u64,
         item: &ConsensusItem,
         peer: PeerId,
@@ -1032,8 +1037,10 @@ impl ConsensusEngine {
         // When we recover from a mid-session crash aleph bft will replay the units that
         // were already processed before the crash. We therefore skip all consensus
         // items until we have seen every previously accepted items again.
-        if let Some(replay) =
-            check_replayed_item(&mut dbtx.to_ref_nc(), item_index, item, peer).await
+        if let Some(replay) = admit_item(&mut dbtx.to_ref_nc(), item_index, item, peer, || {
+            self.record_contribution(session_index, peer);
+        })
+        .await
         {
             return Ok(replay);
         }
@@ -1261,18 +1268,29 @@ pub async fn get_finished_session_count_static(dbtx: &mut DatabaseTransaction<'_
         .map_or(0, |entry| (entry.0.0) + 1)
 }
 
-/// Looks up an ordered item among the items this session already accepted.
+/// Decides whether an ordered item is new to this session.
 ///
-/// `None` means the item is new and has to be processed. `Some(Ok(()))` means
-/// it is an exact replay of an accepted item, which is skipped. `Some(Err(_))`
-/// means a different item was accepted at this index, which is discarded.
-async fn check_replayed_item(
+/// `None` means the item is new: `on_new_item` has been called to record the
+/// peer's contribution and the item has to be processed. `Some(Ok(()))` means
+/// it is an exact replay of an accepted item, which is skipped.
+/// `Some(Err(_))` means a different item was accepted at this index, which is
+/// discarded. In both `Some` cases nothing is recorded.
+///
+/// Only replays of *accepted* items are recognized, as only those are
+/// persisted. A rejected item leaves no trace, so if aleph bft replays one
+/// after a restart it is indistinguishable from a fresh rejection and is
+/// still recorded as a contribution.
+async fn admit_item(
     dbtx: &mut DatabaseTransaction<'_>,
     item_index: u64,
     item: &ConsensusItem,
     peer: PeerId,
+    on_new_item: impl FnOnce(),
 ) -> Option<anyhow::Result<()>> {
-    let existing_item = dbtx.get_value(&AcceptedItemKey(item_index)).await?;
+    let Some(existing_item) = dbtx.get_value(&AcceptedItemKey(item_index)).await else {
+        on_new_item();
+        return None;
+    };
 
     if existing_item.item == *item && existing_item.peer == peer {
         return Some(Ok(()));

@@ -3,7 +3,9 @@ use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::session_outcome::{AcceptedItem, ConsensusItem};
 
-use super::{ScheduledShutdown, ShutdownRequest, check_replayed_item, due_shutdown};
+use std::cell::Cell;
+
+use super::{ScheduledShutdown, ShutdownRequest, admit_item, due_shutdown};
 use crate::consensus::db::AcceptedItemKey;
 
 #[test]
@@ -31,7 +33,7 @@ fn item(variant: u64) -> ConsensusItem {
 }
 
 #[tokio::test]
-async fn replay_check_tells_new_replayed_and_conflicting_items_apart() {
+async fn contribution_is_recorded_only_for_items_not_already_accepted() {
     let db: Database = MemDatabase::new().into();
 
     let mut dbtx = db.begin_transaction().await;
@@ -47,32 +49,33 @@ async fn replay_check_tells_new_replayed_and_conflicting_items_apart() {
 
     let mut dbtx = db.begin_transaction_nc().await;
 
-    // Nothing was accepted at this index yet, so the item must be processed.
-    assert!(
-        check_replayed_item(&mut dbtx, 4, &item(1), PeerId::from(0))
-            .await
-            .is_none()
-    );
+    // Runs `admit_item` the way the engine does and reports the decision along
+    // with whether a contribution was recorded.
+    let mut admit = async |index, item: &ConsensusItem, peer| {
+        let recorded = Cell::new(false);
+        let decision = admit_item(&mut dbtx, index, item, PeerId::from(peer), || {
+            recorded.set(true);
+        })
+        .await;
+        (decision, recorded.get())
+    };
 
-    // The very same item from the same peer is a replay and is skipped.
-    assert!(
-        check_replayed_item(&mut dbtx, 3, &item(1), PeerId::from(0))
-            .await
-            .expect("an accepted item exists at this index")
-            .is_ok()
-    );
+    // Nothing was accepted at this index yet: the item is processed and counts.
+    let (decision, recorded) = admit(4, &item(1), 0).await;
+    assert!(decision.is_none());
+    assert!(recorded);
 
-    // A different item, or the same item from another peer, is a conflict.
-    assert!(
-        check_replayed_item(&mut dbtx, 3, &item(2), PeerId::from(0))
-            .await
-            .expect("an accepted item exists at this index")
-            .is_err()
-    );
-    assert!(
-        check_replayed_item(&mut dbtx, 3, &item(1), PeerId::from(1))
-            .await
-            .expect("an accepted item exists at this index")
-            .is_err()
-    );
+    // The very same item from the same peer is a replay: skipped, not counted.
+    let (decision, recorded) = admit(3, &item(1), 0).await;
+    assert!(decision.expect("accepted item exists").is_ok());
+    assert!(!recorded);
+
+    // A different item, or the same item from another peer, is a conflict:
+    // discarded, not counted.
+    let (decision, recorded) = admit(3, &item(2), 0).await;
+    assert!(decision.expect("accepted item exists").is_err());
+    assert!(!recorded);
+    let (decision, recorded) = admit(3, &item(1), 1).await;
+    assert!(decision.expect("accepted item exists").is_err());
+    assert!(!recorded);
 }
