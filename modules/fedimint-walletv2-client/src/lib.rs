@@ -1116,12 +1116,17 @@ impl WalletClientModule {
         let module = self.clone();
         let handle = task_group.make_handle();
 
-        task_group.spawn_cancellable_with_span(client_span.clone(), "output-scanner", async move {
+        task_group.spawn_cancellable_with_span(client_span.clone(), "address-seeder", async move {
             // Every account is seeded, not just the ones the user has opened:
             // a restored seed may have been paid into any of them, and an
             // account whose frontier was never derived would never be scanned
             // for. Not filtered by what the primary module supports: this runs
             // from `init`, before the client handle the query needs is set.
+            //
+            // Seeding runs in its own task so the output scanner can claim
+            // deposits to the accounts seeded so far instead of waiting for
+            // every account's CPU-bound search; the scanner only persists its
+            // progress once every account is seeded (see `check_outputs`).
             //
             // Each account reads its stored index with a short-lived transaction,
             // runs the search with no transaction open, and inserts the result in
@@ -1152,9 +1157,21 @@ impl WalletClientModule {
                     .await;
                 dbtx.commit_tx().await;
             }
+        });
+
+        let module = self.clone();
+        let handle = task_group.make_handle();
+
+        task_group.spawn_cancellable_with_span(client_span.clone(), "output-scanner", async move {
+            // Scan position used while some account is still unseeded; it is
+            // never persisted, see `check_outputs`.
+            let mut provisional_output_index = 0;
 
             loop {
-                match module.check_outputs(&handle).await {
+                match module
+                    .check_outputs(&handle, &mut provisional_output_index)
+                    .await
+                {
                     Ok(skip_wait) => {
                         if skip_wait {
                             continue;
@@ -1170,10 +1187,26 @@ impl WalletClientModule {
         });
     }
 
-    async fn check_outputs(&self, handle: &TaskHandle) -> Result<bool, CheckOutputsError> {
+    /// Scans the next slice of federation outputs for deposits to our
+    /// addresses and claims them.
+    ///
+    /// Until every account has been seeded with its first valid index, the
+    /// address set is incomplete: an output paid to an unseeded account would
+    /// not match, and persisting the scan position past it would skip it for
+    /// good. So while seeding is in progress the scan only advances
+    /// `provisional_output_index` in memory, claiming deposits to the accounts
+    /// seeded so far, and leaves [`NextOutputIndexKey`] untouched. The first
+    /// scan after seeding completes restarts from the persisted position with
+    /// every account's addresses; outputs claimed in the meantime are reported
+    /// as spent by then and are skipped.
+    async fn check_outputs(
+        &self,
+        handle: &TaskHandle,
+        provisional_output_index: &mut u64,
+    ) -> Result<bool, CheckOutputsError> {
         let mut dbtx = self.db.begin_transaction_nc().await;
 
-        let next_output_index = dbtx.get_value(&NextOutputIndexKey).await.unwrap_or(0);
+        let persisted_output_index = dbtx.get_value(&NextOutputIndexKey).await.unwrap_or(0);
 
         // Every account's indices come out of one prefix scan, already tagged
         // with the account they belong to.
@@ -1204,6 +1237,16 @@ impl WalletClientModule {
                 .and_modify(|highest| *highest = (*highest).max(i))
                 .or_insert(i);
         }
+
+        let all_accounts_seeded = Account::ALL
+            .iter()
+            .all(|account| frontier.contains_key(account));
+
+        let next_output_index = if all_accounts_seeded {
+            persisted_output_index
+        } else {
+            persisted_output_index.max(*provisional_output_index)
+        };
 
         let outputs = self
             .module_api
@@ -1261,12 +1304,16 @@ impl WalletClientModule {
                 }
             }
 
-            let mut dbtx = self.db.begin_transaction().await;
+            if all_accounts_seeded {
+                let mut dbtx = self.db.begin_transaction().await;
 
-            dbtx.insert_entry(&NextOutputIndexKey, &(output.index + 1))
-                .await;
+                dbtx.insert_entry(&NextOutputIndexKey, &(output.index + 1))
+                    .await;
 
-            dbtx.commit_tx_result().await?;
+                dbtx.commit_tx_result().await?;
+            } else {
+                *provisional_output_index = output.index + 1;
+            }
         }
 
         debug!(
@@ -1275,6 +1322,7 @@ impl WalletClientModule {
             returned_num,
             matched_num,
             valid_indices_num = valid_indices.len(),
+            all_accounts_seeded,
             "Scanning for outputs"
         );
 
