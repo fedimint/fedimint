@@ -75,6 +75,7 @@ z32 = { workspace = true }
 [dev-dependencies]
 test-log = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
 
 [build-dependencies]
 fedimint-build = { workspace = true }
