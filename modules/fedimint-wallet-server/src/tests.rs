@@ -347,3 +347,66 @@ fn check_vote_environment(test: &str, setting: Option<&str>, expected: bool) {
         "{test} didn't check the wallet voting environment: {stderr}"
     );
 }
+
+/// Peg-out selection releases all outputs from the same coinbase together at
+/// the first mineable block and never removes them from the owned UTXO set.
+#[tokio::test]
+async fn coinbase_outputs_become_selectable_at_maturity() {
+    use fedimint_core::db::mem_impl::MemDatabase;
+    use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
+
+    let db = Database::new(MemDatabase::new(), Default::default());
+    let mut dbtx = db.begin_transaction_nc().await;
+    let mut block = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
+    // Historical single-guardian wallets use a 1-of-1 P2WSH descriptor,
+    // unlike today's single-guardian P2WPKH deposit index.
+    let descriptor: PegInDescriptor =
+        "wsh(sortedmulti(1,0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798))"
+            .parse()
+            .unwrap();
+    block.txdata[0].output[0].script_pubkey = descriptor.script_pubkey();
+    let other_output = block.txdata[0].output[0].clone();
+    block.txdata[0].output.push(other_output);
+    let reward = block.txdata[0].compute_txid();
+    let regular = Txid::from_byte_array([2; 32]);
+    let utxo = SpendableUTXO {
+        tweak: [0; 33],
+        amount: Amount::from_sat(1000),
+    };
+    for (txid, vout) in [(reward, 0), (reward, 1), (regular, 0)] {
+        dbtx.insert_new_entry(&UTXOKey(OutPoint { txid, vout }), &utxo)
+            .await;
+    }
+    // A height-500 coinbase can be spent at height 600. With a ten-block
+    // finality delay, scanning 589 implies a tip of at least 599.
+    let active = fedimint_wallet_common::COINBASE_MATURITY_MODULE_CONSENSUS_VERSION;
+    super::update_coinbase_window(
+        &mut dbtx,
+        super::ModuleConsensusVersion::new(2, 3),
+        500,
+        10,
+        &block,
+    )
+    .await;
+    assert_eq!(super::eligible_peg_out_utxos(&mut dbtx).await.len(), 3);
+    super::update_coinbase_window(&mut dbtx, active, 500, 10, &block).await;
+    for height in 501..589 {
+        block.txdata[0].lock_time = bitcoin::absolute::LockTime::from_consensus(height);
+        super::update_coinbase_window(&mut dbtx, active, height, 10, &block).await;
+    }
+    let eligible = super::eligible_peg_out_utxos(&mut dbtx).await;
+    assert_eq!(eligible.len(), 1);
+    assert_eq!(eligible[0].0.0.txid, regular);
+    assert!(
+        dbtx.get_value(&UTXOKey(OutPoint {
+            txid: reward,
+            vout: 0
+        }))
+        .await
+        .is_some()
+    );
+    super::update_coinbase_window(&mut dbtx, active, 589, 10, &block).await;
+    assert_eq!(super::eligible_peg_out_utxos(&mut dbtx).await.len(), 3);
+}
+
+mod coinbase;
