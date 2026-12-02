@@ -3707,25 +3707,42 @@ impl Gateway {
             ))
         })?;
 
-        Ok(self
-            .public_key_v2(federation_id)
-            .await
-            .map(|module_public_key| RoutingInfo {
-                lightning_public_key: context.lightning_public_key,
-                lightning_alias: Some(context.lightning_alias.clone()),
-                module_public_key,
-                send_fee_default,
-                // The base fee ensures that the gateway does not loose sats sending the payment due
-                // to fees paid on the transaction claiming the outgoing contract or
-                // subsequent transactions spending the newly issued ecash
-                send_fee_minimum: transaction_fee,
-                expiration_delta_default: 1440,
-                expiration_delta_minimum: EXPIRATION_DELTA_MINIMUM_V2,
-                // The base fee ensures that the gateway does not loose sats receiving the payment
-                // due to fees paid on the transaction funding the incoming contract
-                receive_fee: transaction_fee,
-                receive_enabled,
-            }))
+        let Some(module_public_key) = self.public_key_v2(federation_id).await else {
+            return Ok(None);
+        };
+
+        let channels = context.lnrpc.list_channels().await?.channels;
+        let max_inbound_payment_msat = channels
+            .iter()
+            .filter(|channel| channel.is_active)
+            .map(|channel| channel.inbound_liquidity_sats.saturating_mul(1000))
+            .max()
+            .unwrap_or_default();
+        let max_outbound_payment_msat = channels
+            .iter()
+            .filter(|channel| channel.is_active)
+            .map(|channel| channel.outbound_liquidity_sats.saturating_mul(1000))
+            .max()
+            .unwrap_or_default();
+
+        Ok(Some(RoutingInfo {
+            lightning_public_key: context.lightning_public_key,
+            lightning_alias: Some(context.lightning_alias.clone()),
+            module_public_key,
+            send_fee_default,
+            // The base fee ensures that the gateway does not loose sats sending the payment due
+            // to fees paid on the transaction claiming the outgoing contract or
+            // subsequent transactions spending the newly issued ecash
+            send_fee_minimum: transaction_fee,
+            expiration_delta_default: 1440,
+            expiration_delta_minimum: EXPIRATION_DELTA_MINIMUM_V2,
+            // The base fee ensures that the gateway does not loose sats receiving the payment
+            // due to fees paid on the transaction funding the incoming contract
+            receive_fee: transaction_fee,
+            receive_enabled,
+            max_inbound_payment_msat: Some(max_inbound_payment_msat),
+            max_outbound_payment_msat: Some(max_outbound_payment_msat),
+        }))
     }
 
     /// Instructs this gateway to pay a Lightning network invoice via the LNv2
@@ -3783,6 +3800,15 @@ impl Gateway {
         if !payment_info.receive_enabled {
             return Err(PublicGatewayError::ReceiveDisabled {
                 federation_id_prefix: payload.federation_id.to_prefix(),
+            });
+        }
+
+        if let Some(capacity_msat) = payment_info.max_inbound_payment_msat
+            && payload.amount.msats > capacity_msat
+        {
+            return Err(PublicGatewayError::InboundCapacityExceeded {
+                amount_msat: payload.amount.msats,
+                capacity_msat,
             });
         }
 

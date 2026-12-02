@@ -643,6 +643,16 @@ Monitor your liquidity across all three layers:
 - **Outbound liquidity** - How much you can send via Lightning (green in channel bars)
 - **Ecash per federation** - Your capacity for incoming payments (shown in federation card headers)
 
+LNv2 clients can query a gateway's public `/routing_info` endpoint before
+receiving or sending. Its `max_inbound_payment_msat` and
+`max_outbound_payment_msat` fields are snapshots based on the largest active
+channel in each direction, rather than a sum that could assume multi-channel
+routing. The gateway rejects invoice creation above the reported inbound
+capacity, and the LNv2 client refuses an over-capacity send before funding its
+contract. These estimates can become stale as payments change channel balances
+and do not guarantee a route; clients should still handle later payment
+failures.
+
 #### Payment Summary
 
 The **Payment Summary** card shows aggregate statistics for the last 24 hours:
