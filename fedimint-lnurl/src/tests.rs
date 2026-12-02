@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -207,55 +210,163 @@ fn parse_verify_response_lud_21() {
     assert!(verify.preimage.is_some());
 }
 
-#[tokio::test]
-async fn hanging_server_times_out() {
-    let port = hanging_server().await;
-    let client = LnurlClient::with_timeout(Duration::from_millis(500));
+const PAY_JSON: &str = r#"{"tag":"payRequest","callback":"http://127.0.0.1:1/cb","metadata":"[]","minSendable":1000,"maxSendable":100000000}"#;
 
-    let err = tokio::time::timeout(
-        Duration::from_secs(5),
-        client.request(&format!("http://127.0.0.1:{port}/lnurl")),
-    )
-    .await
-    .expect("request exceeded bounded test timeout")
-    .expect_err("server never responds");
+/// Accepts one connection, sends valid headers promptly, then withholds the
+/// rest of the body.
+async fn stalled_body_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("local_addr").port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"tag\"",
+            )
+            .await;
+        std::future::pending::<()>().await;
+    });
+    port
+}
 
-    assert!(
-        matches!(err, LnurlError::Http(ref e) if e.is_timeout()),
-        "{err:?}"
-    );
+/// Serves keep-alive responses on every connection and counts how many
+/// connections were accepted.
+async fn keep_alive_server(json: &'static str) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("local_addr").port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                        json.len(),
+                    );
+                    if stream.write_all(response.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, accepted)
+}
+
+async fn within_bound<T>(fut: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .expect("request exceeded bounded test timeout")
+}
+
+fn pay_response(callback: String) -> PayResponse {
+    PayResponse {
+        tag: "payRequest".to_string(),
+        callback,
+        metadata: "[]".to_string(),
+        min_sendable: 1000,
+        max_sendable: 100_000_000,
+    }
 }
 
 #[tokio::test]
-async fn refused_connection_is_an_http_error() {
+async fn hanging_server_times_out_on_every_method() {
+    let client = LnurlClient::with_timeout(Duration::from_millis(500));
+
+    let port = hanging_server().await;
+    let err = within_bound(client.request(&format!("http://127.0.0.1:{port}/lnurl")))
+        .await
+        .expect_err("server never responds");
+    assert!(err.is_timeout(), "{err:?}");
+
+    let port = hanging_server().await;
+    let pay = pay_response(format!("http://127.0.0.1:{port}/cb"));
+    let err = within_bound(client.get_invoice(&pay, 1000))
+        .await
+        .expect_err("server never responds");
+    assert!(err.is_timeout(), "{err:?}");
+
+    let port = hanging_server().await;
+    let err = within_bound(client.verify_invoice(&format!("http://127.0.0.1:{port}/verify")))
+        .await
+        .expect_err("server never responds");
+    assert!(err.is_timeout(), "{err:?}");
+}
+
+#[tokio::test]
+async fn stalled_body_is_a_timeout_not_a_decode_error() {
+    let client = LnurlClient::with_timeout(Duration::from_millis(500));
+
+    let port = stalled_body_server().await;
+    let err = within_bound(client.request(&format!("http://127.0.0.1:{port}/lnurl")))
+        .await
+        .expect_err("body never completes");
+    assert!(err.is_timeout(), "{err:?}");
+
+    let port = stalled_body_server().await;
+    let pay = pay_response(format!("http://127.0.0.1:{port}/cb"));
+    let err = within_bound(client.get_invoice(&pay, 1000))
+        .await
+        .expect_err("body never completes");
+    assert!(err.is_timeout(), "{err:?}");
+
+    let port = stalled_body_server().await;
+    let err = within_bound(client.verify_invoice(&format!("http://127.0.0.1:{port}/verify")))
+        .await
+        .expect_err("body never completes");
+    assert!(err.is_timeout(), "{err:?}");
+}
+
+#[tokio::test]
+async fn invalid_json_is_a_decode_error() {
+    let port = json_server("not json").await;
+    let client = LnurlClient::new();
+
+    let err = client
+        .request(&format!("http://127.0.0.1:{port}/lnurl"))
+        .await
+        .expect_err("body is not json");
+
+    assert!(matches!(err, LnurlError::Decode(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn refused_connection_is_a_connect_error_without_url() {
+    // Bind then drop, so the port is known to refuse connections.
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("local_addr").port()
+    };
     let client = LnurlClient::with_timeout(Duration::from_secs(5));
 
     let err = client
-        .request("http://127.0.0.1:1/lnurl")
+        .request(&format!("http://127.0.0.1:{port}/private/path"))
         .await
-        .expect_err("port 1 is unreachable");
+        .expect_err("connection refused");
 
-    assert!(matches!(err, LnurlError::Http(_)), "{err:?}");
-    assert!(!err.to_string().is_empty(), "{err:?}");
+    assert!(
+        matches!(err, LnurlError::Http(ref e) if e.is_connect()),
+        "{err:?}"
+    );
+    assert!(!err.is_timeout(), "{err:?}");
+    assert!(!format!("{err:?}").contains("/private/path"), "{err:?}");
+    assert!(!err.to_string().contains("/private/path"), "{err}");
 }
 
 #[tokio::test]
-async fn client_can_make_multiple_requests() {
-    let pay_port = json_server(
-        r#"{"tag":"payRequest","callback":"https://example.com/cb","metadata":"[]","minSendable":1000,"maxSendable":100000000}"#,
-    )
-    .await;
-    let verify_port = json_server(r#"{"status":"OK","settled":false,"preimage":null}"#).await;
-
+async fn client_reuses_one_connection_across_requests() {
+    let (port, accepted) = keep_alive_server(PAY_JSON).await;
     let client = LnurlClient::new();
+    let url = format!("http://127.0.0.1:{port}/lnurl");
 
-    client
-        .request(&format!("http://127.0.0.1:{pay_port}/lnurl"))
-        .await
-        .expect("first request");
+    client.request(&url).await.expect("first request");
+    client.request(&url).await.expect("second request");
 
-    client
-        .verify_invoice(&format!("http://127.0.0.1:{verify_port}/verify"))
-        .await
-        .expect("second request");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }

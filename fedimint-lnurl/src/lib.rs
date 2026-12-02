@@ -186,15 +186,8 @@ impl LnurlClient {
 
     /// Fetches and parses an LNURL-pay metadata response from `url`.
     pub async fn request(&self, url: &str) -> Result<PayResponse, LnurlError> {
-        self.http
-            .get(url)
-            .timeout(self.timeout)
-            .send()
-            .await
-            .map_err(LnurlError::Http)?
-            .json::<LnurlResponse<PayResponse>>()
-            .await
-            .map_err(LnurlError::Http)?
+        self.get_json::<LnurlResponse<PayResponse>>(url)
+            .await?
             .into_result()
             .map_err(LnurlError::Lnurl)
     }
@@ -228,15 +221,8 @@ impl LnurlClient {
         let callback_url = format!("{}{}amount={}", response.callback, separator, amount_msat);
 
         let invoice = self
-            .http
-            .get(&callback_url)
-            .timeout(self.timeout)
-            .send()
-            .await
-            .map_err(LnurlError::Http)?
-            .json::<LnurlResponse<InvoiceResponse>>()
-            .await
-            .map_err(LnurlError::Http)?
+            .get_json::<LnurlResponse<InvoiceResponse>>(&callback_url)
+            .await?
             .into_result()
             .map_err(LnurlError::Lnurl)?;
 
@@ -251,30 +237,84 @@ impl LnurlClient {
 
     /// Verifies a payment via LUD-21 at `url`.
     pub async fn verify_invoice(&self, url: &str) -> Result<VerifyResponse, LnurlError> {
-        self.http
+        self.get_json::<LnurlResponse<VerifyResponse>>(url)
+            .await?
+            .into_result()
+            .map_err(LnurlError::Lnurl)
+    }
+
+    /// GETs `url` and decodes the body as JSON, with the timeout covering both
+    /// sending the request and reading the body.
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, LnurlError> {
+        let response = self
+            .http
             .get(url)
             .timeout(self.timeout)
             .send()
             .await
-            .map_err(LnurlError::Http)?
-            .json::<LnurlResponse<VerifyResponse>>()
+            .map_err(LnurlError::from_transport)?;
+
+        // Read the body separately from decoding it, so a stalled body is
+        // reported as a timeout rather than a JSON decode failure.
+        let body = response
+            .bytes()
             .await
-            .map_err(LnurlError::Http)?
-            .into_result()
-            .map_err(LnurlError::Lnurl)
+            .map_err(LnurlError::from_transport_body)?;
+
+        serde_json::from_slice(&body).map_err(LnurlError::Decode)
     }
 }
 
 /// Error returned by [`LnurlClient`] methods.
+///
+/// Errors never carry the request URL, since LNURL callback and verify URLs
+/// can embed private paths that callers might log.
 #[derive(Debug, thiserror::Error)]
 pub enum LnurlError {
-    /// Network-level failure: DNS, TLS, connection, timeout, or JSON decode.
+    /// The request deadline passed, either before the response headers arrived
+    /// or while the body was being read.
+    #[error("request timed out")]
+    Timeout,
+
+    /// Network-level failure: DNS, TLS, connection, or reading the response.
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
+
+    /// The response body was not valid for the expected LNURL type.
+    #[error("invalid response: {0}")]
+    Decode(serde_json::Error),
 
     /// Application-level error returned by the LNURL server.
     #[error("{0}")]
     Lnurl(String),
+}
+
+impl LnurlError {
+    /// Whether the request failed because the deadline passed.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout)
+    }
+
+    fn from_transport(e: reqwest::Error) -> Self {
+        if e.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Http(e.without_url())
+        }
+    }
+
+    /// Like [`Self::from_transport`], for errors raised while reading the
+    /// body. reqwest's wasm backend wraps the aborted read of a body that
+    /// outlived the deadline as a decode error, so that is a timeout here too.
+    /// Actual JSON decoding happens afterwards and is reported as
+    /// [`Self::Decode`].
+    fn from_transport_body(e: reqwest::Error) -> Self {
+        if e.is_timeout() || (cfg!(target_arch = "wasm32") && e.is_decode()) {
+            Self::Timeout
+        } else {
+            Self::Http(e.without_url())
+        }
+    }
 }
 
 #[cfg(test)]
