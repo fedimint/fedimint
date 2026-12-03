@@ -1,0 +1,12 @@
+Runtime hunk of facebook/rocksdb@e687ca79b42ca8673de8ad50c97f3e8b9eefe414.
+
+--- a/db/db_impl/db_impl_files.cc
++++ b/db/db_impl/db_impl_files.cc
+@@ -280,4 +280,7 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
+       mutex_.AssertHeld();
+       --pending_purge_obsolete_files_;
++      if (pending_purge_obsolete_files_ == 0) {
++        bg_cv_.SignalAll();
++      }
+     }
+   });
