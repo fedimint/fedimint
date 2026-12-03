@@ -156,3 +156,81 @@ fn endpoints_that_merely_contain_await_are_not_misclassified() {
         IROH_REQUEST_TIMEOUT_DEFAULT,
     );
 }
+
+/// The client's Iroh 1.0 endpoint offers the hybrid post-quantum key exchange,
+/// and still reaches guardians that only offer classical groups.
+#[tokio::test]
+async fn iroh_next_client_offers_post_quantum_key_exchange() {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use iroh_next::endpoint::presets::{Empty, Minimal};
+    use iroh_next::{Endpoint, RelayMode};
+    use tokio_rustls::rustls::crypto::CryptoProvider;
+    use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group;
+
+    const ALPN: &[u8] = b"test-api";
+
+    // `None` is iroh's ring provider, which only offers classical groups: the
+    // key exchange of current guardian releases.
+    let server = async |provider: Option<CryptoProvider>| {
+        let builder = match provider {
+            Some(provider) => Endpoint::builder(Empty).crypto_provider(Arc::new(provider)),
+            None => Endpoint::builder(Minimal),
+        };
+        let server = builder
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("valid bind address")
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .expect("test server binds");
+        let listener = server.clone();
+        let task = fedimint_core::runtime::spawn("test iroh accept loop", async move {
+            while let Some(incoming) = listener.accept().await {
+                if let Ok(connection) = incoming.await {
+                    fedimint_core::runtime::spawn("test iroh connection", async move {
+                        connection.closed().await
+                    });
+                }
+            }
+        });
+        (server, task)
+    };
+    let (ml_kem_only, ml_kem_task) = server(Some(CryptoProvider {
+        kx_groups: vec![kx_group::X25519MLKEM768],
+        ..fedimint_core::rustls::crypto_provider()
+    }))
+    .await;
+    let (classical, classical_task) = server(None).await;
+
+    let connector = IrohConnector::new_no_overrides(
+        None,
+        false,
+        true,
+        Arc::new(tokio::sync::watch::channel(0).0),
+    )
+    .await
+    .expect("client endpoints bind");
+    for server in [&ml_kem_only, &classical] {
+        let connection = tokio::time::timeout(
+            Duration::from_secs(10),
+            connector.next.connect(server.addr(), ALPN),
+        )
+        .await;
+        assert!(
+            matches!(connection, Ok(Ok(_))),
+            "{:?}",
+            connection.map(|result| result.map(|_| ()))
+        );
+    }
+
+    connector.next.close().await;
+    for server in [ml_kem_only, classical] {
+        server.close().await;
+    }
+    ml_kem_task.await.expect("server task ends");
+    classical_task.await.expect("server task ends");
+}

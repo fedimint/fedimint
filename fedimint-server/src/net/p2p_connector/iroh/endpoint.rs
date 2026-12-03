@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use fedimint_connectors::iroh::default_iroh_v1_relay_mode;
@@ -18,7 +19,7 @@ use fedimint_core::net::iroh::{IROH_IDLE_TIMEOUT, IROH_KEEP_ALIVE_INTERVAL};
 use fedimint_core::util::SafeUrl;
 use fedimint_logging::LOG_NET_IROH;
 use iroh_next::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
-use iroh_next::endpoint::presets::Minimal;
+use iroh_next::endpoint::presets::Empty;
 use iroh_next::endpoint::{Builder, QuicTransportConfig};
 use iroh_next::{Endpoint, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use tracing::{debug, info, warn};
@@ -47,7 +48,8 @@ pub(super) async fn build_iroh_endpoint(
         )
     };
 
-    let mut builder = Endpoint::builder(Minimal);
+    let mut builder = Endpoint::builder(Empty)
+        .crypto_provider(Arc::new(fedimint_core::rustls::crypto_provider()));
 
     if let Some(iroh_dns) = iroh_dns.map(SafeUrl::to_unsafe) {
         if is_env_var_set_opt(FM_IROH_PKARR_PUBLISHER_ENABLE_ENV).unwrap_or(true) {
