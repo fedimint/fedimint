@@ -117,7 +117,7 @@ fn add_n0_discovery(mut builder: Builder) -> Builder {
     }
 
     // Publish our address as well as resolving peer addresses. Starting from
-    // `Minimal` installs neither half automatically.
+    // `Empty` installs neither half automatically.
     builder = builder
         .address_lookup(PkarrPublisher::n0_dns().addr_filter(guardian_pkarr_addr_filter()))
         .address_lookup(DnsAddressLookup::n0_dns());
