@@ -3,6 +3,7 @@ use std::convert::Infallible;
 use std::fmt::{Debug, Formatter};
 use std::io::{Error, Write};
 use std::mem;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use fedimint_core::util::BoxFuture;
 use fedimint_core::{apply, async_trait_maybe_send};
 use fedimint_eventlog::{DBTransactionEventLogExt as _, Event, EventKind, EventPersistence};
 use fedimint_logging::LOG_CLIENT_REACTOR;
+use futures::FutureExt as _;
 use futures::future::{self, select_all};
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -617,6 +619,9 @@ impl ExecutorInner {
                 state: DynState,
                 outcome: ActiveOrInactiveState,
             },
+            /// The transition function panicked, so nothing was committed and
+            /// the state machine stays as it was
+            Panicked { state: DynState },
             /// New job receiver disconnected, that can only mean termination
             Disconnected,
         }
@@ -752,7 +757,15 @@ impl ExecutorInner {
                                 let module_contexts = &module_contexts;
                                 let global_context_gen = &global_context_gen;
 
-                                let outcome = db
+                                // A transition runs module code that can panic. Catch it
+                                // here, so it only costs the one state machine instead of
+                                // the whole executor and, through the `TaskPanicGuard` of
+                                // its task, every other task of the client.
+                                //
+                                // `AssertUnwindSafe` is fine: a panic skips the commit, so
+                                // the database transaction is dropped without writing
+                                // anything, and `state` is not touched by the transition.
+                                let outcome = AssertUnwindSafe(db
                                     .autocommit::<'_, '_, _, _, Infallible>(
                                         |dbtx, _| {
                                             let state = state.clone();
@@ -823,9 +836,22 @@ impl ExecutorInner {
                                             })
                                         },
                                         None,
-                                    )
-                                    .await
-                                    .expect("autocommit should keep trying to commit (max_attempt: None) and body doesn't return errors");
+                                    ))
+                                    .catch_unwind()
+                                    .await;
+
+                                let outcome = match outcome {
+                                    Ok(outcome) => outcome.expect("autocommit should keep trying to commit (max_attempt: None) and body doesn't return errors"),
+                                    Err(_panic) => {
+                                        error!(
+                                            target: LOG_CLIENT_REACTOR,
+                                            operation_id = %state.operation_id().fmt_short(),
+                                            module_instance = %state.module_instance_id(),
+                                            "State transition panicked, the state machine is left as it was. Please report this bug upstream."
+                                        );
+                                        return ExecutorLoopEvent::Panicked { state };
+                                    }
+                                };
 
                                 debug!(
                                     target: LOG_CLIENT_REACTOR,
@@ -880,6 +906,17 @@ impl ExecutorInner {
                         ?outcome,
                         operation_id = %state.operation_id().fmt_short(), total = futures.len(),
                         "State transition complete"
+                    );
+                }
+                ExecutorLoopEvent::Panicked { state } => {
+                    trace!(
+                        target: LOG_CLIENT_REACTOR,
+                        operation_id = %state.operation_id().fmt_short(), total = futures.len(),
+                        "State transition panicked"
+                    );
+                    assert!(
+                        currently_running_sms.remove(&state),
+                        "State must have been recorded"
                     );
                 }
                 ExecutorLoopEvent::Disconnected => {
