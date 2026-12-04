@@ -251,17 +251,19 @@
         stdToolchains = flakeboxLib.mkStdToolchains toolchainArgs;
 
         # toolchains for the native build (default shell)
-        toolchainNative = flakeboxLib.mkFenixToolchain (
-          toolchainArgs
-          // {
-            targets = (
-              pkgs.lib.getAttrs [
-                "default"
-                "wasm32-unknown"
-              ] stdTargets
-            );
-          }
-        );
+        mkNativeToolchain =
+          nativeTarget:
+          flakeboxLib.mkFenixToolchain (
+            toolchainArgs
+            // {
+              targets = {
+                default = nativeTarget;
+                inherit (stdTargets) wasm32-unknown;
+              };
+            }
+          );
+
+        toolchainNative = mkNativeToolchain stdTargets.default;
 
         # toolchains for the native + wasm build
         toolchainWasm = flakeboxLib.mkFenixToolchain (
@@ -381,6 +383,24 @@
         devShells =
 
           let
+            mkLinkerShell =
+              name:
+              let
+                linkerLib = flakebox.lib.mkLib pkgs {
+                  config.linker = {
+                    bald.enable = name == "bald";
+                    mold.enable = name == "mold";
+                    wild.enable = false;
+                  };
+                };
+              in
+              flakeboxLib.mkDevShell (
+                commonShellArgs
+                // {
+                  toolchain = mkNativeToolchain (linkerLib.mkStdTargets { }).default;
+                }
+              );
+
             commonShellArgs =
               craneMultiBuild.commonEnvsShell
               // craneMultiBuild.commonArgs
@@ -551,6 +571,16 @@
 
             bootstrap = pkgs.mkShell { nativeBuildInputs = with pkgs; [ cachix ]; };
           }
+          //
+            lib.optionalAttrs
+              (lib.elem system [
+                "x86_64-linux"
+                "aarch64-linux"
+              ])
+              {
+                bald = mkLinkerShell "bald";
+                mold = mkLinkerShell "mold";
+              }
           //
             lib.attrsets.optionalAttrs
               (lib.lists.elem system [
