@@ -261,10 +261,10 @@ impl ConsensusEngine {
         connections: DynP2PConnections<P2PMessage>,
         session_index: u64,
     ) -> Option<()> {
-        // A peer only creates units while it either has items to order itself or a
-        // batch of its own still awaits ordering, hence the broadcast is quiescent
-        // on an idle federation and a session can take arbitrarily long in wall
-        // clock time to reach its round limit.
+        // A peer creates units at full pace only while it either has items to order
+        // itself or a batch of its own still awaits ordering. Otherwise it waits for
+        // an item for up to MAX_IDLE_WAIT per unit, hence an idle federation slows
+        // down and a session takes correspondingly longer to reach its round limit.
         //
         // In order to bound a sessions RAM consumption we need to bound its number of
         // units and therefore its number of rounds. Since we use a session to

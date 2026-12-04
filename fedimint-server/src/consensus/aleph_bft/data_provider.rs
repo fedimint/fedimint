@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fedimint_core::TransactionId;
 use fedimint_core::config::ALEPH_BFT_UNIT_BYTE_LIMIT;
@@ -12,6 +12,14 @@ use fedimint_core::session_outcome::ConsensusItem;
 use tokio::sync::watch;
 
 use crate::LOG_CONSENSUS;
+
+/// The longest we wait for an item before creating a unit without data. An
+/// idle federation therefore still completes a round about every 500ms, which
+/// orders an item that only one peer holds within a few rounds and completes a
+/// session of 3600 rounds in about half an hour, well within the default
+/// session timeout of one hour, also in a federation where some guardians do
+/// not run this version yet.
+const MAX_IDLE_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(
     Clone, Debug, PartialEq, Eq, Hash, parity_scale_codec::Encode, parity_scale_codec::Decode,
@@ -93,6 +101,8 @@ impl DataProvider {
 #[async_trait::async_trait]
 impl aleph_bft::DataProvider<UnitData> for DataProvider {
     async fn get_data(&mut self) -> Option<UnitData> {
+        let idle_deadline = tokio::time::Instant::now() + MAX_IDLE_WAIT;
+
         loop {
             // we only attach our signature as no more items can be ordered in this session
             if let Some(signature) = *self.signature_receiver.borrow() {
@@ -152,8 +162,9 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
             // We have nothing to order ourselves. As long as a batch of ours still
             // awaits ordering we keep creating units without data such that the
             // broadcast grows the dag and orders it, otherwise there is no work to be
-            // done and we go quiescent until an item is submitted to us or the session
-            // ends.
+            // done and we slow down: we wait for an item to be submitted to us or the
+            // session to end, but at most MAX_IDLE_WAIT before creating a unit without
+            // data anyway.
             if !self.unordered_batches.is_empty() {
                 return None;
             }
@@ -172,6 +183,7 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
                         pending::<()>().await;
                     }
                 }
+                () = tokio::time::sleep_until(idle_deadline) => return None,
             }
         }
     }
