@@ -154,20 +154,32 @@ impl ConsensusEngine {
 
             let mut item_index = self.pending_accepted_items().await.len() as u64;
 
-            let session_start_time = std::time::Instant::now();
+            // An idle guardian may receive no items at all, since modules only propose
+            // votes their peers would accept, so the session ends on a timer rather
+            // than on the next item.
+            let session_deadline = tokio::time::Instant::now() + Duration::from_mins(1);
 
-            while let Ok(item) = self.submission_receiver.recv().await {
-                if self
-                    .process_consensus_item(session_index, item_index, item, self.identity())
-                    .await
-                    .is_ok()
-                {
-                    item_index += 1;
-                }
+            loop {
+                tokio::select! {
+                    item = self.submission_receiver.recv() => {
+                        let Ok(item) = item else {
+                            break;
+                        };
 
-                // we rely on the module consensus items to notice the timeout
-                if session_start_time.elapsed() > Duration::from_mins(1) {
-                    break;
+                        if self
+                            .process_consensus_item(
+                                session_index,
+                                item_index,
+                                item,
+                                self.identity(),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            item_index += 1;
+                        }
+                    }
+                    () = tokio::time::sleep_until(session_deadline) => break,
                 }
             }
 
