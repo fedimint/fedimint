@@ -1330,6 +1330,105 @@ async fn lnv1_pay_cancels_expired_invoice_never_dispatched() -> anyhow::Result<(
     .await
 }
 
+/// Both sides of LNv1's fee-drift gate after an operator routing-fee hike:
+/// 1. An already-dispatched payment whose contract still covers principal must
+///    resume and claim its escrow on restart rather than cancelling while the
+///    payment settles.
+/// 2. A never-dispatched payment funded under the old fees must still cancel
+///    with `Underfunded`.
+#[tokio::test(flavor = "multi_thread")]
+async fn lnv1_pay_fee_drift_resumes_dispatched_and_cancels_undispatched() -> anyhow::Result<()> {
+    single_federation_test(
+        |gateway, other_lightning_client, fed, user_client, _| async move {
+            let gateway_id = gateway.http_gateway_id().await;
+            let gateway_client = gateway.select_client(fed.id()).await?.into_value();
+            user_client
+                .get_first_module::<DummyClientModule>()?
+                .mock_receive(sats(1000), AmountUnit::BITCOIN)
+                .await;
+
+            let dispatched_invoice = other_lightning_client.invoice(sats(250), None)?;
+            let dispatched_payload =
+                funded_lnv1_pay_payload(&user_client, dispatched_invoice.clone(), &gateway_id)
+                    .await?;
+            let undispatched_invoice: Bolt11Invoice =
+                fedimint_lightning::ILnRpcClient::create_invoice(
+                    &other_lightning_client,
+                    fedimint_lightning::CreateInvoiceRequest {
+                        description: None,
+                        amount_msat: sats(250).msats,
+                        expiry_secs: 3600,
+                        payment_hash: Some(sha256::Hash::hash(&[2; 32])),
+                    },
+                )
+                .await?
+                .invoice
+                .parse()?;
+            let undispatched_payload =
+                funded_lnv1_pay_payload(&user_client, undispatched_invoice, &gateway_id).await?;
+
+            // Simulate pre-restart dispatch for the first invoice only.
+            gateway
+                .get_lightning_context()
+                .await?
+                .lnrpc
+                .pay(dispatched_invoice, 0, Amount::ZERO)
+                .await?;
+
+            // Raise LNv1 routing fees so neither contract covers the new fee
+            // (both still cover principal).
+            gateway
+                .handle_set_fees_msg(SetFeesPayload {
+                    federation_id: Some(fed.id()),
+                    lightning_base: Some(sats(50)),
+                    lightning_parts_per_million: None,
+                    transaction_base: None,
+                    transaction_parts_per_million: None,
+                })
+                .await?;
+
+            let gw_module = gateway_client.get_first_module::<GatewayClientModule>()?;
+
+            let resumed_op = gw_module
+                .gateway_pay_bolt11_invoice(dispatched_payload)
+                .await?;
+            let mut resumed_sub = gw_module
+                .gateway_subscribe_ln_pay(resumed_op)
+                .await?
+                .into_stream();
+            assert_eq!(resumed_sub.ok().await?, GatewayExtPayStates::Created);
+            assert_matches!(
+                resumed_sub.ok().await?,
+                GatewayExtPayStates::Preimage { .. }
+            );
+            assert_matches!(resumed_sub.ok().await?, GatewayExtPayStates::Success { .. });
+
+            let cancelled_op = gw_module
+                .gateway_pay_bolt11_invoice(undispatched_payload)
+                .await?;
+            let mut cancelled_sub = gw_module
+                .gateway_subscribe_ln_pay(cancelled_op)
+                .await?
+                .into_stream();
+            assert_eq!(cancelled_sub.ok().await?, GatewayExtPayStates::Created);
+            assert_matches!(
+                cancelled_sub.ok().await?,
+                GatewayExtPayStates::Canceled {
+                    error: OutgoingPaymentError {
+                        error_type: OutgoingPaymentErrorType::InvalidOutgoingContract {
+                            error: OutgoingContractError::Underfunded(_, _)
+                        },
+                        ..
+                    }
+                }
+            );
+
+            Ok(())
+        },
+    )
+    .await
+}
+
 /// `/pay_invoice` is unauthenticated and its `payment_data` is caller-supplied,
 /// so an amountless BOLT11 invoice reaches `gateway_pay_bolt11_invoice`
 /// directly. It must be rejected as an error rather than panicking: the

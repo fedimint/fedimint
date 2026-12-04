@@ -241,3 +241,96 @@ fn rejects_invoice_amount_that_would_overflow_the_underfunding_check() {
         Ok(())
     );
 }
+
+/// Raising gateway routing fees while a payment is in flight must not fail
+/// validation outright on restart when the contract still covers the invoice
+/// principal: recording `Underfunded` in `fresh_dispatch` lets an already-
+/// dispatched payment resume while still refusing any fresh dispatch.
+#[test]
+fn records_refusal_for_fee_underfunded_contract_that_covers_principal() {
+    let hash = sha256::Hash::hash(b"preimage");
+    let fees = RoutingFees {
+        base_msat: 100,
+        proportional_millionths: 0,
+    };
+    let expected_err = OutgoingContractError::Underfunded(Amount::from_msats(1100), INVOICE_AMOUNT);
+
+    let params = GatewayPayInvoice::validate_outgoing_account(
+        &contract_account(hash),
+        gateway_keypair(),
+        CONSENSUS_BLOCK_COUNT,
+        &payment_data(hash),
+        fees,
+    )
+    .expect("principal-covering contract must not fail hard validation on fee drift");
+    assert_eq!(params.fresh_dispatch, Err(expected_err.clone()));
+
+    // Pin the exact upper boundary: 1 msat short of principal + fee records a
+    // soft refusal, while principal + fee clears `fresh_dispatch`.
+    let one_short = Amount::from_msats(1099);
+    let params = GatewayPayInvoice::validate_outgoing_account(
+        &contract_account_with(hash, one_short, 100),
+        gateway_keypair(),
+        CONSENSUS_BLOCK_COUNT,
+        &payment_data(hash),
+        fees,
+    )
+    .expect("1 msat below principal + fee must record soft refusal");
+    assert_eq!(
+        params.fresh_dispatch,
+        Err(OutgoingContractError::Underfunded(
+            Amount::from_msats(1100),
+            one_short,
+        ))
+    );
+    let params = GatewayPayInvoice::validate_outgoing_account(
+        &contract_account_with(hash, Amount::from_msats(1100), 100),
+        gateway_keypair(),
+        CONSENSUS_BLOCK_COUNT,
+        &payment_data(hash),
+        fees,
+    )
+    .expect("exact principal + fee must succeed");
+    assert!(params.fresh_dispatch.is_ok());
+
+    // Fee underfunding takes precedence over timelock and expiry refusals,
+    // preserving prior error reporting when multiple drifting gates fail.
+    let zero_delay_timelock =
+        u32::try_from(CONSENSUS_BLOCK_COUNT - 1 + TIMELOCK_DELTA).expect("small constant");
+    let params = GatewayPayInvoice::validate_outgoing_account(
+        &contract_account_with_timelock(hash, zero_delay_timelock),
+        gateway_keypair(),
+        CONSENSUS_BLOCK_COUNT,
+        &expired_payment_data(hash),
+        fees,
+    )
+    .expect("principal-covering contract must still record refusal rather than fail hard");
+    assert_eq!(params.fresh_dispatch, Err(expected_err));
+}
+
+/// A contract funded below the invoice principal could never have been
+/// accepted under any non-negative routing fee, so it fails hard validation
+/// rather than reaching any rail's resume path.
+#[test]
+fn rejects_contract_below_invoice_principal_outright() {
+    let hash = sha256::Hash::hash(b"preimage");
+    let fees = RoutingFees {
+        base_msat: 100,
+        proportional_millionths: 0,
+    };
+    let below_principal = Amount::from_msats(INVOICE_AMOUNT.msats - 1);
+
+    let err = GatewayPayInvoice::validate_outgoing_account(
+        &contract_account_with(hash, below_principal, 100),
+        gateway_keypair(),
+        CONSENSUS_BLOCK_COUNT,
+        &payment_data(hash),
+        fees,
+    )
+    .expect_err("contract below invoice principal must fail validation outright");
+
+    assert_eq!(
+        err,
+        OutgoingContractError::Underfunded(Amount::from_msats(1100), below_principal)
+    );
+}
