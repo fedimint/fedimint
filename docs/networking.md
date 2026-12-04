@@ -59,14 +59,26 @@ unset, guardian P2P uses the Fedimint-operated Iroh 1.x relays; an explicit list
 overrides that default. `FM_IROH_RELAYS_ENABLE=0` disables relays regardless of
 the list. Do not configure a 0.35-only relay as an Iroh 1.x P2P relay.
 
-Configure relays by their origin, such as `https://relay.example`. Before Iroh
-1.5 a guardian dialed the relay at `/relay` whatever path the configured URL
-had; from 1.5 on it keeps the path and appends `relay`, so
-`https://relay.example/relay` now dials `/relay/relay`. If a configured relay
-URL has a path, change it to the origin and check that the guardians still
-connect **before** upgrading, since a relay that is the guardians' only route
-can otherwise stall consensus or setup. Guardians log a warning at startup for
-every relay URL with a path.
+Configure relays by their origin, such as `https://relay.example`. Iroh 1.5
+dials a configured relay URL differently than earlier versions:
+
+- Before 1.5 a guardian dialed the relay at `/relay` whatever path the
+  configured URL had; from 1.5 on it keeps the path and appends `relay`, so
+  `https://relay.example/relay` now dials `/relay/relay`. A relay deliberately
+  served under a prefix, such as `https://example.com/iroh/` serving
+  `/iroh/relay`, is unaffected.
+- From 1.5 on the URL's query is no longer sent to the relay, so a relay that
+  authenticates guardians through a query parameter rejects them.
+
+If a guardian's relay URL is affected, fix it **before** upgrading that
+guardian, since a relay that is the guardians' only route can otherwise stall
+consensus or setup: change the URL to the origin, or remove the query
+authentication from the relay, restart the guardian on its current version,
+and check that a fresh connection goes through that relay. A direct
+connection, an already open connection or another relay can hide a broken
+setting, so check the relay itself, for example in its logs. Guardians log a
+warning at startup for every relay URL with a path or a query, naming only its
+host.
 
 Guardian P2P publishes only its relay address through Pkarr when one is
 available. Without a relay address, it publishes its direct IP addresses instead

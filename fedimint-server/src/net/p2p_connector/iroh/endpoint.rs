@@ -25,18 +25,42 @@ use tracing::{debug, info, warn};
 
 use crate::net::iroh::configure_iroh_ip_transports;
 
-/// Iroh before 1.5 dialed the relay at `/relay` whatever path its URL had,
-/// while 1.5 keeps the path and appends `relay` to it, so a URL with a path
-/// now reaches a different place than it did before the upgrade.
-fn warn_on_relay_path(url: &SafeUrl) {
+/// Converts a configured relay URL, warning about what Iroh 1.5 dials
+/// differently: before 1.5 it dialed the relay at `/relay` whatever path the
+/// URL had and kept its query, while 1.5 keeps the path, appends `relay` to it
+/// and drops the query.
+fn relay_url(url: SafeUrl) -> RelayUrl {
+    // We only log the host, since the rest of the URL may carry credentials.
+    let host = url.host_str().unwrap_or_default().to_owned();
+
     if !matches!(url.path(), "" | "/") {
         warn!(
             target: LOG_NET_IROH,
-            %url,
+            %host,
             "Iroh relay URL has a path, which Iroh 1.5 keeps and appends `relay` to; \
              configure the relay's origin if it is served at `/relay`"
         );
     }
+
+    let mut url = url.to_unsafe();
+
+    if url.query().is_some() {
+        warn!(
+            target: LOG_NET_IROH,
+            %host,
+            "Iroh relay URL has a query, which Iroh 1.5 does not send to the relay"
+        );
+    }
+
+    // RelayUrl adds a missing trailing slash itself but logs the complete URL
+    // when doing so, hence we add it here.
+    if !url.cannot_be_a_base() && !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+
+        url.set_path(&path);
+    }
+
+    RelayUrl::from(url)
 }
 
 /// Build and bind an Iroh 1.0 endpoint using guardian P2P policy.
@@ -53,13 +77,7 @@ pub(super) async fn build_iroh_endpoint(
     } else if iroh_relays.is_empty() {
         default_iroh_v1_relay_mode()
     } else {
-        RelayMode::Custom(
-            iroh_relays
-                .into_iter()
-                .inspect(warn_on_relay_path)
-                .map(|url| RelayUrl::from(url.to_unsafe()))
-                .collect(),
-        )
+        RelayMode::Custom(iroh_relays.into_iter().map(relay_url).collect())
     };
 
     let mut builder = Endpoint::builder(Minimal);
