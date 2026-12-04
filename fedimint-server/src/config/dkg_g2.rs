@@ -44,12 +44,8 @@ impl DkgG2 {
         }
     }
 
-    fn commitment(&self) -> Vec<G2Projective> {
-        self.polynomial.iter().map(g2).collect()
-    }
-
     fn initial_message(&self) -> DkgMessageG2 {
-        DkgMessageG2::Hash(self.commitment().consensus_hash_sha256())
+        DkgMessageG2::Hash(self.hash_commitments[&self.identity])
     }
 
     /// Runs a single step of the DKG algorithm
@@ -64,7 +60,7 @@ impl DkgG2 {
 
                 if self.hash_commitments.len() == self.num_peers.total() {
                     return Ok(DkgStepG2::Broadcast(DkgMessageG2::Commitment(
-                        self.commitment(),
+                        self.commitments[&self.identity].clone(),
                     )));
                 }
             }
