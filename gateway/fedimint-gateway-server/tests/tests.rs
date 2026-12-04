@@ -1551,13 +1551,21 @@ async fn create_lnv2_invoice(
     federation_id: FederationId,
     preimage: [u8; 32],
 ) -> anyhow::Result<Bolt11Invoice> {
+    create_lnv2_invoice_for_amount(gateway, federation_id, preimage, Amount::from_sats(1000)).await
+}
+
+async fn create_lnv2_invoice_for_amount(
+    gateway: &Gateway,
+    federation_id: FederationId,
+    preimage: [u8; 32],
+    amount: Amount,
+) -> anyhow::Result<Bolt11Invoice> {
     let client = gateway.select_client(federation_id).await?.into_value();
     let module = client.get_first_module::<GatewayClientModuleV2>()?;
     let routing_info = gateway
         .routing_info_v2(&federation_id)
         .await?
         .expect("Gateway is connected to the federation");
-    let amount = Amount::from_sats(1000);
     let contract = IncomingContract::new(
         module.cfg.tpe_agg_pk,
         [42; 32],
@@ -1579,6 +1587,183 @@ async fn create_lnv2_invoice(
             expiry_secs: 3600,
         })
         .await?)
+}
+
+/// An incoming contract whose amount does not exceed the federation's LNv2
+/// input fee would be unrefundable if the receiver encrypted an invalid
+/// preimage, so invoice creation must reject it up front while accepting the
+/// smallest amount strictly above the refund fee.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_bolt11_invoice_v2_rejects_dust_contracts_and_skips_dust_refund()
+-> anyhow::Result<()> {
+    single_federation_test(|gateway, _, fed, _, _| async move {
+        let federation_id = fed.id();
+        let client = gateway.select_client(federation_id).await?.into_value();
+        let module = client.get_first_module::<GatewayClientModuleV2>()?;
+        let routing_info = gateway
+            .routing_info_v2(&federation_id)
+            .await?
+            .expect("Gateway is connected to the federation");
+
+        // `single_federation_test` runs with the default non-zero LNv2 base fee
+        // (1 sat = 1_000 msat). With `TRANSACTION_FEE_DEFAULT` (2 sat base +
+        // 3_000 ppm), 3_000 msat yields a 991 msat contract (< 1_000 msat fee)
+        // and 3_009 msat yields a 1_000 msat contract (== 1_000 msat fee).
+        let below_fee_invoice = Amount::from_msats(3_000);
+        let below_fee_contract = routing_info
+            .receive_fee
+            .subtract_from(below_fee_invoice.msats);
+        assert!(below_fee_contract > Amount::ZERO);
+        assert!(below_fee_contract < module.cfg.fee_consensus.fee(below_fee_contract));
+
+        let err =
+            create_lnv2_invoice_for_amount(&gateway, federation_id, [11; 32], below_fee_invoice)
+                .await
+                .expect_err("contract below federation refund fee must be rejected");
+        assert!(
+            err.to_string()
+                .contains("The contract amount is too small to refund after federation fees"),
+            "unexpected error for dust contract: {err}"
+        );
+
+        let exact_fee_invoice = Amount::from_msats(3_009);
+        let exact_fee_contract = routing_info
+            .receive_fee
+            .subtract_from(exact_fee_invoice.msats);
+        assert_eq!(
+            exact_fee_contract,
+            module.cfg.fee_consensus.fee(exact_fee_contract)
+        );
+
+        let err =
+            create_lnv2_invoice_for_amount(&gateway, federation_id, [12; 32], exact_fee_invoice)
+                .await
+                .expect_err("contract equal to federation refund fee must be rejected");
+        assert!(
+            err.to_string()
+                .contains("The contract amount is too small to refund after federation fees"),
+            "unexpected error for break-even dust contract: {err}"
+        );
+
+        // One msat above the refund fee is accepted, and reusing the rejected
+        // preimage `[11; 32]` succeeds (proving the rejected dust request did
+        // not reserve the payment hash in `gateway_db`).
+        let above_fee_invoice = Amount::from_msats(3_010);
+        let above_fee_contract = routing_info
+            .receive_fee
+            .subtract_from(above_fee_invoice.msats);
+        assert!(above_fee_contract > module.cfg.fee_consensus.fee(above_fee_contract));
+        create_lnv2_invoice_for_amount(&gateway, federation_id, [11; 32], above_fee_invoice)
+            .await?;
+
+        // End-to-end refund check on:
+        // 1. Accepted boundary (1_001 msat) with invalid preimage -> refunds cleanly
+        //    (recovering 1 msat net; total cost = 1_000 + 1_000 = 2_000).
+        // 2. Strictly-below-fee dust contract (991 msat < 1_000 msat fee) ->
+        //    short-circuits to `Failure` before `claim_inputs`, losing only 991 + 1_000
+        //    = 1_991 msat instead of draining 9 msat from the gateway's wallet to cover
+        //    the refund fee deficit.
+        // 3. Exact-fee dust contract (1_000 msat == 1_000 msat fee) -> short-circuits
+        //    to `Failure` without submitting a zero-change tx.
+        send_msats_to_gateway(&gateway, federation_id, 1_000_000).await;
+        let invalid_contract = |seed: u8, amount: Amount| {
+            IncomingContract::new(
+                tpe::AggregatePublicKey(G1Affine::generator()),
+                [42; 32],
+                [seed; 32],
+                PaymentImage::Hash([seed; 32].consensus_hash()),
+                amount,
+                u64::MAX,
+                Keypair::new(secp256k1::SECP256K1, &mut rand::thread_rng()).public_key(),
+                module.keypair.public_key(),
+                Keypair::new(secp256k1::SECP256K1, &mut rand::thread_rng()).public_key(),
+            )
+        };
+
+        for (seed, amount, expected_state, expected_cost_msat) in [
+            (21, above_fee_contract, FinalReceiveState::Refunded, 2_000),
+            (
+                22,
+                below_fee_contract,
+                FinalReceiveState::Failure,
+                below_fee_contract.msats + 1_000,
+            ),
+            (23, exact_fee_contract, FinalReceiveState::Failure, 2_000),
+        ] {
+            let balance_before = client.get_balance_for_btc(Account::Primary).await?;
+            assert_eq!(
+                module
+                    .relay_direct_swap(invalid_contract(seed, amount), 900, true)
+                    .await?,
+                Some(expected_state)
+            );
+            let balance_after = client.get_balance_for_btc(Account::Primary).await?;
+            assert_eq!(
+                balance_before.saturating_sub(balance_after),
+                Amount::from_msats(expected_cost_msat),
+                "unexpected gateway balance delta for contract {amount}"
+            );
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// On a MintV2 federation (default LNv2 base fee 1_000 msat, MintV2 smallest
+/// denomination 512 msat + 100 msat base fee = 612 msat minimum change note),
+/// `create_bolt11_invoice_v2` must reject a 1_611 msat contract (611 msat net
+/// surplus, 0 change notes) and accept a 1_612 msat contract (612 msat net).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_bolt11_invoice_v2_enforces_mintv2_refund_floor() -> anyhow::Result<()> {
+    let fixtures = Fixtures::new_primary(
+        fedimint_mintv2_client::MintClientInit,
+        fedimint_mintv2_server::MintInit,
+    )
+    .with_module(
+        fedimint_lnv2_client::LightningClientInit::default(),
+        fedimint_lnv2_server::LightningInit,
+    );
+
+    let fed = fixtures.new_fed_not_degraded().await;
+    let gateway = fixtures.new_gateway().await;
+    fed.connect_gateway(&gateway).await;
+
+    let federation_id = fed.id();
+    let routing_info = gateway
+        .routing_info_v2(&federation_id)
+        .await?
+        .expect("Gateway is connected to the federation");
+
+    // With TRANSACTION_FEE_DEFAULT (2_000 msat base + 3_000 ppm):
+    // subtract_from(3_622) = 3_622 - (2_000 + 10) = 1_612 msat
+    // subtract_from(3_621) = 3_621 - (2_000 + 10) = 1_611 msat
+    let too_small_invoice = Amount::from_msats(3_621);
+    assert_eq!(
+        routing_info
+            .receive_fee
+            .subtract_from(too_small_invoice.msats),
+        Amount::from_msats(1_611)
+    );
+    let err = create_lnv2_invoice_for_amount(&gateway, federation_id, [31; 32], too_small_invoice)
+        .await
+        .expect_err("contract leaving 611 msat on MintV2 must be rejected");
+    assert!(
+        err.to_string()
+            .contains("The contract amount is too small to refund after federation fees"),
+        "unexpected error on MintV2 dust contract: {err}"
+    );
+
+    let min_accepted_invoice = Amount::from_msats(3_622);
+    assert_eq!(
+        routing_info
+            .receive_fee
+            .subtract_from(min_accepted_invoice.msats),
+        Amount::from_msats(1_612)
+    );
+    create_lnv2_invoice_for_amount(&gateway, federation_id, [31; 32], min_accepted_invoice).await?;
+
+    Ok(())
 }
 
 /// `set_payment_policy` turns receives off for one federation: the LNv2
