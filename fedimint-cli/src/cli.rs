@@ -180,6 +180,9 @@ pub(crate) enum AdminCmd {
         pkarr_id: String,
     },
     /// Stop fedimintd after the specified session to do a coordinated upgrade
+    ///
+    /// While the federation is idle a session takes up to about half an hour,
+    /// so the shutdown may take as long after the previous session completes.
     Shutdown {
         /// Session index to stop after
         session_idx: u64,

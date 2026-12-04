@@ -595,7 +595,9 @@ pub trait IGlobalFederationApi: IRawFederationApi {
     async fn shutdown(&self, session: Option<u64>, auth: ApiAuth) -> FederationResult<()>;
 
     /// Ask the guardian to shut down once the session it is running
-    /// completes, without starting another one.
+    /// completes, without starting another one. While the federation is idle
+    /// a session takes up to about half an hour, so the shutdown may take as
+    /// long.
     async fn shutdown_after_current_session(&self, auth: ApiAuth) -> FederationResult<()>;
 
     /// Returns the fedimintd version a peer is running
