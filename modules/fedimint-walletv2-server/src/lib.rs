@@ -14,6 +14,8 @@ pub mod db;
 pub mod envs;
 mod metrics;
 mod pending;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -112,6 +114,20 @@ const TEST_MAX_BLOCK_COUNT_INCREMENT: u64 = 100;
 /// Minimum fee rate vote of 1 sat/vB to ensure we never propose a fee rate
 /// below what Bitcoin Core will relay.
 const MIN_FEERATE_VOTE_SATS_PER_KVB: u64 = 1000;
+
+/// The fee rate item to propose given the vote our peers recorded for us, if
+/// any, and our current vote, where `None` retracts it. We only propose a vote
+/// that `process_consensus_item` accepts, i.e. one that differs from the
+/// recorded one, since proposing a redundant vote every second would keep the
+/// atomic broadcast creating units on an idle federation.
+// The recorded vote is itself optional, since a retraction is recorded too.
+#[allow(clippy::option_option)]
+fn feerate_proposal(
+    recorded_vote: Option<Option<u64>>,
+    vote: Option<u64>,
+) -> Option<WalletConsensusItem> {
+    (recorded_vote != Some(vote)).then_some(WalletConsensusItem::Feerate(vote))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Encodable, Decodable)]
 pub struct FederationTx {
@@ -484,12 +500,13 @@ impl ServerModule for Wallet {
                 .fee_rate
                 .map(|fee_rate| fee_rate.sats_per_kvb.max(MIN_FEERATE_VOTE_SATS_PER_KVB));
 
-            if self.our_feerate_vote(dbtx).await != Some(feerate_vote) {
-                items.push(WalletConsensusItem::Feerate(feerate_vote));
-            }
-        } else if self.our_feerate_vote(dbtx).await != Some(None) {
+            items.extend(feerate_proposal(
+                self.our_feerate_vote(dbtx).await,
+                feerate_vote,
+            ));
+        } else {
             // Bitcoin backend not connected, retract fee rate vote
-            items.push(WalletConsensusItem::Feerate(None));
+            items.extend(feerate_proposal(self.our_feerate_vote(dbtx).await, None));
         }
 
         items
