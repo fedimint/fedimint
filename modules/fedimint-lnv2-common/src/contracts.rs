@@ -99,6 +99,9 @@ impl IncomingContract {
     }
 
     pub fn verify(&self) -> bool {
+        // The payee constructs this ciphertext for their own preimage. If
+        // they use an identity ephemeral key and signature, they give up
+        // secrecy for that preimage, not the guardians' secret key shares.
         verify_ciphertext(&self.ciphertext, &self.commitment.consensus_hash())
     }
 
