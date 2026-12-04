@@ -73,6 +73,9 @@ url = { workspace = true }
 z32 = { workspace = true }
 
 [dev-dependencies]
+iroh-next = { workspace = true, default-features = false, features = [
+    "test-utils",
+] }
 test-log = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

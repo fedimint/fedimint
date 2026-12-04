@@ -104,11 +104,12 @@ broken setting, so check the relay itself, for example in its logs. Guardians
 log a warning at startup for every relay URL with a path or a query, naming only
 its host.
 
-Guardian P2P publishes only its relay address through Pkarr when one is
-available. Without a relay address, it publishes its direct IP addresses instead
-so other guardians can discover it by endpoint ID. This fallback is required for
-relay-disabled deployments, but discloses the guardian's direct P2P addresses to
-the configured Pkarr service.
+Guardian P2P and the client API listeners publish only their relay address
+through Pkarr when one is available. Without a relay address, they publish their
+direct IP addresses instead so guardians and clients can discover them by
+endpoint ID. This fallback is required for relay-disabled deployments, but
+discloses the guardian's direct P2P and API addresses to the configured Pkarr
+service.
 
 ## Iroh 1.x client API
 
@@ -126,6 +127,25 @@ The set also lists `eu01.iroh.fedimint.org` and `us01.iroh.fedimint.org`, which
 do not resolve yet and are reserved for a later move to Fedimint-owned domains.
 Iroh never selects an unreachable relay as home, so they are inert until they
 serve an Iroh 1.x relay. Keep them unresolvable until then.
+
+### Custom API relay during the upgrade
+
+Before this release `FM_IROH_RELAY` set the Iroh 0.35 relay of the API identity
+from the federation config, while the transitional identity used the
+Fedimint-operated Iroh 1.x relays. Now both identities serve Iroh 1.x and both
+use `FM_IROH_RELAY`, so a guardian that keeps a 0.35 relay in it strands the
+clients of both identities. If you set `FM_IROH_RELAY` (which requires
+`FM_ENABLE_IROH`), upgrade in this order:
+
+1. Keep the Iroh 0.35 relay running; guardians that are not upgraded yet still
+   serve their clients through it.
+2. Provision a reachable Iroh 1.x relay, or check that the guardian reaches the
+   Fedimint-operated relays if you are going to use those.
+3. When restarting each guardian on the new release, set `FM_IROH_RELAY` to the
+   Iroh 1.x relay, or unset it to use the Fedimint-operated relays.
+4. After each restart, check that a client reaches both the configured and the
+   transitional identity of that guardian through the intended relay.
+5. Retire the Iroh 0.35 relay only once every guardian runs the new release.
 
 ### Transitional identity
 

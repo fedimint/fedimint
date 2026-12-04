@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::net::SocketAddr;
 
 use anyhow::Context as _;
@@ -13,10 +14,10 @@ use fedimint_core::secp256k1::SecretKey;
 use fedimint_core::util::SafeUrl;
 use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_logging::LOG_NET_IROH;
-use iroh_next::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
+use iroh_next::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh_next::endpoint::presets::Minimal;
 use iroh_next::endpoint::{Builder, QuicTransportConfig};
-use iroh_next::{Endpoint, RelayMode, RelayUrl};
+use iroh_next::{Endpoint, RelayMode, RelayUrl, TransportAddr};
 use tracing::{debug, info, warn};
 
 /// Child key of the separate Iroh 1.0 API identity earlier releases
@@ -84,7 +85,9 @@ pub(crate) async fn build_iroh_v1_endpoint(
 
     if let Some(iroh_dns) = iroh_dns.map(SafeUrl::to_unsafe) {
         if is_env_var_set_opt(FM_IROH_PKARR_PUBLISHER_ENABLE_ENV).unwrap_or(true) {
-            builder = builder.address_lookup(PkarrPublisher::builder(iroh_dns.clone()));
+            builder = builder.address_lookup(
+                PkarrPublisher::builder(iroh_dns.clone()).addr_filter(guardian_pkarr_addr_filter()),
+            );
         } else {
             warn!(target: LOG_NET_IROH, "Iroh 1.0 pkarr publisher is disabled");
         }
@@ -105,7 +108,8 @@ pub(crate) async fn build_iroh_v1_endpoint(
 
     if is_env_var_set_opt(FM_IROH_N0_DISCOVERY_ENABLE_ENV).unwrap_or(true) {
         if is_env_var_set_opt(FM_IROH_PKARR_PUBLISHER_ENABLE_ENV).unwrap_or(true) {
-            builder = builder.address_lookup(PkarrPublisher::n0_dns());
+            builder = builder
+                .address_lookup(PkarrPublisher::n0_dns().addr_filter(guardian_pkarr_addr_filter()));
         }
         builder = builder.address_lookup(DnsAddressLookup::n0_dns());
 
@@ -148,6 +152,31 @@ pub(crate) async fn build_iroh_v1_endpoint(
     );
 
     Ok(endpoint)
+}
+
+/// Preserve Iroh 0.35's Pkarr publication policy for guardian P2P and API
+/// connectivity.
+///
+/// Prefer relays when available to avoid publishing direct IP addresses. When
+/// no relay is available, direct addresses must be published so relay-disabled
+/// guardians remain discoverable by endpoint ID.
+pub(crate) fn guardian_pkarr_addr_filter() -> AddrFilter {
+    AddrFilter::new(|addrs| {
+        let publish_relay = addrs.iter().any(TransportAddr::is_relay);
+        Cow::Owned(
+            addrs
+                .iter()
+                .filter(|addr| {
+                    if publish_relay {
+                        addr.is_relay()
+                    } else {
+                        matches!(addr, TransportAddr::Ip(_))
+                    }
+                })
+                .cloned()
+                .collect(),
+        )
+    })
 }
 
 #[cfg(test)]

@@ -136,3 +136,99 @@ async fn guardian_ip_transport_option() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// A guardian without relays has to publish its direct addresses for the API
+/// identity, or clients that only know its endpoint id cannot find it.
+#[tokio::test]
+async fn api_endpoint_is_discoverable_without_relays() -> anyhow::Result<()> {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use fedimint_core::envs::{
+        FM_IROH_DHT_ENABLE_ENV, FM_IROH_N0_DISCOVERY_ENABLE_ENV,
+        FM_IROH_PKARR_PUBLISHER_ENABLE_ENV, FM_IROH_RELAYS_ENABLE_ENV,
+    };
+    use fedimint_core::util::SafeUrl;
+    use iroh_next::address_lookup::DnsAddressLookup;
+    use iroh_next::endpoint::presets::Minimal;
+    use iroh_next::test_utils::DnsPkarrServer;
+    use iroh_next::{Endpoint, RelayMode};
+    use tokio::process::Command;
+
+    const CHILD_ENV: &str = "FM_TEST_API_DISCOVERY_CHILD";
+    const ALPN: &[u8] = b"test-api";
+
+    // The relay and discovery policy is read from the environment, so we run
+    // the test in a child process to isolate it from other tests.
+    if std::env::var(CHILD_ENV).is_err() {
+        let output = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "net::iroh::tests::api_endpoint_is_discoverable_without_relays",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(FM_IROH_RELAYS_ENABLE_ENV, "false")
+            .env(FM_IROH_N0_DISCOVERY_ENABLE_ENV, "false")
+            .env(FM_IROH_DHT_ENABLE_ENV, "false")
+            // CI disables the publisher for all other tests
+            .env(FM_IROH_PKARR_PUBLISHER_ENABLE_ENV, "true")
+            .output()
+            .await?;
+
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        return Ok(());
+    }
+
+    let dns_pkarr = DnsPkarrServer::run().await?;
+
+    let api = build_iroh_v1_endpoint(
+        iroh_next::SecretKey::from_bytes(&[44; 32]),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Some(SafeUrl::parse(dns_pkarr.pkarr_url().as_str())?),
+        Vec::new(),
+        ALPN,
+    )
+    .await?;
+
+    dns_pkarr
+        .on_endpoint(&api.id(), Duration::from_secs(10))
+        .await?;
+
+    let listener = api.clone();
+
+    let accept_task = fedimint_core::runtime::spawn("accept test client", async move {
+        if let Some(incoming) = listener.accept().await {
+            let connection = incoming.await.expect("client connects");
+
+            connection.closed().await;
+        }
+    });
+
+    // The client only knows the endpoint id and has to resolve its addresses
+    // through the DNS server serving what was published to the Pkarr server,
+    // without a relay to fall back to.
+    let client = Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(DnsAddressLookup::builder("dns.iroh.test".to_owned()))
+        .dns_resolver(dns_pkarr.dns_resolver())
+        .bind()
+        .await?;
+
+    let connection =
+        tokio::time::timeout(Duration::from_secs(10), client.connect(api.id(), ALPN)).await??;
+
+    connection.close(0u32.into(), b"done");
+
+    client.close().await;
+    api.close().await;
+    accept_task.await?;
+
+    Ok(())
+}
