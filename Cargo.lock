@@ -4720,6 +4720,7 @@ dependencies = [
  "fedimint-logging",
  "fedimint-metrics",
  "fedimint-server-core",
+ "jsonrpc",
  "tokio",
  "tracing",
 ]
