@@ -164,6 +164,10 @@ this order:
    through the Fedimint-operated relays.
 5. Retire the Iroh 0.35 relay only once every guardian runs the new release.
 
+Even without a custom relay, check after each restart that a client reaches the
+transitional identity: a returning relay-only client has to discover it and
+reach it through its new home relay.
+
 ### Transitional identity
 
 Releases 0.12.0 through 0.13.0 advertised a separately derived Iroh 1.x
@@ -184,7 +188,15 @@ cannot be disabled. A later release will remove it after a grace period.
 
 Earlier releases could turn the listener off with `--enable-iroh-next=false`,
 `FM_IROH_NEXT_ENABLE=false` or the NixOS option `api_iroh_next.enable`. These
-settings are now ignored with a warning; remove them. If you had turned the
-listener off, check before upgrading that the UDP port of `FM_BIND_API_NEXT`
-(the API bind port plus 10 by default) is free and, if clients connect
-directly rather than through a relay, that your firewall and NAT let it through.
+settings are now ignored with a warning; remove them. While the NixOS option is
+set to false, the module keeps the listener's port out of the firewall as
+before; to keep it closed once you remove the option, set
+`api_iroh_next.openFirewall = false`. If you had turned the listener off, check
+before upgrading that the UDP port of `FM_BIND_API_NEXT` (the API bind port plus
+10 by default) is free and, if clients connect directly rather than through a
+relay, that your firewall and NAT let it through.
+
+Also check that the UDP port of `FM_BIND_API` is free. The Iroh 0.35 listener
+fell back to a random port when that port was taken; now the guardian fails to
+start. Like the 0.35 listener, the new one also listens on the other IP family on the
+next port, without failing if that port is taken.
