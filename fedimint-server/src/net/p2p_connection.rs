@@ -61,7 +61,8 @@ pub trait IP2PConnection<M>: Send + Sync + 'static {
     /// While `send` and `receive` may run concurrently with each other, each
     /// of them must have at most one caller at a time: a second concurrent
     /// `receive` would steal frames from the first and silently reorder the
-    /// message stream.
+    /// message stream. Frames are returned in send order; a caller that reads
+    /// several of them concurrently gives up that order.
     async fn send(&self, message: M) -> anyhow::Result<()>;
 
     /// Receive a p2p frame from the connection. This is *required* to be

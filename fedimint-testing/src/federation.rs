@@ -26,7 +26,7 @@ use fedimint_rocksdb::RocksDb;
 use fedimint_server::config::ServerConfig;
 use fedimint_server::core::ServerModuleInitRegistry;
 use fedimint_server::net::api::ApiSecrets;
-use fedimint_server::net::p2p::{ReconnectP2PConnections, p2p_status_channels};
+use fedimint_server::net::p2p::{P2PMessageOrder, ReconnectP2PConnections, p2p_status_channels};
 use fedimint_server::net::p2p_connector::{IP2PConnector, TlsTcpConnector};
 use fedimint_server::{ConnectionLimits, consensus};
 use fedimint_server_core::bitcoin_rpc::DynServerBitcoinRpc;
@@ -372,6 +372,7 @@ impl FederationTestBuilder {
                 &task_group,
                 p2p_status_senders,
                 None,
+                P2PMessageOrder::Arrival,
             )
             .into_dyn();
 
