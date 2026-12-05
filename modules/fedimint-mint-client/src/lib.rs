@@ -1842,7 +1842,8 @@ impl MintClientModule {
                 operation_id,
                 state: MintOOBStates::CreatedMulti(MintOOBStatesCreatedMulti {
                     spendable_notes: selected_notes.clone().into_iter_items().collect(),
-                    timeout: fedimint_core::time::now() + try_cancel_after,
+                    timeout: fedimint_core::time::UnixTimestamp::now()
+                        .saturating_add(try_cancel_after),
                 }),
             })]
         };

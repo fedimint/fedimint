@@ -4,6 +4,7 @@ use fedimint_client_module::meta::{LegacyMetaSource, MetaFieldKey, MetaFieldValu
 use fedimint_core::config::META_FEDERATION_NAME_KEY;
 use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::db::{IDatabaseTransactionOpsCoreTyped, IRawDatabaseExt};
+use fedimint_core::time::UnixTimestamp;
 use serde_json::json;
 
 use super::MetaService;
@@ -32,7 +33,7 @@ async fn cached_field_reads_names_and_tolerates_missing_or_invalid_names() {
     dbtx.insert_entry(
         &db::MetaServiceInfoKey,
         &db::MetaServiceInfo {
-            last_updated: fedimint_core::time::now(),
+            last_updated: UnixTimestamp::now(),
             revision: 0,
         },
     )

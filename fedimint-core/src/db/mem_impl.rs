@@ -169,6 +169,17 @@ impl IDatabaseTransactionOpsCore for MemTransaction<'_> {
             .collect::<Vec<_>>();
         Ok(Box::pin(stream::iter(data)))
     }
+    async fn raw_find_by_range_sorted_descending(
+        &mut self,
+        range: Range<&[u8]>,
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        let data = self
+            .tx_data
+            .range(range.start.to_vec()..range.end.to_vec())
+            .rev()
+            .map(|(key, value)| (key.clone(), value.clone()));
+        Ok(Box::pin(stream::iter(data)))
+    }
 }
 
 impl IDatabaseTransactionOps for MemTransaction<'_> {}

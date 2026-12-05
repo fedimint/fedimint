@@ -47,7 +47,7 @@ pub const LNV1_INCOMING_HTLC_ADVERTISED_EXPIRY_DELTA: u16 = 144;
 
 use std::collections::BTreeMap;
 use std::io::{Error, Read, Write};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use bitcoin::hashes::{Hash, sha256};
 use config::LightningClientConfig;
@@ -56,6 +56,7 @@ use fedimint_core::encoding::{Decodable, DecodeContext, DecodeError, Encodable};
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::module::{CommonModuleInit, ModuleCommon, ModuleConsensusVersion};
 use fedimint_core::secp256k1::Message;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::SafeUrl;
 use fedimint_core::{
     Amount, PeerId, encode_bolt11_invoice_features_without_length,
@@ -325,7 +326,7 @@ pub struct LightningGatewayRegistration {
     pub vetted: bool,
     /// Limits the validity of the announcement to allow updates, anchored to
     /// local system time
-    pub valid_until: SystemTime,
+    pub valid_until: UnixTimestamp,
     /// Proof of possession of `info.gateway_id`, absent for registrations made
     /// by gateways that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,7 +368,7 @@ impl LightningGatewayRegistration {
             info: self.info,
             ttl: self
                 .valid_until
-                .duration_since(fedimint_core::time::now())
+                .checked_duration_since(UnixTimestamp::now())
                 .unwrap_or_default(),
             vetted: self.vetted,
             auth: self.auth,
@@ -375,7 +376,7 @@ impl LightningGatewayRegistration {
     }
 
     pub fn is_expired(&self) -> bool {
-        self.valid_until < fedimint_core::time::now()
+        self.valid_until < UnixTimestamp::now()
     }
 }
 
@@ -433,15 +434,14 @@ impl LightningGatewayAnnouncement {
     /// local system time.
     ///
     /// The TTL is clamped to [`MAX_GATEWAY_REGISTRATION_TTL`], which also keeps
-    /// the addition below from having to handle an attacker-supplied
-    /// [`Duration`] large enough to overflow [`SystemTime`].
+    /// registrations from remaining valid indefinitely.
     pub fn anchor(self) -> LightningGatewayRegistration {
         let ttl = self.ttl.min(MAX_GATEWAY_REGISTRATION_TTL);
 
         LightningGatewayRegistration {
             info: self.info,
             vetted: self.vetted,
-            valid_until: fedimint_core::time::now() + ttl,
+            valid_until: UnixTimestamp::now().saturating_add(ttl),
             auth: self.auth,
         }
     }

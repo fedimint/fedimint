@@ -26,6 +26,8 @@ mod metrics;
 mod rate_limit;
 mod registration_health;
 pub mod rpc_server;
+#[cfg(test)]
+mod tests;
 mod types;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,7 +68,7 @@ use fedimint_core::rustls::install_crypto_provider;
 use fedimint_core::secp256k1::PublicKey;
 use fedimint_core::secp256k1::schnorr::Signature;
 use fedimint_core::task::{TaskGroup, TaskHandle, TaskShutdownToken, sleep, timeout};
-use fedimint_core::time::duration_since_epoch;
+use fedimint_core::time::{UnixTimestamp, duration_since_epoch};
 use fedimint_core::util::backoff_util::fibonacci_max_one_hour;
 use fedimint_core::util::{FmtCompact, SafeUrl, Spanned, retry};
 use fedimint_core::{
@@ -654,6 +656,15 @@ async fn calculate_max_withdrawable(
     })
 }
 
+fn backup_is_due(now: UnixTimestamp, last_backup: Option<UnixTimestamp>) -> bool {
+    const BACKUP_INTERVAL: Duration = Duration::from_hours(24);
+
+    last_backup.is_none_or(|time| {
+        now.checked_duration_since(time)
+            .is_some_and(|age| BACKUP_INTERVAL < age)
+    })
+}
+
 impl Gateway {
     /// Returns a bitcoind client using the credentials that were passed in from
     /// the environment variables.
@@ -1021,25 +1032,11 @@ impl Gateway {
     /// the last saved backup time is past the threshold time, backup the
     /// federation.
     pub async fn backup_all_federations(&self, dbtx: &mut DatabaseTransaction<'_, Committable>) {
-        /// How long the federation manager should wait to backup the ecash for
-        /// each federation
-        const BACKUP_THRESHOLD_DURATION: Duration = Duration::from_hours(24);
-
-        let now = fedimint_core::time::now();
-        let threshold = now
-            .checked_sub(BACKUP_THRESHOLD_DURATION)
-            .expect("Cannot be negative");
+        let now = UnixTimestamp::now();
         for (id, last_backup) in dbtx.load_backup_records().await {
-            match last_backup {
-                Some(backup_time) if backup_time < threshold => {
-                    let fed_manager = self.federation_manager.read().await;
-                    fed_manager.backup_federation(&id, dbtx, now).await;
-                }
-                None => {
-                    let fed_manager = self.federation_manager.read().await;
-                    fed_manager.backup_federation(&id, dbtx, now).await;
-                }
-                _ => {}
+            if backup_is_due(now, last_backup) {
+                let fed_manager = self.federation_manager.read().await;
+                fed_manager.backup_federation(&id, dbtx, now).await;
             }
         }
     }
