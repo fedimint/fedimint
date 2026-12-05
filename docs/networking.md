@@ -59,26 +59,39 @@ unset, guardian P2P uses the Fedimint-operated Iroh 1.x relays; an explicit list
 overrides that default. `FM_IROH_RELAYS_ENABLE=0` disables relays regardless of
 the list. Do not configure a 0.35-only relay as an Iroh 1.x P2P relay.
 
-Configure relays by their origin, such as `https://relay.example`. Iroh 1.5
-dials a configured relay URL differently than earlier versions:
+Configure relays by their origin, such as `https://relay.example`. From Iroh
+1.5 on, guardians dial a configured relay URL differently than before:
 
 - Before 1.5 a guardian dialed the relay at `/relay` whatever path the
-  configured URL had; from 1.5 on it keeps the path and appends `relay`, so
-  `https://relay.example/relay` now dials `/relay/relay`. A relay deliberately
-  served under a prefix, such as `https://example.com/iroh/` serving
-  `/iroh/relay`, is unaffected.
+  configured URL had; from 1.5 on it keeps the path and appends `relay`. So
+  `https://relay.example/relay` now dials `/relay/relay`, and a relay
+  configured as `https://example.com/iroh/` is dialed at `/iroh/relay` by
+  upgraded guardians but at `/relay` by guardians that are not upgraded yet.
 - From 1.5 on the URL's query is no longer sent to the relay, so a relay that
   authenticates guardians through a query parameter rejects them.
 
-If a guardian's relay URL is affected, fix it **before** upgrading that
-guardian, since a relay that is the guardians' only route can otherwise stall
-consensus or setup: change the URL to the origin, or remove the query
-authentication from the relay, restart the guardian on its current version,
-and check that a fresh connection goes through that relay. A direct
-connection, an already open connection or another relay can hide a broken
-setting, so check the relay itself, for example in its logs. Guardians log a
-warning at startup for every relay URL with a path or a query, naming only its
-host.
+A relay that is the guardians' only route can stall consensus or setup if it
+stops accepting them, so prepare an affected relay **before** upgrading any
+guardian:
+
+- **Origin relay configured with a path**, such as `https://relay.example/relay`:
+  change the URL to the origin while the guardian still runs its current
+  version, restart it, and check that a fresh connection goes through that
+  relay.
+- **Relay served under a prefix**, such as `https://example.com/iroh/`: keep
+  serving `/relay` for guardians that are not upgraded yet, and also serve
+  `/iroh/relay`. Upgrade one guardian first and check that it connects through
+  `/iroh/relay` before upgrading the others.
+- **Relay authenticating through a query parameter**: put an equivalent access
+  restriction in place that does not depend on the query, such as an IP
+  allowlist, **before** removing the token requirement. Check both that your
+  guardians connect without the query and that other clients are still denied.
+  If you cannot check both, postpone the upgrade.
+
+A direct connection, an already open connection or another relay can hide a
+broken setting, so check the relay itself, for example in its logs. Guardians
+log a warning at startup for every relay URL with a path or a query, naming only
+its host.
 
 Guardian P2P publishes only its relay address through Pkarr when one is
 available. Without a relay address, it publishes its direct IP addresses instead
