@@ -451,8 +451,8 @@ async fn test_server_db_migrations() -> anyhow::Result<()> {
                     );
                     info!("Validated ConsensusVersionVotingActivation");
                 }
-                DbKeyPrefix::RecoveryItem => {
-                    // Recovery items are new and won't be in old snapshots
+                DbKeyPrefix::RecoveryItem | DbKeyPrefix::ImmatureCoinbase => {
+                    // These records are absent from old snapshots.
                 }
             }
         }
