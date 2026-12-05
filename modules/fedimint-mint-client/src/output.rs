@@ -878,8 +878,6 @@ impl MintOutputStatesCreatedMulti {
     }
 }
 
-/// # Panics
-/// If the given `outcome` is not a [`MintOutputOutcome::V0`] outcome.
 /// Longest wait between two checks of whether an output's blind nonce was
 /// used, see [`await_tx_accepted_before_polling`]
 const BLIND_NONCE_USED_CHECK_MAX_DELAY: Duration = Duration::from_hours(1);
@@ -954,10 +952,7 @@ pub fn verify_blind_share(
 ) -> Result<BlindedSignatureShare, VerifyBlindShareError> {
     let outcome = deserialize_outcome::<MintOutputOutcome>(outcome, decoder)?;
 
-    let blinded_signature_share = outcome
-        .ensure_v0_ref()
-        .expect("We only process output outcome versions created by ourselves")
-        .0;
+    let blinded_signature_share = outcome.ensure_v0_ref()?.0;
 
     let amount_key = peer_tbs_pks
         .get(&peer)
