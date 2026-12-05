@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::Context as _;
 use fedimint_connectors::iroh::default_iroh_v1_relay_mode;
@@ -16,7 +16,7 @@ use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_logging::LOG_NET_IROH;
 use iroh_next::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh_next::endpoint::presets::Minimal;
-use iroh_next::endpoint::{Builder, QuicTransportConfig};
+use iroh_next::endpoint::{BindOpts, Builder, QuicTransportConfig};
 use iroh_next::{Endpoint, RelayMode, RelayUrl, TransportAddr};
 use tracing::{debug, info, warn};
 
@@ -51,6 +51,29 @@ pub(crate) fn configure_iroh_ip_transports(
     }
 }
 
+/// Also listen on the other IP family, like the Iroh 0.35 API endpoint did,
+/// so clients that reached the guardian over it keep doing so. As in 0.35 the
+/// socket uses the next port and a failure to bind it is ignored.
+fn bind_other_ip_family(builder: Builder, bind_addr: SocketAddr) -> anyhow::Result<Builder> {
+    if !direct_ip_transports_enabled() {
+        return Ok(builder);
+    }
+
+    let port = match bind_addr.port() {
+        0 => 0,
+        port => port.checked_add(1).unwrap_or(port - 1),
+    };
+
+    let other = match bind_addr {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+    };
+
+    builder
+        .bind_addr_with_opts(other, BindOpts::default().set_is_required(false))
+        .context("Invalid Iroh bind address")
+}
+
 /// Derive the transitional Iroh API secret key from the guardian broadcast
 /// key.
 pub(crate) fn derive_iroh_v1_api_secret_key(broadcast_sk: &SecretKey) -> iroh_next::SecretKey {
@@ -59,10 +82,12 @@ pub(crate) fn derive_iroh_v1_api_secret_key(broadcast_sk: &SecretKey) -> iroh_ne
     iroh_next::SecretKey::from_bytes(&seed)
 }
 
-/// Build an Iroh 1.0 server endpoint.
+/// Build an Iroh 1.0 server endpoint. With `dual_stack` it also listens on the
+/// IP family `bind_addr` does not belong to, see [`bind_other_ip_family`].
 pub(crate) async fn build_iroh_v1_endpoint(
     secret_key: iroh_next::SecretKey,
     bind_addr: SocketAddr,
+    dual_stack: bool,
     iroh_dns: Option<SafeUrl>,
     iroh_relays: Vec<SafeUrl>,
     alpn: &[u8],
@@ -129,19 +154,22 @@ pub(crate) async fn build_iroh_v1_endpoint(
         .keep_alive_interval(IROH_KEEP_ALIVE_INTERVAL)
         .build();
 
-    let endpoint = Box::pin(
-        configure_iroh_ip_transports(
-            builder
-                .relay_mode(relay_mode)
-                .secret_key(secret_key)
-                .alpns(vec![alpn.to_vec()])
-                .transport_config(transport_config),
-            bind_addr,
-        )?
-        .bind(),
-    )
-    .await
-    .context("Failed to bind Iroh 1.0 endpoint")?;
+    let mut builder = configure_iroh_ip_transports(
+        builder
+            .relay_mode(relay_mode)
+            .secret_key(secret_key)
+            .alpns(vec![alpn.to_vec()])
+            .transport_config(transport_config),
+        bind_addr,
+    )?;
+
+    if dual_stack {
+        builder = bind_other_ip_family(builder, bind_addr)?;
+    }
+
+    let endpoint = Box::pin(builder.bind())
+        .await
+        .context("Failed to bind Iroh 1.0 endpoint")?;
 
     info!(
         target: LOG_NET_IROH,

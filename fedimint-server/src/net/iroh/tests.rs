@@ -4,6 +4,12 @@ use super::{
     build_iroh_v1_endpoint, derive_iroh_v1_api_secret_key, guardian_connector_registry_builder,
 };
 
+/// A stale `--exact` filter in a child test process matches no test and still
+/// succeeds, so check that the child actually ran its test.
+fn ran_one_test(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout).contains("test result: ok. 1 passed")
+}
+
 #[test]
 fn iroh_v1_api_key_derivation_is_stable() {
     let broadcast_sk = SecretKey::from_slice(&[1; 32]).expect("valid test key");
@@ -82,7 +88,7 @@ async fn guardian_ip_transport_option() -> anyhow::Result<()> {
             }
             let output = child.output().await?;
             assert!(
-                output.status.success(),
+                output.status.success() && ran_one_test(&output.stdout),
                 "{value:?}: {}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
@@ -101,6 +107,7 @@ async fn guardian_ip_transport_option() -> anyhow::Result<()> {
     let api = build_iroh_v1_endpoint(
         iroh_next::SecretKey::from_bytes(&[43; 32]),
         bind_addr,
+        false,
         None,
         Vec::new(),
         b"test-api",
@@ -177,7 +184,7 @@ async fn api_endpoint_is_discoverable_without_relays() -> anyhow::Result<()> {
             .await?;
 
         assert!(
-            output.status.success(),
+            output.status.success() && ran_one_test(&output.stdout),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
@@ -191,6 +198,7 @@ async fn api_endpoint_is_discoverable_without_relays() -> anyhow::Result<()> {
     let api = build_iroh_v1_endpoint(
         iroh_next::SecretKey::from_bytes(&[44; 32]),
         SocketAddr::from(([127, 0, 0, 1], 0)),
+        false,
         Some(SafeUrl::parse(dns_pkarr.pkarr_url().as_str())?),
         Vec::new(),
         ALPN,
@@ -223,6 +231,72 @@ async fn api_endpoint_is_discoverable_without_relays() -> anyhow::Result<()> {
 
     let connection =
         tokio::time::timeout(Duration::from_secs(10), client.connect(api.id(), ALPN)).await??;
+
+    connection.close(0u32.into(), b"done");
+
+    client.close().await;
+    api.close().await;
+    accept_task.await?;
+
+    Ok(())
+}
+
+/// Like the Iroh 0.35 endpoint it replaces, the configured API identity bound
+/// to an IPv4 address is also reachable over IPv6 without a relay.
+#[tokio::test]
+async fn dual_stack_api_endpoint_is_reachable_over_ipv6() -> anyhow::Result<()> {
+    use std::net::{Ipv6Addr, SocketAddr};
+    use std::time::Duration;
+
+    use iroh_next::endpoint::presets::Minimal;
+    use iroh_next::{Endpoint, EndpointAddr, RelayMode};
+
+    const ALPN: &[u8] = b"test-api";
+
+    if std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        // The host has no IPv6, so there is no route to preserve.
+        return Ok(());
+    }
+
+    let api = build_iroh_v1_endpoint(
+        iroh_next::SecretKey::from_bytes(&[45; 32]),
+        SocketAddr::from(([0, 0, 0, 0], 0)),
+        true,
+        None,
+        Vec::new(),
+        ALPN,
+    )
+    .await?;
+
+    let ipv6_port = api
+        .bound_sockets()
+        .into_iter()
+        .find(SocketAddr::is_ipv6)
+        .expect("dual-stack endpoint binds an IPv6 socket")
+        .port();
+
+    let listener = api.clone();
+
+    let accept_task = fedimint_core::runtime::spawn("accept test client", async move {
+        if let Some(incoming) = listener.accept().await {
+            let connection = incoming.await.expect("client connects");
+
+            connection.closed().await;
+        }
+    });
+
+    let client = Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv6Addr::LOCALHOST, 0))?
+        .bind()
+        .await?;
+
+    let addr = EndpointAddr::new(api.id())
+        .with_ip_addr(SocketAddr::from((Ipv6Addr::LOCALHOST, ipv6_port)));
+
+    let connection =
+        tokio::time::timeout(Duration::from_secs(10), client.connect(addr, ALPN)).await??;
 
     connection.close(0u32.into(), b"done");
 

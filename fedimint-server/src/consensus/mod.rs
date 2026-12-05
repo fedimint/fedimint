@@ -6,6 +6,8 @@ pub mod engine;
 mod iroh_api;
 pub mod peer_availability;
 mod session_cache;
+#[cfg(test)]
+mod tests;
 pub mod transaction;
 
 use std::collections::BTreeMap;
@@ -126,18 +128,6 @@ fn resolve_iroh_next_api_bind(
     Ok(bind)
 }
 
-#[cfg(test)]
-#[test]
-fn default_iroh_next_api_bind_follows_the_api_bind() {
-    let api_bind = "127.0.0.1:8174".parse().expect("valid socket address");
-
-    assert_eq!(
-        resolve_iroh_next_api_bind(api_bind, &IrohNextApiSettings::default())
-            .expect("port does not overflow"),
-        "127.0.0.1:8184".parse().expect("valid socket address"),
-    );
-}
-
 async fn prepare_iroh_api_endpoints(
     cfg: &ServerConfig,
     api_bind: SocketAddr,
@@ -150,9 +140,12 @@ async fn prepare_iroh_api_endpoints(
         // use the same ed25519 keys, so the identity is unchanged.
         let api_sk = iroh_next::SecretKey::from_bytes(&iroh_api_sk.to_bytes());
         Some(
+            // The Iroh 0.35 endpoint of this identity listened on both IP
+            // families, so keep serving clients that reach it over either.
             build_iroh_v1_endpoint(
                 api_sk,
                 api_bind,
+                true,
                 iroh_dns.clone(),
                 iroh_relays,
                 FEDIMINT_API_ALPN,
@@ -175,6 +168,7 @@ async fn prepare_iroh_api_endpoints(
             build_iroh_v1_endpoint(
                 transitional_sk,
                 bind,
+                false,
                 iroh_dns,
                 Vec::new(),
                 FEDIMINT_API_ALPN,
