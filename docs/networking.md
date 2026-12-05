@@ -82,10 +82,15 @@ guardian:
 - **Relay served under a prefix**, such as `https://example.com/iroh/`: keep
   serving `/relay` and `/ping` for guardians that are not upgraded yet, and
   route `/iroh/relay` and `/iroh/ping` to the same relay; the probe needs a
-  successful 2xx response. Upgrade one guardian first and, before upgrading the
-  others, check that it advertises this relay as its home relay and that
-  another guardian reaches it through the relay. An outbound connection from
-  the upgraded guardian alone does not prove that.
+  successful 2xx response. If the relay speaks the v3 relay protocol behind a
+  proxy that terminates TLS, it checks the public URL the guardian dialed, so
+  also add every public base URL guardians dial, including the prefix and any
+  non-default port, to the relay's `relay_urls`. Relays without v3 need no
+  change for this. Keep the old routes during the rollout. Upgrade one
+  guardian first and, before upgrading the others, check that it advertises
+  this relay as its home relay and that another guardian reaches it through
+  the relay. An outbound connection from the upgraded guardian alone does not
+  prove that.
 - **Relay authenticating through a query parameter**: put an equivalent access
   restriction in place that does not depend on the query, such as an IP
   allowlist, **before** removing the token requirement. Check both that your
