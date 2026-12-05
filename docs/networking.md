@@ -62,11 +62,12 @@ the list. Do not configure a 0.35-only relay as an Iroh 1.x P2P relay.
 Configure relays by their origin, such as `https://relay.example`. From Iroh
 1.5 on, guardians dial a configured relay URL differently than before:
 
-- Before 1.5 a guardian dialed the relay at `/relay` whatever path the
-  configured URL had; from 1.5 on it keeps the path and appends `relay`. So
-  `https://relay.example/relay` now dials `/relay/relay`, and a relay
-  configured as `https://example.com/iroh/` is dialed at `/iroh/relay` by
-  upgraded guardians but at `/relay` by guardians that are not upgraded yet.
+- Before 1.5 a guardian dialed the relay at `/relay` and probed it at `/ping`
+  whatever path the configured URL had; from 1.5 on it keeps the path and
+  appends `relay` and `ping`. So `https://relay.example/relay` now dials
+  `/relay/relay`, and a relay configured as `https://example.com/iroh/` is
+  reached at `/iroh/relay` and `/iroh/ping` by upgraded guardians but at
+  `/relay` and `/ping` by guardians that are not upgraded yet.
 - From 1.5 on the URL's query is no longer sent to the relay, so a relay that
   authenticates guardians through a query parameter rejects them.
 
@@ -79,9 +80,12 @@ guardian:
   version, restart it, and check that a fresh connection goes through that
   relay.
 - **Relay served under a prefix**, such as `https://example.com/iroh/`: keep
-  serving `/relay` for guardians that are not upgraded yet, and also serve
-  `/iroh/relay`. Upgrade one guardian first and check that it connects through
-  `/iroh/relay` before upgrading the others.
+  serving `/relay` and `/ping` for guardians that are not upgraded yet, and
+  route `/iroh/relay` and `/iroh/ping` to the same relay; the probe needs a
+  successful 2xx response. Upgrade one guardian first and, before upgrading the
+  others, check that it advertises this relay as its home relay and that
+  another guardian reaches it through the relay. An outbound connection from
+  the upgraded guardian alone does not prove that.
 - **Relay authenticating through a query parameter**: put an equivalent access
   restriction in place that does not depend on the query, such as an IP
   allowlist, **before** removing the token requirement. Check both that your
