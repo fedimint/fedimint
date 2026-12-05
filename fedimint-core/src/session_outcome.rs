@@ -40,10 +40,11 @@ pub struct AcceptedItem {
 /// Items ordered in a single session that have been accepted by Fedimint
 /// consensus.
 ///
-/// A running Federation produces a [`SessionOutcome`] every couple of minutes.
-/// Therefore, just like in Bitcoin, a [`SessionOutcome`] might be empty if no
-/// items are ordered in that time or all ordered items are discarded by
-/// Fedimint Consensus.
+/// A running Federation produces a [`SessionOutcome`] every couple of minutes
+/// while it orders items. While it is idle its guardians slow down to about two
+/// units per second, so a session then takes up to about half an hour. Just
+/// like in Bitcoin, a [`SessionOutcome`] might be empty if no items are ordered
+/// in that time or all ordered items are discarded by Fedimint Consensus.
 ///
 /// When session is closed it is signed over by the peers and produces a
 /// [`SignedSessionOutcome`].

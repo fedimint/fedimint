@@ -250,6 +250,8 @@ struct ServerOpts {
     /// Exit the process if a consensus session is not completed within this
     /// many seconds, relying on the process supervisor to restart fedimintd.
     /// Restarting guardians has been observed to resolve stuck sessions.
+    /// An idle federation completes a session in about half an hour, so do
+    /// not set this below an hour.
     #[arg(long, env = FM_SESSION_TIMEOUT_SECS_ENV, default_value = "3600")]
     session_timeout_secs: u64,
 

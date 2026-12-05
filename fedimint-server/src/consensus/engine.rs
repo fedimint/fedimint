@@ -40,7 +40,7 @@ use tracing::{Level, debug, error, info, instrument, trace, warn};
 use crate::LOG_CONSENSUS;
 use crate::config::ServerConfig;
 use crate::consensus::aleph_bft::backup::{BackupReader, BackupWriter};
-use crate::consensus::aleph_bft::data_provider::{DataProvider, UnitData};
+use crate::consensus::aleph_bft::data_provider::{DataProvider, UnitData, UnorderedBatches};
 use crate::consensus::aleph_bft::finalization_handler::{FinalizationHandler, OrderedUnit};
 use crate::consensus::aleph_bft::keychain::Keychain;
 use crate::consensus::aleph_bft::network::Network;
@@ -154,20 +154,32 @@ impl ConsensusEngine {
 
             let mut item_index = self.pending_accepted_items().await.len() as u64;
 
-            let session_start_time = std::time::Instant::now();
+            // An idle guardian may receive no items at all, since modules only propose
+            // votes their peers would accept, so the session ends on a timer rather
+            // than on the next item.
+            let session_deadline = tokio::time::Instant::now() + Duration::from_mins(1);
 
-            while let Ok(item) = self.submission_receiver.recv().await {
-                if self
-                    .process_consensus_item(session_index, item_index, item, self.identity())
-                    .await
-                    .is_ok()
-                {
-                    item_index += 1;
-                }
+            loop {
+                tokio::select! {
+                    item = self.submission_receiver.recv() => {
+                        let Ok(item) = item else {
+                            break;
+                        };
 
-                // we rely on the module consensus items to notice the timeout
-                if session_start_time.elapsed() > Duration::from_mins(1) {
-                    break;
+                        if self
+                            .process_consensus_item(
+                                session_index,
+                                item_index,
+                                item,
+                                self.identity(),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            item_index += 1;
+                        }
+                    }
+                    () = tokio::time::sleep_until(session_deadline) => break,
                 }
             }
 
@@ -261,6 +273,11 @@ impl ConsensusEngine {
         connections: DynP2PConnections<P2PMessage>,
         session_index: u64,
     ) -> Option<()> {
+        // A peer creates units at full pace only while it either has items to order
+        // itself or a batch of its own still awaits ordering. Otherwise it waits for
+        // an item for up to MAX_IDLE_WAIT per unit, hence an idle federation slows
+        // down and a session takes correspondingly longer to reach its round limit.
+        //
         // In order to bound a sessions RAM consumption we need to bound its number of
         // units and therefore its number of rounds. Since we use a session to
         // create a naive secp256k1 threshold signature for the header of session
@@ -328,6 +345,8 @@ impl ConsensusEngine {
         let (timestamp_sender, timestamp_receiver) = async_channel::unbounded();
         let (terminator_sender, terminator_receiver) = futures::channel::oneshot::channel();
 
+        let unordered_batches = UnorderedBatches::default();
+
         // Create channels for P2P session sync
         let (signed_outcomes_sender, signed_outcomes_receiver) = async_channel::unbounded();
         let (signatures_sender, signatures_receiver) = async_channel::unbounded();
@@ -342,8 +361,9 @@ impl ConsensusEngine {
                         signature_receiver,
                         timestamp_sender,
                         self.is_recovery().await,
+                        unordered_batches.clone(),
                     ),
-                    FinalizationHandler::new(unit_data_sender),
+                    FinalizationHandler::new(unit_data_sender, self.identity(), unordered_batches),
                     BackupWriter::new(self.db.clone()).await,
                     BackupReader::new(self.db.clone()),
                 ),
