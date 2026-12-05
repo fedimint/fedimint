@@ -28,7 +28,8 @@ remove those overrides to use normal relay discovery.
 
 Keep relays enabled (`FM_IROH_RELAYS_ENABLE` defaults to enabled), reachable,
 and compatible with Iroh 1.x. Guardian P2P honors `FM_IROH_P2P_RELAY` and the
-API listeners honor `FM_IROH_RELAY`. Disabling both IP transports and
+listener of the configured API identity honors `FM_IROH_RELAY`; the
+transitional API listener always uses the Fedimint-operated relays. Disabling both IP transports and
 relays prevents guardian startup because the endpoints cannot bind. Relay outages
 or poor relay connectivity can interrupt P2P, stall consensus or setup/DKG, and prevent API
 access; relay-only operation also adds relay bandwidth and latency costs.
@@ -50,8 +51,9 @@ in close succession to minimize this interval, during which neither group has
 quorum and consensus cannot make progress. Rolling back across the incompatible
 transport boundary is unsupported.
 
-`FM_IROH_RELAY` configures the Iroh 1.x relays of the client API listeners and
-`FM_IROH_P2P_RELAY` those of guardian P2P. When either is unset, that endpoint
+`FM_IROH_RELAY` configures the Iroh 1.x relays of the configured client API
+identity and `FM_IROH_P2P_RELAY` those of guardian P2P; the transitional API
+listener ignores both. When either is unset, that endpoint
 uses the Fedimint-operated Iroh 1.x relays; an explicit list overrides that
 default. `FM_IROH_RELAYS_ENABLE=0` disables relays regardless of the list. Both
 must serve the Iroh 1.x relay protocol: a relay set up for the earlier Iroh 0.35
@@ -139,17 +141,22 @@ serve an Iroh 1.x relay. Keep them unresolvable until then.
 ### Custom API relay during the upgrade
 
 Before this release `FM_IROH_RELAY` set the Iroh 0.35 relay of the API identity
-from the federation config, while the transitional identity used the
-Fedimint-operated Iroh 1.x relays. Now the configured identity serves Iroh 1.x
-on `FM_IROH_RELAY`, so a guardian that keeps a 0.35 relay in it strands the
-clients of that identity; the transitional identity keeps the
-Fedimint-operated relays. If you set `FM_IROH_RELAY` (which requires
-`FM_ENABLE_IROH`), upgrade in this order:
+from the federation config, while the transitional identity used the upstream
+Iroh default relays. Now the configured identity serves Iroh 1.x on
+`FM_IROH_RELAY`, so a guardian that keeps a 0.35 relay in it strands the
+clients of that identity, and the transitional identity moves to the
+Fedimint-operated relays whatever `FM_IROH_RELAY` says. Returning clients find
+it there through discovery, so a working custom relay proves nothing about
+them. If you set `FM_IROH_RELAY` (which requires `FM_ENABLE_IROH`), upgrade in
+this order:
 
 1. Keep the Iroh 0.35 relay running; guardians that are not upgraded yet still
    serve their clients through it.
-2. Provision a reachable Iroh 1.x relay, or check that the guardian reaches the
-   Fedimint-operated relays if you are going to use those.
+2. Provision a reachable Iroh 1.x relay, and check before restarting that the
+   guardian reaches the Fedimint-operated relays and the discovery services
+   (Pkarr and the Iroh DNS server). The transitional identity depends on them
+   even when the configured identity uses your relay, and in a relay-only
+   deployment they are its only route.
 3. When restarting each guardian on the new release, set `FM_IROH_RELAY` to the
    Iroh 1.x relay, or unset it to use the Fedimint-operated relays.
 4. After each restart, check that a client reaches the configured identity of
@@ -174,3 +181,10 @@ of the Iroh API request metrics does not show that such clients are gone. When
 the client comes back, the transitional listener is the only way it can reach a
 guardian and learn the cleared advertisement, so the listener always runs and
 cannot be disabled. A later release will remove it after a grace period.
+
+Earlier releases could turn the listener off with `--enable-iroh-next=false`,
+`FM_IROH_NEXT_ENABLE=false` or the NixOS option `api_iroh_next.enable`. These
+settings are now ignored with a warning; remove them. If you had turned the
+listener off, check before upgrading that the UDP port of `FM_BIND_API_NEXT`
+(the API bind port plus 10 by default) is free and, if clients connect
+directly rather than through a relay, that your firewall and NAT let it through.
