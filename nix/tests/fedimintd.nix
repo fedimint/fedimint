@@ -43,7 +43,6 @@ let
           security.acme.defaults.email = "admin@example.com";
           services.fedimintd = {
             mainnet = fedimintdInstance // {
-              api_iroh_next.enable = false;
               bitcoin = {
                 bitcoindUrl = "http://127.0.0.1:38332";
               };
@@ -67,7 +66,7 @@ let
         })
       ];
     }).config;
-  disabledEnvironment = evaluatedConfig.systemd.services."fedimintd-mainnet".environment;
+  evaluatedEnvironment = evaluatedConfig.systemd.services."fedimintd-mainnet".environment;
   acmeOverrides = evaluatedConfig.services.fedimintd.mainnet.nginx.config;
   manualVhost = evaluatedConfig.services.nginx.virtualHosts."manual.example.com";
 in
@@ -89,11 +88,10 @@ pkgs.testers.runNixOSTest {
     { nodes, ... }:
     assert builtins.elem nodes.machine.services.fedimintd.mainnet.api_iroh_next.port
       nodes.machine.networking.firewall.allowedUDPPorts;
-    assert disabledEnvironment.FM_IROH_NEXT_ENABLE == "false";
-    assert !(disabledEnvironment ? FM_BIND_API_NEXT);
-    assert disabledEnvironment.FM_BITCOIND_URL == "http://127.0.0.1:38332";
-    assert disabledEnvironment.FM_ESPLORA_URL == "https://mutinynet.com/api";
-    assert !(disabledEnvironment ? FM_BITCOIND_PASSWORD);
+    assert evaluatedEnvironment.FM_BIND_API_NEXT == "0.0.0.0:8184";
+    assert evaluatedEnvironment.FM_BITCOIND_URL == "http://127.0.0.1:38332";
+    assert evaluatedEnvironment.FM_ESPLORA_URL == "https://mutinynet.com/api";
+    assert !(evaluatedEnvironment ? FM_BITCOIND_PASSWORD);
     assert acmeOverrides.sslCertificate == null;
     assert acmeOverrides.sslCertificateKey == null;
     assert manualVhost.sslCertificate == "/var/lib/certs/manual.crt";
@@ -103,10 +101,6 @@ pkgs.testers.runNixOSTest {
       start_all()
 
       machine.wait_for_unit("fedimintd-mainnet.service")
-      machine.succeed(
-          "systemctl show fedimintd-mainnet.service --property=Environment"
-          " | grep -q 'FM_IROH_NEXT_ENABLE=true'"
-      )
       machine.succeed(
           "systemctl show fedimintd-mainnet.service --property=Environment"
           " | grep -q 'FM_BIND_API_NEXT=0.0.0.0:8184'"

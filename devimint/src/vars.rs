@@ -114,7 +114,8 @@ use net_overrides::{FederationsNetOverrides, FedimintdPeerOverrides};
 
 use crate::envs::{FM_FAUCET_PORT_ENV, FM_GATEWAY_BASE_PORT_ENV};
 use crate::federation::{
-    FEDIMINTD_METRICS_PORT_OFFSET, FEDIMINTD_UI_PORT_OFFSET, PORTS_PER_FEDIMINTD,
+    FEDIMINTD_API_NEXT_PORT_OFFSET, FEDIMINTD_METRICS_PORT_OFFSET, FEDIMINTD_UI_PORT_OFFSET,
+    PORTS_PER_FEDIMINTD,
 };
 use crate::vars::net_overrides::GatewaydNetOverrides;
 use crate::vars::ports::{GLOBAL_PORTS, PortRange};
@@ -328,6 +329,7 @@ declare_vars! {
         FM_BIND_API: String = format!("127.0.0.1:{}", overrides.api.port()); env: "FM_BIND_API";
         FM_P2P_URL: String =  format!("fedimint://127.0.0.1:{}", overrides.p2p.port()); env: "FM_P2P_URL";
         FM_API_URL: String =  format!("ws://127.0.0.1:{}", overrides.api.port()); env: "FM_API_URL";
+        FM_BIND_API_NEXT: String = format!("127.0.0.1:{}", overrides.base_port + FEDIMINTD_API_NEXT_PORT_OFFSET); env: "FM_BIND_API_NEXT";
         FM_BIND_UI: String = format!("127.0.0.1:{}", overrides.base_port + FEDIMINTD_UI_PORT_OFFSET); env: "FM_BIND_UI";
         FM_BIND_METRICS_API: String = format!("127.0.0.1:{}", overrides.base_port + FEDIMINTD_METRICS_PORT_OFFSET); env: "FM_BIND_METRICS_API";
         FM_BIND_METRICS: String = format!("127.0.0.1:{}", overrides.base_port + FEDIMINTD_METRICS_PORT_OFFSET); env: "FM_BIND_METRICS";

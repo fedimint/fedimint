@@ -132,19 +132,10 @@ let
             description = "Address to bind on for Iroh endpoint for API connections";
           };
         };
+        # The transitional Iroh API listener serves the separate Iroh API
+        # identity that fedimintd 0.12.0 through 0.13.0 advertised to clients,
+        # and always runs until a later release removes it.
         api_iroh_next = {
-          enable = mkOption {
-            type = types.bool;
-            default = true;
-            description = ''
-              Keep serving the separate Iroh API identity that fedimintd
-              0.12.0 through 0.13.0 advertised to clients. Clients that stored
-              it keep connecting to it until they reopen and learn that it is
-              no longer advertised, and a client that stayed offline through
-              the migration can only learn that through this listener. Keep it
-              enabled unless the federation never advertised the identity.
-            '';
-          };
           openFirewall = mkOption {
             type = types.bool;
             default = true;
@@ -346,7 +337,7 @@ in
           fedimintdName: cfg:
           (
             lib.optional cfg.api_iroh.openFirewall cfg.api_iroh.port
-            ++ lib.optional (cfg.api_iroh_next.enable && cfg.api_iroh_next.openFirewall) cfg.api_iroh_next.port
+            ++ lib.optional cfg.api_iroh_next.openFirewall cfg.api_iroh_next.port
             ++ lib.optional cfg.p2p.openFirewall cfg.p2p.port
           )
         ) eachFedimintd
@@ -373,7 +364,6 @@ in
                 FM_BIND_API_IROH = "${cfg.api_iroh.bind}:${toString cfg.api_iroh.port}";
                 FM_BIND_UI = "${cfg.ui.bind}:${toString cfg.ui.port}";
                 FM_DATA_DIR = cfg.dataDir;
-                FM_IROH_NEXT_ENABLE = lib.boolToString cfg.api_iroh_next.enable;
                 FM_BITCOIN_NETWORK = cfg.bitcoin.network;
               }
 
@@ -393,9 +383,9 @@ in
                 FM_API_URL = cfg.api_ws.url;
               })
 
-              (lib.optionalAttrs cfg.api_iroh_next.enable {
+              {
                 FM_BIND_API_NEXT = "${cfg.api_iroh_next.bind}:${toString cfg.api_iroh_next.port}";
-              })
+              }
 
               cfg.environment
             ];
@@ -438,8 +428,8 @@ in
                 "tcp:${builtins.toString cfg.api_ws.port}"
                 "tcp:${builtins.toString cfg.ui.port}"
                 "udp:${builtins.toString cfg.api_iroh.port}"
-              ]
-              ++ lib.optional cfg.api_iroh_next.enable "udp:${builtins.toString cfg.api_iroh_next.port}";
+                "udp:${builtins.toString cfg.api_iroh_next.port}"
+              ];
               SystemCallArchitectures = "native";
               SystemCallFilter = [
                 "@system-service"

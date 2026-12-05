@@ -16,7 +16,6 @@ fi
 export FM_IROH_ENABLE_DHT=false
 export FM_IROH_ENABLE_NEXT=false
 export FM_IROH_DHT_ENABLE=false
-export FM_IROH_NEXT_ENABLE=false
 export FM_IROH_RELAYS_ENABLE=false
 export FM_IROH_N0_DISCOVERY_ENABLE=false
 export FM_IROH_PKARR_RESOLVER_ENABLE=false

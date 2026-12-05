@@ -59,8 +59,8 @@ use fedimintd_envs::{
     FM_DATA_DIR_ENV, FM_DB_CHECKPOINT_RETENTION_ENV, FM_DISABLE_META_MODULE_ENV,
     FM_ENABLE_IROH_ENV, FM_ESPLORA_URL_ENV, FM_FORCE_API_SECRETS_ENV,
     FM_IROH_API_MAX_CONNECTIONS_ENV, FM_IROH_API_MAX_REQUESTS_PER_CONNECTION_ENV,
-    FM_IROH_NEXT_ENABLE_ENV, FM_IROH_P2P_RELAY_ENV, FM_P2P_MAX_CONNECTION_AGE_SECS_ENV,
-    FM_P2P_URL_ENV, FM_PASSWORD_API_ENV, FM_PASSWORD_UI_ENV, FM_SESSION_TIMEOUT_SECS_ENV,
+    FM_IROH_P2P_RELAY_ENV, FM_P2P_MAX_CONNECTION_AGE_SECS_ENV, FM_P2P_URL_ENV, FM_PASSWORD_API_ENV,
+    FM_PASSWORD_UI_ENV, FM_SESSION_TIMEOUT_SECS_ENV,
 };
 use futures::FutureExt as _;
 #[cfg(all(
@@ -304,27 +304,10 @@ struct ServerOpts {
     #[arg(long = "iroh-api-max-requests-per-connection", env = FM_IROH_API_MAX_REQUESTS_PER_CONNECTION_ENV, default_value = "50")]
     iroh_api_max_requests_per_connection: usize,
 
-    /// Keep serving the separate Iroh API identity that earlier releases
-    /// advertised to clients.
-    ///
-    /// Clients that stored it keep connecting to it until they reopen and
-    /// learn that it is no longer advertised, and a client that stayed offline
-    /// through the migration can only learn that through this listener. For a
-    /// federation configured with the Iroh API, this is a runtime setting
-    /// independent of the DKG-only `--enable-iroh` option. It is enabled by
-    /// default; keep it enabled unless the federation never advertised the
-    /// identity.
-    #[arg(
-        long,
-        env = FM_IROH_NEXT_ENABLE_ENV,
-        default_value_t = true,
-        action = clap::ArgAction::Set,
-        num_args = 0..=1,
-        default_missing_value = "true",
-    )]
-    enable_iroh_next: bool,
-
-    /// Bind address for the transitional Iroh API endpoint
+    /// Bind address for the transitional Iroh API endpoint, which keeps
+    /// serving the separate Iroh API identity that earlier releases advertised
+    /// to clients until a later release removes it. Defaults to the API bind
+    /// port plus 10.
     #[arg(long, env = FM_BIND_API_NEXT_ENV)]
     bind_api_next: Option<SocketAddr>,
 }
@@ -536,11 +519,11 @@ pub async fn run(
     let enable_iroh = server_opts
         .enable_iroh
         .unwrap_or(!is_running_in_test_env!());
-    let iroh_next_api_settings = if server_opts.enable_iroh_next {
-        Some(IrohNextApiSettings::new(server_opts.bind_api_next))
-    } else {
-        None
-    };
+    // Clients that stored the identity, including ones that stayed offline
+    // through the migration, can only reach us and learn that it is no longer
+    // advertised through this listener, so it always runs for a federation
+    // configured with the Iroh API.
+    let iroh_next_api_settings = Some(IrohNextApiSettings::new(server_opts.bind_api_next));
 
     let settings = ConfigGenSettings {
         p2p_bind: server_opts.bind_p2p,

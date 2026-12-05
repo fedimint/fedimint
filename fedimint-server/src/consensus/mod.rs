@@ -176,7 +176,7 @@ async fn prepare_iroh_api_endpoints(
                 api_sk,
                 api_bind,
                 iroh_dns.clone(),
-                iroh_relays.clone(),
+                iroh_relays,
                 FEDIMINT_API_ALPN,
             )
             .await?,
@@ -189,11 +189,14 @@ async fn prepare_iroh_api_endpoints(
     let transitional = if let Some(bind) = transitional_bind {
         let transitional_sk = derive_iroh_v1_api_secret_key(&cfg.private.broadcast_secret_key);
         Some(
+            // The transitional listener keeps the Fedimint-operated relays it used
+            // before, since FM_IROH_RELAY may still name an Iroh 0.35 relay during
+            // the upgrade.
             build_iroh_v1_endpoint(
                 transitional_sk,
                 bind,
                 iroh_dns,
-                iroh_relays,
+                Vec::new(),
                 FEDIMINT_API_ALPN,
             )
             .await?,

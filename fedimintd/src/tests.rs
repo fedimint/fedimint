@@ -1,4 +1,4 @@
-use clap::{CommandFactory, Parser};
+use clap::Parser;
 
 use super::{FM_ENABLE_IROH_ENV, ServerOpts};
 
@@ -62,21 +62,6 @@ fn enable_iroh_env_accepts_numeric_booleans() {
         parse_server_opts_with_enable_iroh_env("0").enable_iroh,
         Some(false)
     );
-}
-
-#[test]
-fn iroh_next_api_defaults_to_enabled_and_accepts_false() {
-    let command = ServerOpts::command();
-    let enable_iroh_next = command
-        .get_arguments()
-        .find(|arg| arg.get_id() == "enable_iroh_next")
-        .expect("enable-iroh-next argument exists");
-    assert_eq!(enable_iroh_next.get_default_values(), ["true"]);
-
-    let mut args = server_opts_args();
-    args.push("--enable-iroh-next=false");
-    let opts = ServerOpts::try_parse_from(args).expect("explicit false should parse");
-    assert!(!opts.enable_iroh_next);
 }
 
 #[test]
