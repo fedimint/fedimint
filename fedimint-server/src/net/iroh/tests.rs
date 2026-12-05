@@ -1,7 +1,8 @@
 use fedimint_core::secp256k1::SecretKey;
 
 use super::{
-    build_iroh_v1_endpoint, derive_iroh_v1_api_secret_key, guardian_connector_registry_builder,
+    IpFamilies, bind_iroh_api_endpoints, build_iroh_v1_endpoint, derive_iroh_v1_api_secret_key,
+    guardian_connector_registry_builder,
 };
 
 /// A stale `--exact` filter in a child test process matches no test and still
@@ -107,7 +108,7 @@ async fn guardian_ip_transport_option() -> anyhow::Result<()> {
     let api = build_iroh_v1_endpoint(
         iroh_next::SecretKey::from_bytes(&[43; 32]),
         bind_addr,
-        false,
+        IpFamilies::Both,
         None,
         Vec::new(),
         b"test-api",
@@ -117,9 +118,11 @@ async fn guardian_ip_transport_option() -> anyhow::Result<()> {
     for endpoint in [&p2p.endpoint, &api] {
         let sockets = endpoint.bound_sockets();
         if expected_direct {
-            assert_eq!(sockets.len(), 1);
-            assert_eq!(sockets[0].ip(), bind_addr.ip());
-            assert_ne!(sockets[0].port(), 0);
+            // The API endpoint may add an IPv6 socket for the other family.
+            let ipv4: Vec<_> = sockets.iter().filter(|s| s.is_ipv4()).collect();
+            assert_eq!(ipv4.len(), 1);
+            assert_eq!(ipv4[0].ip(), bind_addr.ip());
+            assert_ne!(ipv4[0].port(), 0);
         } else {
             assert!(sockets.is_empty(), "relay-only must not bind IP sockets");
             assert!(
@@ -198,7 +201,7 @@ async fn api_endpoint_is_discoverable_without_relays() -> anyhow::Result<()> {
     let api = build_iroh_v1_endpoint(
         iroh_next::SecretKey::from_bytes(&[44; 32]),
         SocketAddr::from(([127, 0, 0, 1], 0)),
-        false,
+        IpFamilies::BindAddr,
         Some(SafeUrl::parse(dns_pkarr.pkarr_url().as_str())?),
         Vec::new(),
         ALPN,
@@ -261,7 +264,7 @@ async fn dual_stack_api_endpoint_is_reachable_over_ipv6() -> anyhow::Result<()> 
     let api = build_iroh_v1_endpoint(
         iroh_next::SecretKey::from_bytes(&[45; 32]),
         SocketAddr::from(([0, 0, 0, 0], 0)),
-        true,
+        IpFamilies::Both,
         None,
         Vec::new(),
         ALPN,
@@ -303,6 +306,100 @@ async fn dual_stack_api_endpoint_is_reachable_over_ipv6() -> anyhow::Result<()> 
     client.close().await;
     api.close().await;
     accept_task.await?;
+
+    Ok(())
+}
+
+/// Find a port that is free for both IPv6 and, on the next port, IPv4.
+fn free_port_pair() -> u16 {
+    use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
+
+    (0..100)
+        .find_map(|_| {
+            let port = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+                .ok()?
+                .local_addr()
+                .ok()?
+                .port();
+            let next = port.checked_add(1)?;
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, next)).ok()?;
+            Some(port)
+        })
+        .expect("found a free port pair")
+}
+
+/// With an IPv6 API bind and the transitional listener on the next IPv4
+/// port, the optional IPv4 socket of the default listener must not take the
+/// port the transitional listener requires.
+#[tokio::test]
+async fn both_api_listeners_start_with_an_ipv6_api_bind() -> anyhow::Result<()> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    if std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        // The host has no IPv6, so the configuration cannot occur.
+        return Ok(());
+    }
+
+    let port = free_port_pair();
+
+    let endpoints = bind_iroh_api_endpoints(
+        iroh_next::SecretKey::from_bytes(&[46; 32]),
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+        iroh_next::SecretKey::from_bytes(&[47; 32]),
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port + 1)),
+        None,
+        Vec::new(),
+    )
+    .await?;
+
+    assert!(
+        endpoints
+            .transitional
+            .bound_sockets()
+            .contains(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port + 1)))
+    );
+
+    endpoints.default.close().await;
+    endpoints.transitional.close().await;
+
+    Ok(())
+}
+
+/// As in Iroh 0.35, the IPv6 socket of an IPv4-bound API endpoint moves to a
+/// random port when the port after the IPv4 one is taken.
+#[tokio::test]
+async fn dual_stack_api_endpoint_falls_back_when_the_next_port_is_taken() -> anyhow::Result<()> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
+    if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        // The host has no IPv6, so there is no route to preserve.
+        return Ok(());
+    }
+
+    let ipv4_port = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
+        .local_addr()?
+        .port();
+    let occupied = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, ipv4_port + 1))?;
+
+    let api = build_iroh_v1_endpoint(
+        iroh_next::SecretKey::from_bytes(&[48; 32]),
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, ipv4_port)),
+        IpFamilies::Both,
+        None,
+        Vec::new(),
+        b"test-api",
+    )
+    .await?;
+
+    let ipv6 = api
+        .bound_sockets()
+        .into_iter()
+        .find(SocketAddr::is_ipv6)
+        .expect("the IPv6 socket falls back to a random port");
+    assert_ne!(ipv6.port(), ipv4_port + 1);
+
+    drop(occupied);
+    api.close().await;
 
     Ok(())
 }

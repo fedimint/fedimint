@@ -9,6 +9,7 @@ use fedimint_core::envs::{
     FM_IROH_PKARR_PUBLISHER_ENABLE_ENV, FM_IROH_PKARR_RESOLVER_ENABLE_ENV,
     FM_IROH_RELAYS_ENABLE_ENV, is_env_var_set, is_env_var_set_opt,
 };
+use fedimint_core::module::FEDIMINT_API_ALPN;
 use fedimint_core::net::iroh::{IROH_IDLE_TIMEOUT, IROH_KEEP_ALIVE_INTERVAL};
 use fedimint_core::secp256k1::SecretKey;
 use fedimint_core::util::SafeUrl;
@@ -51,27 +52,104 @@ pub(crate) fn configure_iroh_ip_transports(
     }
 }
 
+/// Which IP families an Iroh 1.x server endpoint listens on when direct IP
+/// transports are enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IpFamilies {
+    /// Only the family of the bind address.
+    BindAddr,
+    /// Also the other family, as the Iroh 0.35 API endpoint did, see
+    /// [`bind_other_ip_family`].
+    Both,
+}
+
 /// Also listen on the other IP family, like the Iroh 0.35 API endpoint did,
-/// so clients that reached the guardian over it keep doing so. As in 0.35 the
-/// socket uses the next port and a failure to bind it is ignored.
+/// so clients that reached the guardian over it keep doing so. As in 0.35,
+/// IPv6 prefers the port after the IPv4 one and falls back to a random port
+/// when that one is taken, IPv4 always uses a random port, and a failure to
+/// bind the socket is ignored.
 fn bind_other_ip_family(builder: Builder, bind_addr: SocketAddr) -> anyhow::Result<Builder> {
     if !direct_ip_transports_enabled() {
         return Ok(builder);
     }
 
-    let port = match bind_addr.port() {
-        0 => 0,
-        port => port.checked_add(1).unwrap_or(port - 1),
-    };
-
     let other = match bind_addr {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+        SocketAddr::V4(addr) => {
+            let preferred = match addr.port() {
+                0 => 0,
+                port => port.checked_add(1).unwrap_or(port - 1),
+            };
+            let preferred = SocketAddr::from((Ipv6Addr::UNSPECIFIED, preferred));
+
+            // Iroh cannot fall back to another port itself, so check whether
+            // the preferred one is free first.
+            if std::net::UdpSocket::bind(preferred).is_ok() {
+                preferred
+            } else {
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+            }
+        }
+        SocketAddr::V6(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
     };
 
     builder
         .bind_addr_with_opts(other, BindOpts::default().set_is_required(false))
         .context("Invalid Iroh bind address")
+}
+
+/// The Iroh 1.x API listeners of a federation configured with the Iroh API.
+pub(crate) struct IrohApiEndpoints {
+    /// The API identity from the federation config, served on the API bind
+    /// address.
+    pub(crate) default: Endpoint,
+    /// The identity earlier releases advertised in guardian metadata, kept
+    /// for clients that stored it until they reopen with the cleared
+    /// advertisement.
+    pub(crate) transitional: Endpoint,
+}
+
+/// Bind both Iroh API listeners. Both must start.
+pub(crate) async fn bind_iroh_api_endpoints(
+    api_sk: iroh_next::SecretKey,
+    api_bind: SocketAddr,
+    transitional_sk: iroh_next::SecretKey,
+    transitional_bind: SocketAddr,
+    iroh_dns: Option<SafeUrl>,
+    iroh_relays: Vec<SafeUrl>,
+) -> anyhow::Result<IrohApiEndpoints> {
+    // Bind the transitional listener first: its only socket is required,
+    // while the socket the default listener adds for the other IP family is
+    // optional and moves to another port when its preferred one is taken.
+    //
+    // The transitional listener keeps the Fedimint-operated relays it used
+    // before, since FM_IROH_RELAY may still name an Iroh 0.35 relay during
+    // the upgrade.
+    let transitional = build_iroh_v1_endpoint(
+        transitional_sk,
+        transitional_bind,
+        IpFamilies::BindAddr,
+        iroh_dns.clone(),
+        Vec::new(),
+        FEDIMINT_API_ALPN,
+    )
+    .await?;
+
+    // The Iroh 0.35 endpoint of this identity listened on both IP families,
+    // so keep serving clients that reach it over either.
+    let default = build_iroh_v1_endpoint(
+        api_sk,
+        api_bind,
+        IpFamilies::Both,
+        iroh_dns,
+        iroh_relays,
+        FEDIMINT_API_ALPN,
+    )
+    .await?;
+
+    Ok(IrohApiEndpoints {
+        default,
+        transitional,
+    })
 }
 
 /// Derive the transitional Iroh API secret key from the guardian broadcast
@@ -82,12 +160,11 @@ pub(crate) fn derive_iroh_v1_api_secret_key(broadcast_sk: &SecretKey) -> iroh_ne
     iroh_next::SecretKey::from_bytes(&seed)
 }
 
-/// Build an Iroh 1.0 server endpoint. With `dual_stack` it also listens on the
-/// IP family `bind_addr` does not belong to, see [`bind_other_ip_family`].
+/// Build an Iroh 1.0 server endpoint.
 pub(crate) async fn build_iroh_v1_endpoint(
     secret_key: iroh_next::SecretKey,
     bind_addr: SocketAddr,
-    dual_stack: bool,
+    ip_families: IpFamilies,
     iroh_dns: Option<SafeUrl>,
     iroh_relays: Vec<SafeUrl>,
     alpn: &[u8],
@@ -163,7 +240,7 @@ pub(crate) async fn build_iroh_v1_endpoint(
         bind_addr,
     )?;
 
-    if dual_stack {
+    if ip_families == IpFamilies::Both {
         builder = bind_other_ip_family(builder, bind_addr)?;
     }
 
