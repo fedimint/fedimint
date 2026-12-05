@@ -16,6 +16,13 @@
       url = "github:rustshop/flakebox?rev=b36f6b7cb77652c1d4cb7279d8f47fddf07066ae";
       inputs.nixpkgs.follows = "nixpkgs-unstable";
       inputs.fenix.follows = "fenix";
+      # Keep cmdline-tools 20 until our Nixpkgs provides android-cli.
+      # Without it, cmdline-tools 23 tries to download the CLI in the Nix sandbox.
+      inputs.android-nixpkgs = {
+        url = "github:tadfisher/android-nixpkgs?rev=0afc63ee6baf0914918169427744cc09ee651ebc";
+        inputs.nixpkgs.follows = "flakebox/nixpkgs";
+        inputs.flake-utils.follows = "flakebox/flake-utils";
+      };
     };
     linked-specs-skills = {
       url = "git+https://radicle.dpc.pw/z2HR882B4c4mTdAgdt4SozpdeTuMf.git";
