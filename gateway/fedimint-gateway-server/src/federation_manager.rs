@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 use bitcoin::secp256k1::Keypair;
 use fedimint_client::ClientHandleArc;
@@ -9,7 +8,7 @@ use fedimint_core::config::{
     FederationId, FederationIdPrefix, JsonClientConfig, META_FEDERATION_NAME_KEY,
 };
 use fedimint_core::core::Account;
-use fedimint_core::db::{Committable, DatabaseTransaction, NonCommittable};
+use fedimint_core::db::{DatabaseTransaction, NonCommittable};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::AmountUnit;
 use fedimint_core::util::{FmtCompact as _, Spanned};
@@ -353,28 +352,32 @@ impl FederationManager {
         federations
     }
 
-    pub async fn backup_federation(
-        &self,
-        federation_id: &FederationId,
-        dbtx: &mut DatabaseTransaction<'_, Committable>,
-        now: SystemTime,
-    ) {
-        if let Some(client) = self.client(federation_id) {
-            let metadata: BTreeMap<String, String> = BTreeMap::new();
-            #[allow(deprecated)]
-            if client
-                .value()
-                .backup_to_federation(fedimint_client::backup::Metadata::from_json_serialized(
-                    metadata,
-                ))
-                .await
-                .is_ok()
-            {
-                dbtx.save_federation_backup_record(*federation_id, Some(now))
-                    .await;
-                info!(federation_id = %federation_id, "Successfully backed up federation");
-            }
+    /// Backs up the ecash of `federation_id` to the federation and returns
+    /// whether the backup succeeded.
+    ///
+    /// This is a network round trip of unbounded duration, so it deliberately
+    /// does not take a database transaction: the caller records the backup
+    /// time in a transaction of its own afterwards.
+    pub async fn backup_federation(&self, federation_id: &FederationId) -> bool {
+        let Some(client) = self.client(federation_id) else {
+            return false;
+        };
+
+        let metadata: BTreeMap<String, String> = BTreeMap::new();
+        #[allow(deprecated)]
+        let backed_up = client
+            .value()
+            .backup_to_federation(fedimint_client::backup::Metadata::from_json_serialized(
+                metadata,
+            ))
+            .await
+            .is_ok();
+
+        if backed_up {
+            info!(federation_id = %federation_id, "Successfully backed up federation");
         }
+
+        backed_up
     }
 
     pub async fn all_invite_codes(
