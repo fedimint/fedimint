@@ -225,6 +225,11 @@ impl IrohConnector {
             }
         });
         let endpoint_next = Box::pin(async {
+            // Browsers cannot build aws-lc-rs, so wasm keeps iroh's ring provider.
+            #[cfg(not(target_family = "wasm"))]
+            let mut builder = iroh_next::Endpoint::builder(iroh_next::endpoint::presets::Empty)
+                .crypto_provider(Arc::new(fedimint_core::rustls::crypto_provider()));
+            #[cfg(target_family = "wasm")]
             let mut builder = iroh_next::Endpoint::builder(iroh_next::endpoint::presets::Minimal);
 
             if let Some(iroh_dns) = iroh_dns.map(SafeUrl::to_unsafe) {
