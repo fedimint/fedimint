@@ -136,6 +136,16 @@ let
         # identity that fedimintd 0.12.0 through 0.13.0 advertised to clients,
         # and always runs until a later release removes it.
         api_iroh_next = {
+          enable = mkOption {
+            type = types.nullOr types.bool;
+            default = null;
+            visible = false;
+            description = ''
+              Deprecated and ignored: the transitional Iroh API listener always
+              runs. Still accepted so that existing configurations keep
+              evaluating.
+            '';
+          };
           openFirewall = mkOption {
             type = types.bool;
             default = true;
@@ -311,6 +321,14 @@ in
       eachFedimintdNginx = filterAttrs (fedimintdName: cfg: cfg.nginx.enable) eachFedimintd;
     in
     mkIf (eachFedimintd != { }) {
+
+      warnings = lib.concatLists (
+        lib.mapAttrsToList (
+          fedimintdName: cfg:
+          lib.optional (cfg.api_iroh_next.enable != null)
+            "services.fedimintd.${fedimintdName}.api_iroh_next.enable is deprecated and ignored: the transitional Iroh API listener always runs. Remove the setting."
+        ) eachFedimintd
+      );
 
       assertions = [
         {

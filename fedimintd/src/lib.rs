@@ -59,16 +59,11 @@ use fedimintd_envs::{
     FM_DATA_DIR_ENV, FM_DB_CHECKPOINT_RETENTION_ENV, FM_DISABLE_META_MODULE_ENV,
     FM_ENABLE_IROH_ENV, FM_ESPLORA_URL_ENV, FM_FORCE_API_SECRETS_ENV,
     FM_IROH_API_MAX_CONNECTIONS_ENV, FM_IROH_API_MAX_REQUESTS_PER_CONNECTION_ENV,
-    FM_IROH_P2P_RELAY_ENV, FM_P2P_MAX_CONNECTION_AGE_SECS_ENV, FM_P2P_URL_ENV, FM_PASSWORD_API_ENV,
-    FM_PASSWORD_UI_ENV, FM_SESSION_TIMEOUT_SECS_ENV,
+    FM_IROH_NEXT_ENABLE_ENV, FM_IROH_P2P_RELAY_ENV, FM_P2P_MAX_CONNECTION_AGE_SECS_ENV,
+    FM_P2P_URL_ENV, FM_PASSWORD_API_ENV, FM_PASSWORD_UI_ENV, FM_SESSION_TIMEOUT_SECS_ENV,
 };
 use futures::FutureExt as _;
-#[cfg(all(
-    not(feature = "jemalloc"),
-    not(any(target_env = "msvc", target_os = "ios", target_os = "android"))
-))]
-use tracing::warn;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::metrics::APP_START_TS;
 
@@ -235,9 +230,10 @@ struct ServerOpts {
     #[arg(long, env = FM_IROH_DNS_ENV, requires = "enable_iroh")]
     iroh_dns: Option<SafeUrl>,
 
-    /// Optional URLs of the Iroh relays the client API listeners register on.
-    /// They must serve the Iroh 1.x relay protocol; the default relays are
-    /// used when none are set.
+    /// Optional URLs of the Iroh relays the configured client API identity
+    /// registers on. They must serve the Iroh 1.x relay protocol; the default
+    /// relays are used when none are set. The transitional API listener always
+    /// uses the default relays.
     #[arg(long, env = FM_IROH_RELAY_ENV, requires = "enable_iroh", value_delimiter = ',')]
     iroh_relays: Vec<SafeUrl>,
 
@@ -310,6 +306,18 @@ struct ServerOpts {
     /// port plus 10.
     #[arg(long, env = FM_BIND_API_NEXT_ENV)]
     bind_api_next: Option<SocketAddr>,
+
+    /// Deprecated and ignored: the transitional Iroh API listener always runs.
+    /// Still accepted so that existing configurations keep starting.
+    #[arg(
+        long,
+        env = FM_IROH_NEXT_ENABLE_ENV,
+        hide = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+    )]
+    enable_iroh_next: Option<bool>,
 }
 
 impl ServerOpts {
@@ -523,7 +531,16 @@ pub async fn run(
     // through the migration, can only reach us and learn that it is no longer
     // advertised through this listener, so it always runs for a federation
     // configured with the Iroh API.
-    let iroh_next_api_settings = Some(IrohNextApiSettings::new(server_opts.bind_api_next));
+    let iroh_next_api_settings = IrohNextApiSettings::new(server_opts.bind_api_next);
+
+    if let Some(enable_iroh_next) = server_opts.enable_iroh_next {
+        warn!(
+            target: LOG_SERVER,
+            enable_iroh_next,
+            "Ignoring the deprecated --enable-iroh-next / FM_IROH_NEXT_ENABLE setting: the \
+             transitional Iroh API listener always runs. Remove the setting."
+        );
+    }
 
     let settings = ConfigGenSettings {
         p2p_bind: server_opts.bind_p2p,

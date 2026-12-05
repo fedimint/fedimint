@@ -21,6 +21,16 @@ fn parse_server_opts() -> ServerOpts {
 }
 
 #[test]
+fn deprecated_iroh_next_enable_still_parses() {
+    let mut args = server_opts_args();
+    args.push("--enable-iroh-next=false");
+    let opts = ServerOpts::try_parse_from(args).expect("deprecated flag should still parse");
+    assert_eq!(opts.enable_iroh_next, Some(false));
+
+    assert_eq!(parse_server_opts().enable_iroh_next, None);
+}
+
+#[test]
 fn both_bitcoin_backends_parse_together() {
     let mut args = server_opts_args();
     args.extend(["--esplora-url", "http://127.0.0.1:50002"]);
