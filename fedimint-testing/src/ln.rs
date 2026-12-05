@@ -12,7 +12,7 @@ use fedimint_core::Amount;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::BoxStream;
 use fedimint_gateway_common::{
-    CloseChannelsWithPeerRequest, CloseChannelsWithPeerResponse, ConnectPeerRequest,
+    ChannelInfo, CloseChannelsWithPeerRequest, CloseChannelsWithPeerResponse, ConnectPeerRequest,
     GetInvoiceRequest, GetInvoiceResponse, ListTransactionsResponse, OpenChannelRequest,
     SendOnchainRequest, SetChannelFeesRequest,
 };
@@ -321,9 +321,19 @@ impl ILnRpcClient for FakeLightningTest {
     }
 
     async fn list_channels(&self) -> Result<ListChannelsResponse, LightningRpcError> {
-        Err(LightningRpcError::FailedToListChannels {
-            failure_reason: "FakeLightningTest does not support listing active channels"
-                .to_string(),
+        Ok(ListChannelsResponse {
+            channels: vec![ChannelInfo {
+                remote_pubkey: self.gateway_node_pub_key,
+                channel_size_sats: u64::MAX,
+                outbound_liquidity_sats: u64::MAX,
+                inbound_liquidity_sats: u64::MAX,
+                is_active: true,
+                funding_outpoint: None,
+                remote_node_alias: None,
+                remote_address: None,
+                base_fee_msat: None,
+                parts_per_million: None,
+            }],
         })
     }
 
