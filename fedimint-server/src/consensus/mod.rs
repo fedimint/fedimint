@@ -69,22 +69,6 @@ struct IrohApiEndpoints {
     transitional: Option<iroh_next::Endpoint>,
 }
 
-fn eligible_iroh_next_api_settings(
-    has_iroh_api: bool,
-    iroh_next_api_settings: Option<&IrohNextApiSettings>,
-) -> Option<&IrohNextApiSettings> {
-    if iroh_next_api_settings.is_some() && !has_iroh_api {
-        warn!(
-            target: LOG_CONSENSUS,
-            "Not starting the transitional Iroh API because this federation was configured \
-             without the Iroh API"
-        );
-        None
-    } else {
-        iroh_next_api_settings
-    }
-}
-
 /// Refuse to run with API secrets that we cannot actually enforce.
 ///
 /// The websocket API rejects unauthenticated requests in an HTTP middleware,
@@ -126,37 +110,31 @@ fn api_secrets_are_only_accepted_without_the_iroh_api() {
 
 fn resolve_iroh_next_api_bind(
     api_bind: SocketAddr,
-    iroh_next_api_settings: Option<&IrohNextApiSettings>,
-) -> anyhow::Result<Option<SocketAddr>> {
-    iroh_next_api_settings
-        .map(|settings| {
-            settings.bind_override().map_or_else(
-                || {
-                    let mut bind = api_bind;
-                    bind.set_port(
-                        bind.port()
-                            .checked_add(10)
-                            .context("Default Iroh 1.0 API bind port would overflow")?,
-                    );
-                    anyhow::Ok(bind)
-                },
-                anyhow::Ok,
-            )
-        })
-        .transpose()
+    iroh_next_api_settings: &IrohNextApiSettings,
+) -> anyhow::Result<SocketAddr> {
+    if let Some(bind) = iroh_next_api_settings.bind_override() {
+        return Ok(bind);
+    }
+
+    let mut bind = api_bind;
+    bind.set_port(
+        bind.port()
+            .checked_add(10)
+            .context("Default Iroh 1.0 API bind port would overflow")?,
+    );
+
+    Ok(bind)
 }
 
 #[cfg(test)]
 #[test]
-fn ineligible_iroh_next_api_does_not_validate_unused_default_bind() {
-    let api_bind = "127.0.0.1:65535".parse().expect("valid socket address");
-    let settings = IrohNextApiSettings::new(None);
-    let settings = eligible_iroh_next_api_settings(false, Some(&settings));
+fn default_iroh_next_api_bind_follows_the_api_bind() {
+    let api_bind = "127.0.0.1:8174".parse().expect("valid socket address");
 
-    assert!(
-        resolve_iroh_next_api_bind(api_bind, settings)
-            .expect("ineligible listener should be skipped")
-            .is_none()
+    assert_eq!(
+        resolve_iroh_next_api_bind(api_bind, &IrohNextApiSettings::default())
+            .expect("port does not overflow"),
+        "127.0.0.1:8184".parse().expect("valid socket address"),
     );
 }
 
@@ -165,7 +143,7 @@ async fn prepare_iroh_api_endpoints(
     api_bind: SocketAddr,
     iroh_dns: Option<SafeUrl>,
     iroh_relays: Vec<SafeUrl>,
-    iroh_next_api_settings: Option<&IrohNextApiSettings>,
+    iroh_next_api_settings: &IrohNextApiSettings,
 ) -> anyhow::Result<IrohApiEndpoints> {
     let default = if let Some(iroh_api_sk) = &cfg.private.iroh_api_sk {
         // The config stores the key with the Iroh 0.35 types; both versions
@@ -185,8 +163,10 @@ async fn prepare_iroh_api_endpoints(
         None
     };
 
-    let transitional_bind = resolve_iroh_next_api_bind(api_bind, iroh_next_api_settings)?;
-    let transitional = if let Some(bind) = transitional_bind {
+    // Federations without the Iroh API never advertised a transitional
+    // identity, so only federations with it need the listener.
+    let transitional = if cfg.private.iroh_api_sk.is_some() {
+        let bind = resolve_iroh_next_api_bind(api_bind, iroh_next_api_settings)?;
         let transitional_sk = derive_iroh_v1_api_secret_key(&cfg.private.broadcast_secret_key);
         Some(
             // The transitional listener keeps the Fedimint-operated relays it used
@@ -268,12 +248,9 @@ pub async fn run(
     db_checkpoint_retention: u64,
     session_timeout: Duration,
     iroh_api_limits: ConnectionLimits,
-    iroh_next_api_settings: Option<&IrohNextApiSettings>,
+    iroh_next_api_settings: &IrohNextApiSettings,
 ) -> anyhow::Result<ConsensusStop> {
     cfg.validate_config(&cfg.local.identity, &module_init_registry)?;
-
-    let iroh_next_api_settings =
-        eligible_iroh_next_api_settings(cfg.private.iroh_api_sk.is_some(), iroh_next_api_settings);
 
     ensure_api_secrets_enforceable(cfg.private.iroh_api_sk.is_some(), &force_api_secrets)?;
 
