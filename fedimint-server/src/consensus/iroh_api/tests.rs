@@ -11,9 +11,9 @@ use iroh_next::{EndpointAddr, RelayMode, SecretKey, TransportAddr};
 
 use super::{
     ApiError, ApiMethod, Arc, BTreeMap, Duration, IROH_API_REQUEST_DURATION_SECONDS,
-    IROH_API_REQUEST_RESPONSE_CODE, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
-    VersionedIrohConnection, acquire_iroh_api_permit, metric_method, record_request_metrics,
-    run_handler,
+    IROH_API_REQUEST_READ_TIMEOUT, IROH_API_REQUEST_RESPONSE_CODE, IROH_API_RESPONSE_WRITE_TIMEOUT,
+    ModuleInstanceId, Semaphore, UNKNOWN_METHOD, VersionedIrohConnection, acquire_iroh_api_permit,
+    exchange_iroh_api_request, metric_method, record_request_metrics, run_handler,
 };
 use crate::net::api::API_ENDPOINT_TIMEOUT;
 
@@ -376,11 +376,18 @@ async fn iroh_v1_request_uses_shared_stream_adapter() -> anyhow::Result<()> {
     let server_request = async {
         let incoming = server.accept().await.context("server endpoint closed")?;
         let connection = incoming.accept()?.await?;
-        let (send, mut recv) = VersionedIrohConnection::Next(connection)
+        let (mut send, recv) = VersionedIrohConnection::Next(connection)
             .accept_bi()
             .await?;
-        assert_eq!(recv.read_request().await?, b"request");
-        send.write_response(b"response").await?;
+        exchange_iroh_api_request(
+            recv.read_request(),
+            async |request: Vec<u8>| {
+                anyhow::ensure!(request == b"request");
+                Ok(b"response".to_vec())
+            },
+            async |response: Vec<u8>| send.write_response(&response).await,
+        )
+        .await?;
         client_done_rx.await?;
         anyhow::Ok(())
     };
@@ -403,4 +410,51 @@ async fn iroh_v1_request_uses_shared_stream_adapter() -> anyhow::Result<()> {
     client.close().await;
     server.close().await;
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_read_deadline_skips_handler_and_response() {
+    let start = tokio::time::Instant::now();
+    let err = exchange_iroh_api_request(
+        pending(),
+        async |_| panic!("handler must not run without a request"),
+        async |_| panic!("response must not be written without a request"),
+    )
+    .await
+    .expect_err("pending read must time out");
+
+    assert_eq!(err.to_string(), "Iroh API request read timed out");
+    assert_eq!(start.elapsed(), IROH_API_REQUEST_READ_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn response_write_deadline_starts_after_handler() {
+    // The read and handler each take most of their budget. Neither should
+    // shorten the time available for delivering the response.
+    let read_duration = IROH_API_REQUEST_READ_TIMEOUT * 3 / 4;
+    let handler_duration = API_ENDPOINT_TIMEOUT * 3 / 4;
+    let start = tokio::time::Instant::now();
+    let err = exchange_iroh_api_request(
+        async {
+            fedimint_core::runtime::sleep(read_duration).await;
+            Ok(b"request".to_vec())
+        },
+        async |request: Vec<u8>| {
+            assert_eq!(request, b"request");
+            fedimint_core::runtime::sleep(handler_duration).await;
+            Ok(b"response".to_vec())
+        },
+        async |response: Vec<u8>| {
+            assert_eq!(response, b"response");
+            pending().await
+        },
+    )
+    .await
+    .expect_err("pending write must time out");
+
+    assert_eq!(err.to_string(), "Iroh API response write timed out");
+    assert_eq!(
+        start.elapsed(),
+        read_duration + handler_duration + IROH_API_RESPONSE_WRITE_TIMEOUT
+    );
 }

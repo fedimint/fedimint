@@ -5,8 +5,10 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use fedimint_core::core::ModuleInstanceId;
 use fedimint_core::module::{ApiEndpoint, ApiError, ApiMethod, IrohApiRequest};
+use fedimint_core::runtime::timeout;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_logging::LOG_NET_API;
@@ -29,6 +31,12 @@ use crate::net::api::{HasApiContext, with_api_endpoint_timeout};
 
 /// How long an Iroh API connection may stay idle before the server closes it.
 const IROH_API_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Limits the entire request body read, including the end of the stream.
+const IROH_API_REQUEST_READ_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// Limits the response write after the endpoint handler returns.
+const IROH_API_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Application-level QUIC error code for expected idle Iroh API connection
 /// reaping.
@@ -253,8 +261,8 @@ enum VersionedSendStream {
 }
 
 impl VersionedSendStream {
-    async fn write_response(mut self, response: &[u8]) -> anyhow::Result<()> {
-        match &mut self {
+    async fn write_response(&mut self, response: &[u8]) -> anyhow::Result<()> {
+        match self {
             Self::Legacy(send) => {
                 send.write_all(response).await?;
                 send.finish()?;
@@ -266,6 +274,19 @@ impl VersionedSendStream {
         }
         Ok(())
     }
+
+    fn reset(&mut self) {
+        // Dropping a send stream finishes it, which would expose a partial
+        // response as a complete message if the write was interrupted.
+        match self {
+            Self::Legacy(send) => {
+                let _ = send.reset(VarInt::from_u32(0));
+            }
+            Self::Next(send) => {
+                let _ = send.reset(iroh_next::endpoint::VarInt::from_u32(0));
+            }
+        }
+    }
 }
 
 enum VersionedRecvStream {
@@ -274,8 +295,8 @@ enum VersionedRecvStream {
 }
 
 impl VersionedRecvStream {
-    async fn read_request(&mut self) -> anyhow::Result<Vec<u8>> {
-        Ok(match self {
+    async fn read_request(mut self) -> anyhow::Result<Vec<u8>> {
+        Ok(match &mut self {
             Self::Legacy(recv) => recv.read_to_end(100_000).await?,
             Self::Next(recv) => recv.read_to_end(100_000).await?,
         })
@@ -294,11 +315,7 @@ async fn handle_iroh_api_connection(
     let _metrics = ActiveIrohApiConnection::new();
 
     loop {
-        let accept_result = fedimint_core::runtime::timeout(
-            IROH_API_CONNECTION_IDLE_TIMEOUT,
-            connection.accept_bi(),
-        )
-        .await;
+        let accept_result = timeout(IROH_API_CONNECTION_IDLE_TIMEOUT, connection.accept_bi()).await;
 
         let (send_stream, recv_stream) = match accept_result {
             Ok(streams) => streams?,
@@ -343,14 +360,36 @@ async fn handle_iroh_api_connection(
 
 async fn handle_iroh_api_stream(
     api: Arc<IrohApiState>,
-    send_stream: VersionedSendStream,
-    mut recv_stream: VersionedRecvStream,
+    mut send_stream: VersionedSendStream,
+    recv_stream: VersionedRecvStream,
     _request_permit: tokio::sync::OwnedSemaphorePermit,
     metric_label: &'static str,
 ) -> anyhow::Result<()> {
-    let request = recv_stream.read_request().await?;
-    let response = handle_iroh_api_request(&api, &request, metric_label).await?;
-    send_stream.write_response(&response).await
+    let result = exchange_iroh_api_request(
+        recv_stream.read_request(),
+        async |request: Vec<u8>| handle_iroh_api_request(&api, &request, metric_label).await,
+        async |response: Vec<u8>| send_stream.write_response(&response).await,
+    )
+    .await;
+    if result.is_err() {
+        send_stream.reset();
+    }
+    result
+}
+
+async fn exchange_iroh_api_request(
+    read_request: impl Future<Output = anyhow::Result<Vec<u8>>>,
+    handle_request: impl AsyncFnOnce(Vec<u8>) -> anyhow::Result<Vec<u8>>,
+    write_response: impl AsyncFnOnce(Vec<u8>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let request = timeout(IROH_API_REQUEST_READ_TIMEOUT, read_request)
+        .await
+        .context("Iroh API request read timed out")??;
+    // Handler execution has its own deadline, including for long polls.
+    let response = handle_request(request).await?;
+    timeout(IROH_API_RESPONSE_WRITE_TIMEOUT, write_response(response))
+        .await
+        .context("Iroh API response write timed out")?
 }
 
 async fn handle_iroh_api_request(
