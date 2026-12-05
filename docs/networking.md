@@ -55,8 +55,10 @@ transport boundary is unsupported.
 uses the Fedimint-operated Iroh 1.x relays; an explicit list overrides that
 default. `FM_IROH_RELAYS_ENABLE=0` disables relays regardless of the list. Both
 must serve the Iroh 1.x relay protocol: a relay set up for the earlier Iroh 0.35
-API listener cannot serve Iroh 1.x clients, so upgrade it before upgrading the
-guardian.
+API listener cannot serve Iroh 1.x clients. Guardians that are not upgraded yet
+still need such a relay, so do not replace a shared one in place; follow
+[Custom API relay during the upgrade](#custom-api-relay-during-the-upgrade)
+instead.
 
 Configure relays by their origin, such as `https://relay.example`. From Iroh
 1.5 on, guardians dial a configured relay URL differently than before:
@@ -116,9 +118,15 @@ service.
 The client-facing API serves Iroh 1.x under the API identity from the
 federation config, on the API bind address. Clients from 0.12.0 on try Iroh
 0.35 and Iroh 1.x against that identity concurrently and keep whichever
-connects, so they need no change. Older clients ship a pre-release Iroh 1.x
-with an incompatible wire protocol and can no longer connect over Iroh. The
-listener registers on the relays from `FM_IROH_RELAY`, see above.
+connects, so they need no change. Older clients, v0.8 through v0.11, ship a
+pre-release Iroh 1.x with an incompatible wire protocol and can no longer
+connect over Iroh; Fedimint does not support them against this release. In an
+Iroh-only federation they lose the ability to submit transactions as soon as
+fewer than a threshold of guardians still run the previous release, and adding
+WebSocket endpoints does not help them since they keep the URLs they stored.
+Before upgrading the first guardian, ask the operators of the apps and gateways
+that use the federation to confirm they run v0.12.0 or later. The listener
+registers on the relays from `FM_IROH_RELAY`, see above.
 
 The Iroh 1.x default relay set selects Fedimint-operated home relays rather than
 n0's public relays. It is not an egress allowlist: clients and guardians can still
@@ -132,9 +140,10 @@ serve an Iroh 1.x relay. Keep them unresolvable until then.
 
 Before this release `FM_IROH_RELAY` set the Iroh 0.35 relay of the API identity
 from the federation config, while the transitional identity used the
-Fedimint-operated Iroh 1.x relays. Now both identities serve Iroh 1.x and both
-use `FM_IROH_RELAY`, so a guardian that keeps a 0.35 relay in it strands the
-clients of both identities. If you set `FM_IROH_RELAY` (which requires
+Fedimint-operated Iroh 1.x relays. Now the configured identity serves Iroh 1.x
+on `FM_IROH_RELAY`, so a guardian that keeps a 0.35 relay in it strands the
+clients of that identity; the transitional identity keeps the
+Fedimint-operated relays. If you set `FM_IROH_RELAY` (which requires
 `FM_ENABLE_IROH`), upgrade in this order:
 
 1. Keep the Iroh 0.35 relay running; guardians that are not upgraded yet still
@@ -143,8 +152,9 @@ clients of both identities. If you set `FM_IROH_RELAY` (which requires
    Fedimint-operated relays if you are going to use those.
 3. When restarting each guardian on the new release, set `FM_IROH_RELAY` to the
    Iroh 1.x relay, or unset it to use the Fedimint-operated relays.
-4. After each restart, check that a client reaches both the configured and the
-   transitional identity of that guardian through the intended relay.
+4. After each restart, check that a client reaches the configured identity of
+   that guardian through the intended relay, and the transitional identity
+   through the Fedimint-operated relays.
 5. Retire the Iroh 0.35 relay only once every guardian runs the new release.
 
 ### Transitional identity
@@ -152,17 +162,15 @@ clients of both identities. If you set `FM_IROH_RELAY` (which requires
 Releases 0.12.0 through 0.13.0 advertised a separately derived Iroh 1.x
 identity in guardian metadata, and clients that learned it use it without
 falling back to the original identity. The guardian clears the advertisement on
-startup but keeps serving that identity by default so those clients stay
-connected. A client that learns the cleared metadata while running returns to
+startup but keeps serving that identity, on the Fedimint-operated relays, so
+those clients stay connected. A client that learns the cleared metadata while running returns to
 the original identity when reopened. The transitional listener binds to
 `FM_BIND_API_NEXT`, which defaults to the API bind port plus 10, and only runs
 for a federation configured with the Iroh API.
 
-Keep the transitional listener enabled. A client that stored the transitional
-identity for every guardian and stays offline through the migration sends no
-requests to it, so a quiet `next` series of the Iroh API request metrics does
-not show that such clients are gone. When the client comes back, the
-transitional listener is the only way it can reach a guardian and learn the
-cleared advertisement. A later release will remove the listener after a grace
-period; until then `FM_IROH_NEXT_ENABLE=false` is only for federations that
-never advertised it.
+A client that stored the transitional identity for every guardian and stays
+offline through the migration sends no requests to it, so a quiet `next` series
+of the Iroh API request metrics does not show that such clients are gone. When
+the client comes back, the transitional listener is the only way it can reach a
+guardian and learn the cleared advertisement, so the listener always runs and
+cannot be disabled. A later release will remove it after a grace period.
