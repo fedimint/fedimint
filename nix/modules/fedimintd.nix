@@ -132,33 +132,39 @@ let
             description = "Address to bind on for Iroh endpoint for API connections";
           };
         };
+        # The transitional Iroh API listener serves the separate Iroh API
+        # identity that fedimintd 0.12.0 through 0.13.0 advertised to clients,
+        # and always runs until a later release removes it.
         api_iroh_next = {
           enable = mkOption {
-            type = types.bool;
-            default = true;
+            type = types.nullOr types.bool;
+            default = null;
+            visible = false;
             description = ''
-              Enable the transitional Iroh 1.0 client API for federations
-              configured with the legacy Iroh API.
-
-              WARNING: Once this endpoint is advertised, setting this option to
-              false makes fedimintd startup fail. The endpoint must remain
-              enabled and reachable.
+              Deprecated and ignored: the transitional Iroh API listener always
+              runs. Still accepted so that existing configurations keep
+              evaluating.
             '';
           };
           openFirewall = mkOption {
             type = types.bool;
             default = true;
-            description = "Opens the UDP port for fedimintd's transitional Iroh 1.0 API endpoint";
+            description = ''
+              Opens the UDP port for fedimintd's transitional Iroh API
+              endpoint. While the deprecated `enable` is set to false the port
+              stays closed, as it was before; to keep it closed after removing
+              `enable`, set this to false.
+            '';
           };
           port = mkOption {
             type = types.port;
             default = 8184;
-            description = "UDP port to bind the transitional Iroh 1.0 API endpoint";
+            description = "UDP port to bind the transitional Iroh API endpoint";
           };
           bind = mkOption {
             type = types.str;
             default = "0.0.0.0";
-            description = "Address to bind the transitional Iroh 1.0 API endpoint";
+            description = "Address to bind the transitional Iroh API endpoint";
           };
         };
         ui = {
@@ -321,6 +327,14 @@ in
     in
     mkIf (eachFedimintd != { }) {
 
+      warnings = lib.concatLists (
+        lib.mapAttrsToList (
+          fedimintdName: cfg:
+          lib.optional (cfg.api_iroh_next.enable != null)
+            "services.fedimintd.${fedimintdName}.api_iroh_next.enable is deprecated: the transitional Iroh API listener always runs. Remove the setting, and set api_iroh_next.openFirewall = false to keep its port closed."
+        ) eachFedimintd
+      );
+
       assertions = [
         {
           assertion = lib.all (cfg: (cfg.bitcoin.bitcoindUrl != null || cfg.bitcoin.esploraUrl != null)) (
@@ -346,7 +360,11 @@ in
           fedimintdName: cfg:
           (
             lib.optional cfg.api_iroh.openFirewall cfg.api_iroh.port
-            ++ lib.optional (cfg.api_iroh_next.enable && cfg.api_iroh_next.openFirewall) cfg.api_iroh_next.port
+            # Keep the firewall decision of configurations that turned the
+            # listener off with the deprecated option.
+            ++ lib.optional (
+              cfg.api_iroh_next.openFirewall && cfg.api_iroh_next.enable != false
+            ) cfg.api_iroh_next.port
             ++ lib.optional cfg.p2p.openFirewall cfg.p2p.port
           )
         ) eachFedimintd
@@ -373,7 +391,6 @@ in
                 FM_BIND_API_IROH = "${cfg.api_iroh.bind}:${toString cfg.api_iroh.port}";
                 FM_BIND_UI = "${cfg.ui.bind}:${toString cfg.ui.port}";
                 FM_DATA_DIR = cfg.dataDir;
-                FM_IROH_NEXT_ENABLE = lib.boolToString cfg.api_iroh_next.enable;
                 FM_BITCOIN_NETWORK = cfg.bitcoin.network;
               }
 
@@ -393,9 +410,9 @@ in
                 FM_API_URL = cfg.api_ws.url;
               })
 
-              (lib.optionalAttrs cfg.api_iroh_next.enable {
+              {
                 FM_BIND_API_NEXT = "${cfg.api_iroh_next.bind}:${toString cfg.api_iroh_next.port}";
-              })
+              }
 
               cfg.environment
             ];
@@ -438,8 +455,8 @@ in
                 "tcp:${builtins.toString cfg.api_ws.port}"
                 "tcp:${builtins.toString cfg.ui.port}"
                 "udp:${builtins.toString cfg.api_iroh.port}"
-              ]
-              ++ lib.optional cfg.api_iroh_next.enable "udp:${builtins.toString cfg.api_iroh_next.port}";
+                "udp:${builtins.toString cfg.api_iroh_next.port}"
+              ];
               SystemCallArchitectures = "native";
               SystemCallFilter = [
                 "@system-service"

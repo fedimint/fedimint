@@ -4,7 +4,6 @@
 //! `fedimint_core::net::iroh` builder remains on Iroh 0.35 for guardian API and
 //! gateway callers while guardian P2P migrates independently.
 
-use std::borrow::Cow;
 use std::net::SocketAddr;
 
 use anyhow::Context as _;
@@ -17,13 +16,13 @@ use fedimint_core::envs::{
 use fedimint_core::net::iroh::{IROH_IDLE_TIMEOUT, IROH_KEEP_ALIVE_INTERVAL};
 use fedimint_core::util::SafeUrl;
 use fedimint_logging::LOG_NET_IROH;
-use iroh_next::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
+use iroh_next::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh_next::endpoint::presets::Minimal;
 use iroh_next::endpoint::{Builder, QuicTransportConfig};
-use iroh_next::{Endpoint, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use iroh_next::{Endpoint, RelayMode, RelayUrl, SecretKey};
 use tracing::{debug, info, warn};
 
-use crate::net::iroh::configure_iroh_ip_transports;
+use crate::net::iroh::{configure_iroh_ip_transports, guardian_pkarr_addr_filter};
 
 /// Converts a configured relay URL, warning about what Iroh 1.5 dials
 /// differently: before 1.5 it dialed the relay at `/relay` whatever path the
@@ -159,28 +158,4 @@ fn add_n0_discovery(mut builder: Builder) -> Builder {
         warn!(target: LOG_NET_IROH, "Iroh pkarr resolver is disabled");
         builder
     }
-}
-
-/// Preserve Iroh 0.35's Pkarr publication policy for guardian connectivity.
-///
-/// Prefer relays when available to avoid publishing direct IP addresses. When
-/// no relay is available, direct addresses must be published so relay-disabled
-/// guardians remain discoverable by endpoint ID.
-pub(super) fn guardian_pkarr_addr_filter() -> AddrFilter {
-    AddrFilter::new(|addrs| {
-        let publish_relay = addrs.iter().any(TransportAddr::is_relay);
-        Cow::Owned(
-            addrs
-                .iter()
-                .filter(|addr| {
-                    if publish_relay {
-                        addr.is_relay()
-                    } else {
-                        matches!(addr, TransportAddr::Ip(_))
-                    }
-                })
-                .cloned()
-                .collect(),
-        )
-    })
 }

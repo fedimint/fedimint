@@ -6,6 +6,8 @@ pub mod engine;
 mod iroh_api;
 pub mod peer_availability;
 mod session_cache;
+#[cfg(test)]
+mod tests;
 pub mod transaction;
 
 use std::collections::BTreeMap;
@@ -24,10 +26,9 @@ use fedimint_core::config::P2PMessage;
 use fedimint_core::core::{ModuleInstanceId, ModuleKind};
 use fedimint_core::db::{Database, apply_migrations_dbtx, verify_module_db_integrity_dbtx};
 use fedimint_core::envs::is_running_in_test_env;
+use fedimint_core::module::ApiAuth;
 use fedimint_core::module::registry::ModuleRegistry;
-use fedimint_core::module::{ApiAuth, FEDIMINT_API_ALPN};
 use fedimint_core::net::DynP2PConnections;
-use fedimint_core::net::iroh::build_iroh_endpoint;
 use fedimint_core::session_outcome::ConsensusItem;
 use fedimint_core::task::{TaskGroup, sleep};
 use fedimint_core::util::SafeUrl;
@@ -46,40 +47,19 @@ use crate::config::{ServerConfig, ServerConfigLocal};
 use crate::connection_limits::ConnectionLimits;
 use crate::consensus::api::ConsensusApi;
 use crate::consensus::engine::{ConsensusEngine, ConsensusStop};
-use crate::consensus::iroh_api::{IrohApiState, run_iroh_api, run_iroh_api_next};
+use crate::consensus::iroh_api::{IrohApiListener, IrohApiState, run_iroh_api};
 use crate::db::verify_server_db_integrity_dbtx;
 use crate::net::api::ApiSecrets;
 use crate::net::api::announcement::get_api_urls;
 use crate::net::api::guardian_metadata::{
     prepare_guardian_metadata_service, reconcile_guardian_metadata, start_guardian_metadata_service,
 };
-use crate::net::iroh::{build_iroh_v1_endpoint, derive_iroh_v1_api_secret_key};
+use crate::net::iroh::{IrohApiEndpoints, bind_iroh_api_endpoints, derive_iroh_v1_api_secret_key};
 use crate::net::p2p::P2PStatusReceivers;
 use crate::{DashboardUiRouter, IrohNextApiSettings, net, update_server_info_version_dbtx};
 
 /// How many txs can be stored in memory before blocking the API
 const TRANSACTION_BUFFER: usize = 1000;
-
-struct IrohApiEndpoints {
-    legacy: Option<iroh::Endpoint>,
-    next: Option<iroh_next::Endpoint>,
-}
-
-fn eligible_iroh_next_api_settings(
-    has_legacy_iroh_api: bool,
-    iroh_next_api_settings: Option<&IrohNextApiSettings>,
-) -> Option<&IrohNextApiSettings> {
-    if iroh_next_api_settings.is_some() && !has_legacy_iroh_api {
-        warn!(
-            target: LOG_CONSENSUS,
-            "Not starting the transitional Iroh 1.0 API because this federation was configured \
-             without the legacy Iroh API"
-        );
-        None
-    } else {
-        iroh_next_api_settings
-    }
-}
 
 /// Refuse to run with API secrets that we cannot actually enforce.
 ///
@@ -122,71 +102,52 @@ fn api_secrets_are_only_accepted_without_the_iroh_api() {
 
 fn resolve_iroh_next_api_bind(
     api_bind: SocketAddr,
-    iroh_next_api_settings: Option<&IrohNextApiSettings>,
-) -> anyhow::Result<Option<SocketAddr>> {
-    iroh_next_api_settings
-        .map(|settings| {
-            settings.bind_override().map_or_else(
-                || {
-                    let mut bind = api_bind;
-                    bind.set_port(
-                        bind.port()
-                            .checked_add(10)
-                            .context("Default Iroh 1.0 API bind port would overflow")?,
-                    );
-                    anyhow::Ok(bind)
-                },
-                anyhow::Ok,
-            )
-        })
-        .transpose()
-}
+    iroh_next_api_settings: &IrohNextApiSettings,
+) -> anyhow::Result<SocketAddr> {
+    if let Some(bind) = iroh_next_api_settings.bind_override() {
+        return Ok(bind);
+    }
 
-#[cfg(test)]
-#[test]
-fn ineligible_iroh_next_api_does_not_validate_unused_default_bind() {
-    let api_bind = "127.0.0.1:65535".parse().expect("valid socket address");
-    let settings = IrohNextApiSettings::new(None);
-    let settings = eligible_iroh_next_api_settings(false, Some(&settings));
-
-    assert!(
-        resolve_iroh_next_api_bind(api_bind, settings)
-            .expect("ineligible listener should be skipped")
-            .is_none()
+    let mut bind = api_bind;
+    bind.set_port(
+        bind.port()
+            .checked_add(10)
+            .context("Default Iroh 1.0 API bind port would overflow")?,
     );
+
+    Ok(bind)
 }
 
+/// Bind the Iroh API listeners. Federations without the Iroh API never
+/// advertised a transitional identity, so they need neither.
 async fn prepare_iroh_api_endpoints(
     cfg: &ServerConfig,
     api_bind: SocketAddr,
     iroh_dns: Option<SafeUrl>,
     iroh_relays: Vec<SafeUrl>,
-    iroh_next_api_settings: Option<&IrohNextApiSettings>,
-) -> anyhow::Result<IrohApiEndpoints> {
-    let legacy = if let Some(iroh_api_sk) = cfg.private.iroh_api_sk.clone() {
-        Some(
-            build_iroh_endpoint(
-                iroh_api_sk,
-                api_bind,
-                iroh_dns.clone(),
-                iroh_relays,
-                FEDIMINT_API_ALPN,
-            )
-            .await?,
-        )
-    } else {
-        None
+    iroh_next_api_settings: &IrohNextApiSettings,
+) -> anyhow::Result<Option<IrohApiEndpoints>> {
+    let Some(iroh_api_sk) = &cfg.private.iroh_api_sk else {
+        return Ok(None);
     };
 
-    let next_bind = resolve_iroh_next_api_bind(api_bind, iroh_next_api_settings)?;
-    let next = if let Some(bind) = next_bind {
-        let next_api_sk = derive_iroh_v1_api_secret_key(&cfg.private.broadcast_secret_key);
-        Some(build_iroh_v1_endpoint(next_api_sk, bind, iroh_dns, FEDIMINT_API_ALPN).await?)
-    } else {
-        None
-    };
+    // The config stores the key with the Iroh 0.35 types; both versions use
+    // the same ed25519 keys, so the identity is unchanged.
+    let api_sk = iroh_next::SecretKey::from_bytes(&iroh_api_sk.to_bytes());
+    let transitional_sk = derive_iroh_v1_api_secret_key(&cfg.private.broadcast_secret_key);
+    let transitional_bind = resolve_iroh_next_api_bind(api_bind, iroh_next_api_settings)?;
 
-    Ok(IrohApiEndpoints { legacy, next })
+    let endpoints = bind_iroh_api_endpoints(
+        api_sk,
+        api_bind,
+        transitional_sk,
+        transitional_bind,
+        iroh_dns,
+        iroh_relays,
+    )
+    .await?;
+
+    Ok(Some(endpoints))
 }
 
 fn spawn_iroh_api_tasks(
@@ -197,19 +158,25 @@ fn spawn_iroh_api_tasks(
 ) {
     let iroh_api = IrohApiState::new(consensus_api, iroh_api_limits);
 
-    if let Some(endpoint) = endpoints.legacy {
-        task_group.spawn_cancellable(
-            "iroh-api",
-            run_iroh_api(iroh_api.clone(), endpoint, task_group.clone()),
-        );
-    }
+    task_group.spawn_cancellable(
+        "iroh-api",
+        run_iroh_api(
+            iroh_api.clone(),
+            endpoints.default,
+            IrohApiListener::Default,
+            task_group.clone(),
+        ),
+    );
 
-    if let Some(endpoint) = endpoints.next {
-        task_group.spawn_cancellable(
-            "iroh-next-api",
-            run_iroh_api_next(iroh_api, endpoint, task_group.clone()),
-        );
-    }
+    task_group.spawn_cancellable(
+        "iroh-transitional-api",
+        run_iroh_api(
+            iroh_api,
+            endpoints.transitional,
+            IrohApiListener::Transitional,
+            task_group.clone(),
+        ),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,17 +203,11 @@ pub async fn run(
     db_checkpoint_retention: u64,
     session_timeout: Duration,
     iroh_api_limits: ConnectionLimits,
-    iroh_next_api_settings: Option<&IrohNextApiSettings>,
+    iroh_next_api_settings: &IrohNextApiSettings,
 ) -> anyhow::Result<ConsensusStop> {
     cfg.validate_config(&cfg.local.identity, &module_init_registry)?;
 
-    let iroh_next_api_settings =
-        eligible_iroh_next_api_settings(cfg.private.iroh_api_sk.is_some(), iroh_next_api_settings);
-
-    ensure_api_secrets_enforceable(
-        cfg.private.iroh_api_sk.is_some() || iroh_next_api_settings.is_some(),
-        &force_api_secrets,
-    )?;
+    ensure_api_secrets_enforceable(cfg.private.iroh_api_sk.is_some(), &force_api_secrets)?;
 
     let mut global_dbtx = db.begin_transaction().await;
     apply_migrations_server_dbtx(
@@ -403,8 +364,7 @@ pub async fn run(
     )
     .await?;
 
-    let guardian_metadata_updated =
-        reconcile_guardian_metadata(&db, &cfg, iroh_next_api_settings).await?;
+    let guardian_metadata_updated = reconcile_guardian_metadata(&db, &cfg).await;
 
     info!(target: LOG_CONSENSUS, "Starting Consensus Api...");
 
@@ -416,12 +376,14 @@ pub async fn run(
     )
     .await;
 
-    spawn_iroh_api_tasks(
-        consensus_api.clone(),
-        iroh_api_limits,
-        iroh_api_endpoints,
-        task_group,
-    );
+    if let Some(iroh_api_endpoints) = iroh_api_endpoints {
+        spawn_iroh_api_tasks(
+            consensus_api.clone(),
+            iroh_api_limits,
+            iroh_api_endpoints,
+            task_group,
+        );
+    }
 
     start_guardian_metadata_service(
         &db,
