@@ -41,11 +41,11 @@ format:
   treefmt
 
 
-# run lints (git pre-commit hook)
+# run lints without requiring Git hooks to be installed
 lint:
   #!/usr/bin/env bash
   set -euo pipefail
-  env NO_STASH=true $(git rev-parse --git-common-dir)/hooks/pre-commit
+  NO_STASH=true ./misc/git-hooks/pre-commit
 
 
 # run tests
