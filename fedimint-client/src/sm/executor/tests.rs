@@ -28,6 +28,8 @@ use crate::sm::notifier::Notifier;
 enum MockStateMachine {
     Start,
     ReceivedNonNull(u64),
+    /// Its transition panics as soon as it is triggered.
+    Panic,
     Final,
 }
 
@@ -95,6 +97,11 @@ impl State for MockStateMachine {
                     },
                     |_dbtx, (), _state| Box::pin(async { MockStateMachine::Final }),
                 )]
+            }
+            MockStateMachine::Panic => {
+                vec![StateTransition::new(async {}, |_dbtx, (), _state| {
+                    Box::pin(async { panic!("The transition of this state machine panics") })
+                })]
             }
             MockStateMachine::Final => {
                 vec![]
@@ -267,6 +274,46 @@ async fn test_executor() {
             .await,
         "State was written to DB and waits for broadcast"
     );
+}
+
+/// A transition that panics must not stop the other state machines the
+/// executor runs.
+#[tokio::test]
+async fn a_panicking_transition_does_not_stop_other_state_machines() {
+    const MOCK_INSTANCE: ModuleInstanceId = 42;
+
+    let (executor, sender, mut running, _db) = build_executor();
+
+    start_executor(&executor);
+
+    executor
+        .add_state_machines(vec![DynState::from_typed(
+            MOCK_INSTANCE,
+            MockStateMachine::Start,
+        )])
+        .await
+        .expect("The state machine is new");
+    await_running(&mut running, &MockStateMachine::Start).await;
+
+    // The trigger of `Panic` fires at once and its transition panics.
+    executor
+        .add_state_machines(vec![DynState::from_typed(
+            MOCK_INSTANCE,
+            MockStateMachine::Panic,
+        )])
+        .await
+        .expect("The state machine is new");
+    runtime::sleep(NOT_YET).await;
+
+    // `Start` -> `Final`, which only happens if the executor survived.
+    sender.send(0).expect("The trigger is listening");
+
+    runtime::timeout(
+        SOON,
+        executor.await_inactive_state(DynState::from_typed(MOCK_INSTANCE, MockStateMachine::Final)),
+    )
+    .await
+    .expect("The healthy state machine reached its terminal state");
 }
 
 #[tokio::test]
