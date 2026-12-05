@@ -149,7 +149,12 @@ let
           openFirewall = mkOption {
             type = types.bool;
             default = true;
-            description = "Opens the UDP port for fedimintd's transitional Iroh API endpoint";
+            description = ''
+              Opens the UDP port for fedimintd's transitional Iroh API
+              endpoint. While the deprecated `enable` is set to false the port
+              stays closed, as it was before; to keep it closed after removing
+              `enable`, set this to false.
+            '';
           };
           port = mkOption {
             type = types.port;
@@ -326,7 +331,7 @@ in
         lib.mapAttrsToList (
           fedimintdName: cfg:
           lib.optional (cfg.api_iroh_next.enable != null)
-            "services.fedimintd.${fedimintdName}.api_iroh_next.enable is deprecated and ignored: the transitional Iroh API listener always runs. Remove the setting."
+            "services.fedimintd.${fedimintdName}.api_iroh_next.enable is deprecated: the transitional Iroh API listener always runs. Remove the setting, and set api_iroh_next.openFirewall = false to keep its port closed."
         ) eachFedimintd
       );
 
@@ -355,7 +360,11 @@ in
           fedimintdName: cfg:
           (
             lib.optional cfg.api_iroh.openFirewall cfg.api_iroh.port
-            ++ lib.optional cfg.api_iroh_next.openFirewall cfg.api_iroh_next.port
+            # Keep the firewall decision of configurations that turned the
+            # listener off with the deprecated option.
+            ++ lib.optional (
+              cfg.api_iroh_next.openFirewall && cfg.api_iroh_next.enable != false
+            ) cfg.api_iroh_next.port
             ++ lib.optional cfg.p2p.openFirewall cfg.p2p.port
           )
         ) eachFedimintd

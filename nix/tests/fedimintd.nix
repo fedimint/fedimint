@@ -47,9 +47,13 @@ let
                 bitcoindUrl = "http://127.0.0.1:38332";
               };
               environment.FM_ESPLORA_URL = "https://mutinynet.com/api";
-              # A leftover setting from earlier releases still evaluates and
-              # leaves the transitional listener running.
-              api_iroh_next.enable = false;
+              # A leftover setting from earlier releases still evaluates,
+              # leaves the transitional listener running and keeps its port
+              # closed.
+              api_iroh_next = {
+                enable = false;
+                port = 8194;
+              };
               nginx = {
                 enable = true;
                 fqdn = "example.com";
@@ -91,9 +95,10 @@ pkgs.testers.runNixOSTest {
     { nodes, ... }:
     assert builtins.elem nodes.machine.services.fedimintd.mainnet.api_iroh_next.port
       nodes.machine.networking.firewall.allowedUDPPorts;
-    assert evaluatedEnvironment.FM_BIND_API_NEXT == "0.0.0.0:8184";
+    assert evaluatedEnvironment.FM_BIND_API_NEXT == "0.0.0.0:8194";
     assert pkgs.lib.any (pkgs.lib.hasInfix "mainnet.api_iroh_next.enable is deprecated")
       evaluatedConfig.warnings;
+    assert !(builtins.elem 8194 evaluatedConfig.networking.firewall.allowedUDPPorts);
     assert evaluatedEnvironment.FM_BITCOIND_URL == "http://127.0.0.1:38332";
     assert evaluatedEnvironment.FM_ESPLORA_URL == "https://mutinynet.com/api";
     assert !(evaluatedEnvironment ? FM_BITCOIND_PASSWORD);
