@@ -74,6 +74,21 @@ federations. It is currently recommend to use an existing Lightning Gateway, but
 
 See [here](../docs/gateway.md) for more information about the Lightning Gateway.
 
+## Upgrading guardians
+
+From v0.14 on, guardians slow down while the federation has nothing to order,
+so an idle session takes about half an hour instead of a few minutes, and a
+scheduled shutdown or a signed session outcome can take as long. The pace is set
+by the federation as a whole, so it applies to guardians that are not upgraded
+yet as soon as enough guardians are.
+
+`fedimintd` exits when a session takes longer than `--session-timeout-secs`
+(`FM_SESSION_TIMEOUT_SECS`), which defaults to one hour. If any guardian set a
+shorter timeout, raise it to at least an hour, or remove the setting, on
+**every** guardian before upgrading the first one. Otherwise the guardians with
+a short timeout restart during healthy idle sessions once the federation slows
+down.
+
 ## Self-hosted solutions
 
 Due to diverse nature of server-side software, it is impossible to come up with a single
