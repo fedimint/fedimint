@@ -461,15 +461,15 @@
       "locked": {
         "lastModified": 1794341569,
         "narHash": "sha256-zhVsXm4wQqB72yH/8oSpZxn2oohp8F7Oz+qdKCxYT6M=",
-        "ref": "refs/heads/master",
+        "owner": "dpc",
+        "repo": "dpc-public-skills",
         "rev": "7aed5cbecd8214d5fa04d990e0a8957199dd1836",
-        "revCount": 144,
-        "type": "git",
-        "url": "https://radicle.dpc.pw/z2HR882B4c4mTdAgdt4SozpdeTuMf.git"
+        "type": "github"
       },
       "original": {
-        "type": "git",
-        "url": "https://radicle.dpc.pw/z2HR882B4c4mTdAgdt4SozpdeTuMf.git"
+        "owner": "dpc",
+        "repo": "dpc-public-skills",
+        "type": "github"
       }
     },
     "nix-appimage": {
