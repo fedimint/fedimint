@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["UnitData"],"struct":["DataProvider"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_IDLE_WAIT"],"enum":["UnitData"],"struct":["DataProvider","UnorderedBatches"]};
