@@ -236,6 +236,9 @@ struct ServerOpts {
     iroh_dns: Option<SafeUrl>,
 
     /// Optional URLs of the Iroh relays to use for registering
+    ///
+    /// These API relay URLs are public. Do not include credentials, tokens, or
+    /// other secrets in any part of a URL.
     #[arg(long, env = FM_IROH_RELAY_ENV, requires = "enable_iroh", value_delimiter = ',')]
     iroh_relays: Vec<SafeUrl>,
 
