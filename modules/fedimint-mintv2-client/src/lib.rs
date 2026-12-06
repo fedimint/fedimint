@@ -67,8 +67,10 @@ use fedimint_core::util::{BoxStream, NextOrPending};
 use fedimint_core::{Amount, OutPoint, PeerId, apply, async_trait_maybe_send};
 use fedimint_derive_secret::DerivableSecret;
 use fedimint_mintv2_common::config::{FeeConsensus, MintClientConfig, client_denominations};
+use fedimint_mintv2_common::endpoint_constants::RECOVERY_SLICE_SIZE;
 use fedimint_mintv2_common::{
     Denomination, KIND, MintCommonInit, MintInput, MintModuleTypes, MintOutput, Note, RecoveryItem,
+    verify_note,
 };
 use futures::{StreamExt, pin_mut};
 use itertools::Itertools;
@@ -86,7 +88,6 @@ use crate::output::{MintOutputStateMachine, OutputSMCommon, OutputSMState};
 use crate::receive::{ReceiveSMState, ReceiveStateMachine};
 
 const TARGET_PER_DENOMINATION: usize = 3;
-const SLICE_SIZE: u64 = 10000;
 /// How long a guardian sits out after failing to answer a slice request.
 const PEER_READMISSION: Duration = Duration::from_secs(60);
 /// How long a single peer is given to answer a slice request.
@@ -286,11 +287,11 @@ impl ClientModuleInit for MintClientInit {
         let peer_pool = PeerPool::new(args.api().all_peers());
 
         let mut recovery_stream = futures::stream::iter(
-            (state.next_index..state.total_items).step_by(SLICE_SIZE as usize),
+            (state.next_index..state.total_items).step_by(RECOVERY_SLICE_SIZE as usize),
         )
         .map(|start| {
             let api = args.module_api().clone();
-            let end = std::cmp::min(start + SLICE_SIZE, state.total_items);
+            let end = std::cmp::min(start + RECOVERY_SLICE_SIZE, state.total_items);
 
             async move { (start, end, api.fetch_recovery_slice_hash(start, end).await) }
         })
@@ -1318,12 +1319,34 @@ impl MintClientModule {
             return Err(ReceiveECashError::WrongFederation);
         }
 
+        // The federation rejects such notes anyway, but the client would first
+        // mint change for their face value, and `Denomination::amount` overflows
+        // for denominations of 64 and above.
+        if ecash
+            .notes()
+            .iter()
+            .any(|note| !self.cfg.tbs_agg_pks.contains_key(&note.denomination))
+        {
+            return Err(ReceiveECashError::InvalidDenomination);
+        }
+
         if ecash
             .notes()
             .iter()
             .any(|note| note.amount() <= self.cfg.fee_consensus.base_fee())
         {
             return Err(ReceiveECashError::UneconomicalDenomination);
+        }
+
+        for note in ecash.notes() {
+            let pk = self
+                .cfg
+                .tbs_agg_pks
+                .get(&note.denomination)
+                .expect("denominations were checked above");
+            if !verify_note(note.note(), *pk) {
+                return Err(ReceiveECashError::InvalidSignature);
+            }
         }
 
         let input =
@@ -1673,6 +1696,14 @@ pub enum ReceiveECashError {
     /// One of the notes is worth no more than the fee to reissue it.
     #[error("ECash contains an uneconomical denomination")]
     UneconomicalDenomination,
+
+    /// One of the notes has a denomination the federation does not issue.
+    #[error("ECash contains a denomination the federation does not issue")]
+    InvalidDenomination,
+
+    /// One of the notes has an invalid signature.
+    #[error("ECash contains a note with an invalid signature")]
+    InvalidSignature,
 
     /// The client cannot cover the fee the reissue costs.
     #[error("Receiving ecash requires additional funds")]

@@ -214,7 +214,10 @@ pub const FM_GW_IROH_CONNECT_OVERRIDES_PLAIN_ENV: &str = "FM_GW_IROH_CONNECT_OVE
 /// Env var to override iroh DNS server
 pub const FM_IROH_DNS_ENV: &str = "FM_IROH_DNS";
 
-/// Env var to override iroh relays server
+/// Env var to override Iroh 0.35 API relay servers.
+///
+/// Relay URLs are public information. Do not include credentials, tokens, or
+/// other secrets in any part of a URL.
 pub const FM_IROH_RELAY_ENV: &str = "FM_IROH_RELAY";
 
 /// Env var to enable Iroh's use of DHT

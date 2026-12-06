@@ -18,7 +18,7 @@
       inputs.fenix.follows = "fenix";
     };
     linked-specs-skills = {
-      url = "git+https://radicle.dpc.pw/z2HR882B4c4mTdAgdt4SozpdeTuMf.git";
+      url = "github:dpc/dpc-public-skills";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flakebox.follows = "flakebox";
     };
