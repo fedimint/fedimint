@@ -53,7 +53,9 @@ in close succession to minimize this interval, during which neither group has
 quorum and consensus cannot make progress. Rolling back across the incompatible
 transport boundary is unsupported.
 
-`FM_IROH_RELAY` remains the Iroh 0.35 API relay setting.
+`FM_IROH_RELAY` remains the Iroh 0.35 API relay setting. These relay URLs are
+public information; do not include credentials, tokens, or other secrets in any
+part of a URL.
 `FM_IROH_P2P_RELAY` configures Iroh 1.x relays for guardian P2P. If the latter is
 unset, guardian P2P uses the Fedimint-operated Iroh 1.x relays; an explicit list
 overrides that default. `FM_IROH_RELAYS_ENABLE=0` disables relays regardless of
