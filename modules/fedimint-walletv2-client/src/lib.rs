@@ -1143,7 +1143,8 @@ impl WalletClientModule {
 
         task_group.spawn_cancellable_with_span(client_span.clone(), "output-scanner", async move {
             for seed in seeds {
-                // Only a shutdown stops a seed before it is stored.
+                // Don't scan unless every account confirmed its index is stored;
+                // a seeder that shut down or panicked leaves the set incomplete.
                 if !matches!(seed.await, Ok(Ok(true))) {
                     return;
                 }
