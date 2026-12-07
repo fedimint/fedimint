@@ -1,7 +1,7 @@
 use std::time::{Duration, SystemTime};
 
 use assert_matches::assert_matches;
-use bitcoin::hashes::sha256;
+use bitcoin::hashes::{Hash as _, sha256};
 use fedimint_client_module::DynGlobalClientContext;
 use fedimint_client_module::sm::{ClientSMDatabaseTransaction, State, StateTransition};
 use fedimint_client_module::transaction::{ClientInput, ClientInputBundle};
@@ -332,7 +332,7 @@ impl LightningPayFunded {
             let elapsed = fedimint_core::time::now()
                 .duration_since(start)
                 .unwrap_or_default();
-            if elapsed > TIMEOUT_DURATION {
+            if TIMEOUT_DURATION < elapsed {
                 std::future::pending::<()>().await;
             }
 
@@ -340,7 +340,10 @@ impl LightningPayFunded {
                 .gateway_conn
                 .pay_invoice(gateway.clone(), payload.clone())
                 .await
-            {
+                .and_then(|preimage| {
+                    verify_gateway_preimage(&preimage, payload.payment_data.payment_hash())?;
+                    Ok(preimage)
+                }) {
                 Ok(preimage) => return Ok(preimage),
                 Err(err) => {
                     match err.clone() {
@@ -488,6 +491,29 @@ impl LightningPayRefundable {
     }
 }
 
+/// Checks that the hex `preimage` a gateway returned hashes to `payment_hash`.
+///
+/// A mismatch is reported as a gateway error, like any other failed gateway
+/// response, so the payment stays `Funded` and is refunded on cancellation or
+/// timeout.
+fn verify_gateway_preimage(
+    preimage: &str,
+    payment_hash: sha256::Hash,
+) -> Result<(), GatewayPayError> {
+    let matches = fedimint_core::hex::decode(preimage)
+        .is_ok_and(|bytes| sha256::Hash::hash(&bytes) == payment_hash);
+    if matches {
+        Ok(())
+    } else {
+        Err(GatewayPayError::GatewayInternalError {
+            error_code: None,
+            error_message: format!(
+                "Gateway returned preimage {preimage} that does not match payment hash {payment_hash}"
+            ),
+        })
+    }
+}
+
 /// Waits for a contract with `contract_id` to be cancelled by the gateway.
 async fn await_contract_cancelled(contract_id: ContractId, global_context: DynGlobalClientContext) {
     loop {
@@ -544,8 +570,7 @@ async fn try_refund_outgoing_contract(
 
     let change_range = global_context
         .claim_inputs(
-            dbtx,
-            // The input of the refund tx is managed by this state machine, so no new state
+            dbtx, // The input of the refund tx is managed by this state machine, so no new state
             // machines need to be created
             ClientInputBundle::new_no_sm(vec![refund_client_input]),
         )

@@ -31,7 +31,6 @@ const TRANSACTION_STATUS_FETCH_INTERVAL: Duration = Duration::from_secs(1);
 
 // FIXME: deal with RBF
 // FIXME: deal with multiple deposits
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// The state machine driving forward a deposit (aka peg-in).
 ///
 /// ```mermaid
@@ -242,7 +241,7 @@ async fn await_btc_transaction_confirmed(
         );
 
         if !confirmation_block_count.is_some_and(|confirmation_block_count| {
-            consensus_block_count >= confirmation_block_count
+            confirmation_block_count <= consensus_block_count
         }) {
             trace!(
                 "Not confirmed yet, confirmation_block_count={confirmation_block_count:?}, consensus_block_count={consensus_block_count}"

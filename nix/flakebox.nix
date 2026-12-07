@@ -43,8 +43,6 @@ let
   # rest randomized to avoid accidentally overwriting innocent bytes in the binary
   gitHashPlaceholderValue = "01234569abcdef7afa1d2683a099c7af48a523c1";
 
-  cargoCrapViolationThreshold = 1000;
-
   filterWorkspaceDepsBuildFilesRegex = [
     "Cargo\\.lock"
     "Cargo\\.toml"
@@ -60,6 +58,7 @@ let
     ".*\\.rs"
     ".*\\.html"
     ".*/proto/.*"
+    "\\.clippy\\.toml"
     ".*/clippy\\.toml"
     "db/migrations/.*"
     "devimint/src/cfg/.*"
@@ -73,23 +72,7 @@ let
     name = "fedimint";
   };
 
-  filterSrcWithRegexes =
-    regexes: src:
-    let
-      basePath = toString src + "/";
-    in
-    lib.cleanSourceWith {
-      filter =
-        path: type:
-        let
-          relPath = lib.removePrefix basePath (toString path);
-          includePath = (type == "directory") || lib.any (re: builtins.match re relPath != null) regexes;
-        in
-        # uncomment to debug:
-        # builtins.trace "${relPath}: ${lib.boolToString includePath}"
-        includePath;
-      inherit src;
-    };
+  filterSrcWithRegexes = import ./filter-source.nix { inherit lib; };
 
   # Filter only files needed to build project dependencies
   #
@@ -138,6 +121,11 @@ let
       build_arch_underscores =
         lib.strings.replaceStrings [ "-" ] [ "_" ]
           pkgs.stdenv.buildPlatform.config;
+      # Keep the existing on-disk format. Drop this backport when the
+      # selected RocksDB includes facebook/rocksdb#14069.
+      rocksdb = (pkgs.rocksdb_8_11.override { enableLiburing = false; }).overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./patches/rocksdb-checkpoint-wakeup.patch ];
+      });
     in
     {
       # for cargo-deluxe
@@ -155,9 +143,7 @@ let
     }
     // pkgs.lib.optionalAttrs (!pkgs.stdenv.isDarwin) {
       "ROCKSDB_${build_arch_underscores}_STATIC" = "true";
-      "ROCKSDB_${build_arch_underscores}_LIB_DIR" = "${
-        pkgs.rocksdb_8_11.override { enableLiburing = false; }
-      }/lib/";
+      "ROCKSDB_${build_arch_underscores}_LIB_DIR" = "${rocksdb}/lib/";
 
       # does not produce static lib in most versions
       "SNAPPY_${build_arch_underscores}_STATIC" = "true";
@@ -270,7 +256,14 @@ let
         bc
         bitcoind
         jq
-        lnd
+        (lnd.overrideAttrs (oldAttrs: {
+          postPatch = (oldAttrs.postPatch or "") + ''
+            cp ${./tests/lnd-taproot-check_test.go} chainreg/taproot_check_test.go
+          '';
+          postCheck = (oldAttrs.postCheck or "") + ''
+            go test ./chainreg -run '^TestBackendSupportsTaprootRPCCompatibility$' -count=1
+          '';
+        }))
         netcat
         perl
         esplora-electrs
@@ -317,9 +310,8 @@ let
         )
       ];
 
-    # we carefully optimize our debug symbols on cargo level,
-    # and in case of errors and panics, would like to see the
-    # line numbers etc.
+    # Cargo controls debuginfo stripping. Keep function symbols for backtraces
+    # instead of letting Nix strip them as well.
     dontStrip = true;
 
     postFixup = ''
@@ -343,12 +335,41 @@ in
 (flakeboxLib.craneMultiBuild { inherit toolchains profiles; }) (
   craneLib':
   let
+    cargoLock = builtins.fromTOML (builtins.readFile ../Cargo.lock);
+    lockedRocksdb = builtins.filter (p: p.name == "librocksdb-sys") cargoLock.package;
+    needsRocksdbBackport =
+      p:
+      p.name == "librocksdb-sys"
+      && p.version == "0.17.3+10.4.2"
+      && (p.source or "") == "registry+https://github.com/rust-lang/crates.io-index"
+      && p ? checksum;
     craneLib =
       (craneLib'.overrideArgs (
         commonEnvsBuild
         // commonArgs
         // {
           src = filterWorkspaceBuildFiles commonSrc;
+          # Release builds compile the bundled RocksDB.
+          cargoVendorDir =
+            assert lib.assertMsg (map needsRocksdbBackport lockedRocksdb == [ true ]) ''
+              The locked librocksdb-sys no longer matches the RocksDB checkpoint backport.
+              Check the bundled RocksDB for meta/rocksdb#14069; remove the vendor backport
+              if the fix is present, otherwise update it for the new dependency.
+            '';
+            craneLib'.vendorCargoDeps {
+              cargoLockParsed = cargoLock;
+              src = filterWorkspaceDepsBuildFiles commonSrc;
+              overrideVendorCargoPackage =
+                package: drv:
+                if needsRocksdbBackport package then
+                  drv.overrideAttrs (old: {
+                    postPatch = (old.postPatch or "") + ''
+                      patch --fuzz=0 --no-backup-if-mismatch -p1 -d rocksdb < ${./patches/rocksdb-checkpoint-wakeup.patch}
+                    '';
+                  })
+                else
+                  drv;
+            };
         }
       )).overrideArgs''
         (
@@ -475,6 +496,30 @@ in
           rawBuildPackageGroup args;
         placeholder = gitHashPlaceholderValue;
       };
+
+    # cargo-audit ignores by advisory ID, not by package version or source.
+    # Recheck the exception when a dalek version or source changes.
+    dalekPackages =
+      builtins.filter (pkg: pkg.name == "curve25519-dalek")
+        (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
+    dalekVersions = lib.sort builtins.lessThan (map (pkg: pkg.version) dalekPackages);
+    dalekAdvisory = "${advisory-db}/crates/curve25519-dalek/RUSTSEC-2026-0620.md";
+    canIgnoreLegacyDalek =
+      (craneLib.args.toolchainName or null) == "default"
+      && builtins.all (
+        pkg: (pkg.source or null) == "registry+https://github.com/rust-lang/crates.io-index"
+      ) dalekPackages
+      &&
+        dalekVersions == [
+          "4.1.3"
+          "5.1.0"
+        ]
+      # The workflows refresh advisory-db: don't ignore an unreviewed revision
+      # that could report a different affected range for the same lockfile.
+      && builtins.pathExists dalekAdvisory
+      &&
+        builtins.hashFile "sha256" dalekAdvisory
+        == "b8f10a5494324da9df47439ae7bd2c3f23b98e0847c6e0bb3a54ef0c481c5150";
   in
   rec {
     inherit commonArgs;
@@ -543,22 +588,20 @@ in
       doInstallCargoArtifacts = false;
     };
 
-    # Regenerate nix/cargo-crap-baseline.json from this derivation in the same
-    # change that intentionally accepts CRAP-score regressions.
-    #
     # This intentionally does not use llvm-cov coverage data: Fedimint's e2e
     # tests are too heavy for a coverage-backed cargo-crap gate, so missing
     # coverage is handled pessimistically.
-    crapBaseline = craneLibCrap.mkCargoDerivation {
-      pname = "${commonArgs.pname}-cargo-crap-baseline";
+    # The generated report is diagnostic only, never an input or waiver for
+    # the absolute gate below. Both use the ceiling in .cargo-crap.toml.
+    crapReport = craneLibCrap.mkCargoDerivation {
+      pname = "${commonArgs.pname}-cargo-crap-report";
       cargoArtifacts = null;
       buildPhaseCargoCommand = ''
         mkdir -p $out
         ${cargoCrap}/bin/cargo-crap \
           --workspace \
-          --threshold ${toString cargoCrapViolationThreshold} \
           --format json \
-          --output $out/cargo-crap-baseline.json
+          --output $out/cargo-crap-report.json
       '';
       doInstallCargoArtifacts = false;
       nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ cargoCrap ];
@@ -572,11 +615,8 @@ in
         mkdir -p $out
         ${cargoCrap}/bin/cargo-crap \
           --workspace \
-          --baseline ${../nix/cargo-crap-baseline.json} \
-          --threshold ${toString cargoCrapViolationThreshold} \
-          --min ${toString cargoCrapViolationThreshold} \
           --format github \
-          --fail-regression
+          --fail-above
       '';
       doInstallCargoArtifacts = false;
       nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ cargoCrap ];
@@ -609,24 +649,6 @@ in
         nativeBuildInputs = prev.nativeBuildInputs or [ ] ++ [ pkgs.pandoc ];
       }
     );
-
-    workspaceCargoUdepsDeps = craneLib.buildDepsOnly {
-      pname = "${commonArgs.pname}-udeps-deps";
-      nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.cargo-udeps ];
-      # since we filtered all the actual project source, everything will definitely fail
-      # but we only run this step to cache the build artifacts, so we ignore failure with `|| true`
-      buildPhaseCargoCommand = "cargo udeps --workspace --all-targets --profile $CARGO_PROFILE || true";
-      doCheck = false;
-    };
-
-    workspaceCargoUdeps = craneLib.mkCargoDerivation {
-      pname = "fedimint-udeps";
-      cargoArtifacts = workspaceCargoUdepsDeps;
-      nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.cargo-udeps ];
-      buildPhaseCargoCommand = "cargo udeps --workspace --all-targets --profile $CARGO_PROFILE";
-      doInstallCargoArtifacts = false;
-      doCheck = false;
-    };
 
     cargoWorkspacesCommand =
       { cmd, pnameSuffix }:
@@ -671,6 +693,39 @@ in
     cargoAudit = craneLib.cargoAudit {
       inherit advisory-db;
       src = filterWorkspaceAuditFiles commonSrc;
+      # 5.1.0 is patched. Legacy 4.1.3 can select AVX-512 at runtime when built
+      # with nightly, even if the build host lacks AVX-512. Limit the exception
+      # to stable and remove it when 4.1.3 leaves the lockfile.
+      preBuild = lib.optionalString canIgnoreLegacyDalek ''
+        dalekAuditIgnore=()
+        if [[ -z "''${RUSTC_BOOTSTRAP:-}" ]] &&
+           rustcVersion=$(rustc --version --verbose) &&
+           grep -qxE 'release: [0-9]+\.[0-9]+\.[0-9]+' <<< "$rustcVersion"; then
+          dalekAuditIgnore=(--ignore RUSTSEC-2026-0620)
+        fi
+      '';
+      # Preserve Crane's yanked-package handling and the other advisory exceptions.
+      cargoAuditExtraArgs =
+        lib.escapeShellArgs [
+          "--ignore"
+          "yanked"
+          # crypto-bigint 0.5.5: inspected Tor/SSH manifests do not enable optional
+          # p256/p384/p521 arithmetic; this does not rule out every affected operation.
+          # Re-verify after 2026-12-10, or sooner if features or targets change.
+          "--ignore"
+          "RUSTSEC-2026-0387"
+          # libsqlite3-sys 0.35.0: acceptable only with trusted database, sibling WAL,
+          # and restore files; crafted files can disclose process memory.
+          # Re-verify after 2026-11-24, or sooner if file-trust assumptions change.
+          "--ignore"
+          "RUSTSEC-2026-0459"
+          # rustls-webpki 0.102.8: inspected legacy Iroh paths use custom peer
+          # verification, not affected public-CA chains; public-CA paths use 0.103.16.
+          # Re-verify after 2026-12-10, or sooner if TLS verifier paths change.
+          "--ignore"
+          "RUSTSEC-2026-0382"
+        ]
+        + lib.optionalString canIgnoreLegacyDalek " \"\${dalekAuditIgnore[@]}\"";
     };
 
     cargoDeny = craneLib.cargoDeny {

@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::net::SocketAddr;
 
 use anyhow::Context as _;
+use fedimint_connectors::iroh::default_iroh_v1_relay_mode;
 use fedimint_core::envs::{
     FM_IROH_DHT_ENABLE_ENV, FM_IROH_N0_DISCOVERY_ENABLE_ENV, FM_IROH_PKARR_PUBLISHER_ENABLE_ENV,
     FM_IROH_PKARR_RESOLVER_ENABLE_ENV, FM_IROH_RELAYS_ENABLE_ENV, is_env_var_set,
@@ -22,6 +23,46 @@ use iroh_next::endpoint::{Builder, QuicTransportConfig};
 use iroh_next::{Endpoint, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use tracing::{debug, info, warn};
 
+use crate::net::iroh::configure_iroh_ip_transports;
+
+/// Converts a configured relay URL, warning about what Iroh 1.5 dials
+/// differently: before 1.5 it dialed the relay at `/relay` whatever path the
+/// URL had and kept its query, while 1.5 keeps the path, appends `relay` to it
+/// and drops the query.
+fn relay_url(url: SafeUrl) -> RelayUrl {
+    // We only log the host, since the rest of the URL may carry credentials.
+    let host = url.host_str().unwrap_or_default().to_owned();
+
+    if !matches!(url.path(), "" | "/") {
+        warn!(
+            target: LOG_NET_IROH,
+            %host,
+            "Iroh relay URL has a path, which Iroh 1.5 keeps and appends `relay` to; \
+             configure the relay's origin if it is served at `/relay`"
+        );
+    }
+
+    let mut url = url.to_unsafe();
+
+    if url.query().is_some() {
+        warn!(
+            target: LOG_NET_IROH,
+            %host,
+            "Iroh relay URL has a query, which Iroh 1.5 does not send to the relay"
+        );
+    }
+
+    // RelayUrl adds a missing trailing slash itself but logs the complete URL
+    // when doing so, hence we add it here.
+    if !url.cannot_be_a_base() && !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+
+        url.set_path(&path);
+    }
+
+    RelayUrl::from(url)
+}
+
 /// Build and bind an Iroh 1.0 endpoint using guardian P2P policy.
 pub(super) async fn build_iroh_endpoint(
     secret_key: SecretKey,
@@ -34,14 +75,9 @@ pub(super) async fn build_iroh_endpoint(
         warn!(target: LOG_NET_IROH, "Iroh relays are disabled");
         RelayMode::Disabled
     } else if iroh_relays.is_empty() {
-        RelayMode::Default
+        default_iroh_v1_relay_mode()
     } else {
-        RelayMode::Custom(
-            iroh_relays
-                .into_iter()
-                .map(|url| RelayUrl::from(url.to_unsafe()))
-                .collect(),
-        )
+        RelayMode::Custom(iroh_relays.into_iter().map(relay_url).collect())
     };
 
     let mut builder = Endpoint::builder(Minimal);
@@ -81,17 +117,15 @@ pub(super) async fn build_iroh_endpoint(
         .build();
 
     let endpoint = Box::pin(
-        builder
-            .relay_mode(relay_mode)
-            .secret_key(secret_key)
-            .alpns(vec![alpn.to_vec()])
-            .transport_config(transport_config)
-            // The Iroh builder defaults to wildcard IPv4 and IPv6 sockets.
-            // Clear both so the configured bind address remains authoritative.
-            .clear_ip_transports()
-            .bind_addr(bind_addr)
-            .context("Invalid Iroh bind address")?
-            .bind(),
+        configure_iroh_ip_transports(
+            builder
+                .relay_mode(relay_mode)
+                .secret_key(secret_key)
+                .alpns(vec![alpn.to_vec()])
+                .transport_config(transport_config),
+            bind_addr,
+        )?
+        .bind(),
     )
     .await
     .context("Failed to bind Iroh endpoint")?;

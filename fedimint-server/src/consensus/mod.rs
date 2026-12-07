@@ -4,6 +4,8 @@ pub mod db;
 pub mod debug;
 pub mod engine;
 mod iroh_api;
+pub mod peer_availability;
+mod session_cache;
 pub mod transaction;
 
 use std::collections::BTreeMap;
@@ -43,7 +45,7 @@ use tracing::{debug, info, warn};
 use crate::config::{ServerConfig, ServerConfigLocal};
 use crate::connection_limits::ConnectionLimits;
 use crate::consensus::api::ConsensusApi;
-use crate::consensus::engine::ConsensusEngine;
+use crate::consensus::engine::{ConsensusEngine, ConsensusStop};
 use crate::consensus::iroh_api::{IrohApiState, run_iroh_api, run_iroh_api_next};
 use crate::db::verify_server_db_integrity_dbtx;
 use crate::net::api::ApiSecrets;
@@ -235,7 +237,7 @@ pub async fn run(
     session_timeout: Duration,
     iroh_api_limits: ConnectionLimits,
     iroh_next_api_settings: Option<&IrohNextApiSettings>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ConsensusStop> {
     cfg.validate_config(&cfg.local.identity, &module_init_registry)?;
 
     let iroh_next_api_settings =
@@ -257,7 +259,7 @@ pub async fn run(
 
     update_server_info_version_dbtx(&mut global_dbtx.to_ref_nc(), &code_version_str).await;
 
-    if is_running_in_test_env() {
+    if is_running_in_test_env!() {
         verify_server_db_integrity_dbtx(&mut global_dbtx.to_ref_nc()).await;
     }
     global_dbtx.commit_tx_result().await?;
@@ -277,7 +279,7 @@ pub async fn run(
 
     let bitcoin_rpc_connection = ServerBitcoinRpcMonitor::new(
         dyn_server_bitcoin_rpc,
-        if is_running_in_test_env() {
+        if is_running_in_test_env!() {
             Duration::from_millis(100)
         } else {
             Duration::from_mins(1)
@@ -302,7 +304,7 @@ pub async fn run(
                 .await?;
 
                 if let Some(used_db_prefixes) = module_init.used_db_prefixes()
-                    && is_running_in_test_env()
+                    && is_running_in_test_env!()
                 {
                     verify_module_db_integrity_dbtx(
                         &mut dbtx.to_ref_nc(),
@@ -339,6 +341,9 @@ pub async fn run(
     let (submission_sender, submission_receiver) = async_channel::bounded(TRANSACTION_BUFFER);
     let (shutdown_sender, shutdown_receiver) = watch::channel(None);
     let (ord_latency_sender, ord_latency_receiver) = watch::channel(None);
+    let (accepted_item_sender, accepted_item_receiver) = watch::channel(());
+    let (completed_session_sender, completed_session_receiver) =
+        watch::channel(session_cache::load(&db).await);
 
     let mut ci_status_senders = BTreeMap::new();
     let mut ci_status_receivers = BTreeMap::new();
@@ -358,9 +363,14 @@ pub async fn run(
         "Supported API versions",
     );
 
+    let availability = Arc::new(peer_availability::AvailabilityTracker::new(
+        cfg.local.identity,
+        fedimint_core::NumPeersExt::to_num_peers(&cfg.consensus.broadcast_public_keys),
+    ));
     let consensus_api = ConsensusApi {
         cfg: cfg.clone(),
         db: db.clone(),
+        availability: availability.clone(),
         modules: module_registry.clone(),
         client_cfg: client_cfg.clone(),
         submission_sender: submission_sender.clone(),
@@ -372,6 +382,8 @@ pub async fn run(
         p2p_status_receivers,
         ci_status_receivers,
         ord_latency_receiver,
+        accepted_item_receiver,
+        completed_session_receiver,
         bitcoin_rpc_connection: bitcoin_rpc_connection.clone(),
         force_api_secret: force_api_secrets.get_active(),
         code_version_str,
@@ -476,9 +488,14 @@ pub async fn run(
 
     let api_urls = get_api_urls(&db, &cfg.consensus).await;
 
+    task_group.spawn_cancellable(
+        "peer-availability",
+        peer_availability::persist_peer_availability(db.clone(), availability.clone()),
+    );
+
     // FIXME: (@leonardo) How should this be handled ?
     // Using the `Connector::default()` for now!
-    ConsensusEngine {
+    let stop = ConsensusEngine {
         db,
         federation_api: DynGlobalApi::new(
             connectors,
@@ -488,6 +505,8 @@ pub async fn run(
         cfg: cfg.clone(),
         connections,
         ord_latency_sender,
+        accepted_item_sender,
+        completed_session_sender,
         ci_status_senders,
         submission_receiver,
         shutdown_receiver,
@@ -496,6 +515,7 @@ pub async fn run(
         data_dir,
         db_checkpoint_retention,
         session_timeout,
+        peer_activity: availability.activity.clone(),
     }
     .run()
     .await?;
@@ -506,7 +526,7 @@ pub async fn run(
 
     api_handler.stopped().await;
 
-    Ok(())
+    Ok(stop)
 }
 
 async fn start_consensus_api(
@@ -543,7 +563,7 @@ fn submit_module_ci_proposals(
     module: DynServerModule,
     submission_sender: Sender<ConsensusItem>,
 ) {
-    let mut interval = tokio::time::interval(if is_running_in_test_env() {
+    let mut interval = tokio::time::interval(if is_running_in_test_env!() {
         Duration::from_millis(100)
     } else {
         Duration::from_secs(1)

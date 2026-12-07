@@ -54,6 +54,30 @@ pub fn parse_address(s: &str) -> Option<String> {
         return None;
     }
 
+    // Hold both halves to the characters LUD-16 allows. Rejecting the
+    // structural ones is not enough: the URL parser percent-decodes and
+    // IDNA-maps whatever it is handed, so `a@evil%2Ecom` and
+    // `a@example.com\u{3002}evil.com` reach hosts the typed string never named.
+    if !user
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | '+'))
+    {
+        return None;
+    }
+
+    if !domain
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return None;
+    }
+
+    // `.` and `..` are legal local parts but resolve away from
+    // `/.well-known/lnurlp/`. Longer runs of dots stay ordinary segments.
+    if matches!(user, "." | "..") {
+        return None;
+    }
+
     Some(format!("https://{domain}/.well-known/lnurlp/{user}"))
 }
 
@@ -77,6 +101,10 @@ pub struct PayResponse {
 pub struct InvoiceResponse {
     /// The BOLT11 invoice
     pub pr: Bolt11Invoice,
+    /// Vestigial routing hints, always empty in practice, but required by
+    /// LUD-06. Defaulted when parsing since not all services send it.
+    #[serde(default)]
+    pub routes: Vec<serde_json::Value>,
     /// LUD-21 verify URL
     pub verify: Option<String>,
 }
@@ -85,9 +113,37 @@ pub struct InvoiceResponse {
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyResponse {
+    /// Always "OK" for successful responses per LUD-21. Defaulted when
+    /// parsing since not all services send it.
+    #[serde(default = "ok_status")]
+    pub status: String,
     pub settled: bool,
     #[serde_as(as = "Option<Hex>")]
     pub preimage: Option<[u8; 32]>,
+}
+
+fn ok_status() -> String {
+    "OK".to_string()
+}
+
+impl VerifyResponse {
+    /// A LUD-21 response for a payment that has been settled
+    pub fn settled(preimage: [u8; 32]) -> Self {
+        Self {
+            status: ok_status(),
+            settled: true,
+            preimage: Some(preimage),
+        }
+    }
+
+    /// A LUD-21 response for a payment that is still pending
+    pub fn pending() -> Self {
+        Self {
+            status: ok_status(),
+            settled: false,
+            preimage: None,
+        }
+    }
 }
 
 /// Fetch and parse an LNURL-pay response
@@ -157,6 +213,70 @@ pub async fn verify_invoice(url: &str) -> Result<VerifyResponse, String> {
 }
 
 #[test]
+fn parse_address_lud_16() {
+    // The LUD-16 local part is `a-z0-9-_.`, plus `+` for tags.
+    for (address, expected) in [
+        (
+            "satoshi@example.com",
+            "https://example.com/.well-known/lnurlp/satoshi",
+        ),
+        (
+            "satoshi+tag@example.com",
+            "https://example.com/.well-known/lnurlp/satoshi+tag",
+        ),
+        (
+            "user-name_1@my-domain.co.uk",
+            "https://my-domain.co.uk/.well-known/lnurlp/user-name_1",
+        ),
+        (
+            "a@xn--bcher-kva.de",
+            "https://xn--bcher-kva.de/.well-known/lnurlp/a",
+        ),
+        // Only `.` and `..` are dot segments; longer runs are ordinary.
+        (
+            "...@example.com",
+            "https://example.com/.well-known/lnurlp/...",
+        ),
+    ] {
+        assert_eq!(parse_address(address).unwrap(), expected);
+    }
+}
+
+#[test]
+fn parse_address_rejects_addresses_that_move_the_request() {
+    for address in [
+        // Path, query and fragment on an arbitrary host. A fragment is the
+        // worst of the three: it swallows the well-known path entirely.
+        "a@example.com/other?x=",
+        "a@example.com?x=",
+        "a@example.com#frag",
+        "a@example.com\\evil.com",
+        // `split_once` takes the first `@`, so this would put `b` in the
+        // authority's userinfo position.
+        "a@b@host",
+        // Percent escapes and IDNA mappings both reach a host the typed
+        // string does not name: `evil.com` and `example.com.evil.com`.
+        "a@evil%2Ecom",
+        "a@example.com\u{3002}evil.com",
+        // LUD-16 allows only lowercase in the local part.
+        "Satoshi@example.com",
+        "a@exam\u{200b}ple.com",
+        // Dot segments resolve off the well-known path.
+        "..@example.com",
+        ".@example.com",
+        "a/../b@example.com",
+        // Authority syntax the address has no business carrying.
+        "a@example.com:8080",
+        "a@[::1]",
+        // Whitespace and control characters.
+        "a @example.com",
+        "a\u{0}@example.com",
+    ] {
+        assert_eq!(parse_address(address), None, "accepted {address:?}");
+    }
+}
+
+#[test]
 fn parse_lnurl_official_test_vector_lud_01() {
     let lnurl = "LNURL1DP68GURN8GHJ7UM9WFMXJCM99E3K7MF0V9CXJ0M385EKVCENXC6R2C35XVUKXEFCV5MKVV34X5EKZD3EV56NYD3HXQURZEPEXEJXXEPNXSCRVWFNV9NXZCN9XQ6XYEFHVGCXXCMYXYMNSERXFQ5FNS";
     let expected = "https://service.com/api?q=3fc3645b439ce8e7f2553a69e5267081d96dcd340693afabe04be7b0ccd178df";
@@ -185,12 +305,63 @@ fn parse_pay_response_lud_06() {
 }
 
 #[test]
+fn serialize_invoice_response_lud_06() {
+    let invoice = "lnbc20m1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqhp58yjmdan79s6qqdhdzgynm4zwqd5d7xmw5fk98klysy043l2ahrqsfpp3qjmp7lwpagxun9pygexvgpjdc4jdj85fr9yq20q82gphp2nflc7jtzrcazrra7wwgzxqc8u7754cdlpfrmccae92qgzqvzq2ps8pqqqqqqpqqqqq9qqqvpeuqafqxu92d8lr6fvg0r5gv0heeeqgcrqlnm6jhphu9y00rrhy4grqszsvpcgpy9qqqqqqgqqqqq7qqzq9qrsgqdfjcdk6w3ak5pca9hwfwfh63zrrz06wwfya0ydlzpgzxkn5xagsqz7x9j4jwe7yj7vaf2k9lqsdk45kts2fd0fkr28am0u4w95tt2nsq76cqw0";
+
+    let response = InvoiceResponse {
+        pr: invoice.parse().unwrap(),
+        routes: vec![],
+        verify: Some("https://example.com/verify/abc".to_string()),
+    };
+
+    let json = serde_json::to_value(LnurlResponse::Ok(response)).unwrap();
+
+    assert_eq!(json["pr"], invoice);
+    // LUD-06 requires the routes field to be present as an empty array
+    assert_eq!(json["routes"], serde_json::json!([]));
+    assert_eq!(json["verify"], "https://example.com/verify/abc");
+}
+
+#[test]
+fn parse_invoice_response_without_routes() {
+    let json = r#"{
+        "pr": "lnbc20m1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqhp58yjmdan79s6qqdhdzgynm4zwqd5d7xmw5fk98klysy043l2ahrqsfpp3qjmp7lwpagxun9pygexvgpjdc4jdj85fr9yq20q82gphp2nflc7jtzrcazrra7wwgzxqc8u7754cdlpfrmccae92qgzqvzq2ps8pqqqqqqpqqqqq9qqqvpeuqafqxu92d8lr6fvg0r5gv0heeeqgcrqlnm6jhphu9y00rrhy4grqszsvpcgpy9qqqqqqgqqqqq7qqzq9qrsgqdfjcdk6w3ak5pca9hwfwfh63zrrz06wwfya0ydlzpgzxkn5xagsqz7x9j4jwe7yj7vaf2k9lqsdk45kts2fd0fkr28am0u4w95tt2nsq76cqw0",
+        "verify": null
+    }"#;
+
+    let response: LnurlResponse<InvoiceResponse> = serde_json::from_str(json).unwrap();
+
+    let invoice = response.into_result().unwrap();
+
+    assert!(invoice.routes.is_empty());
+    assert!(invoice.verify.is_none());
+}
+
+#[test]
 fn parse_error_response() {
     let json = r#"{"status": "ERROR", "reason": "Invalid request"}"#;
 
     let response: LnurlResponse<PayResponse> = serde_json::from_str(json).unwrap();
 
     assert_eq!(response.into_result().unwrap_err(), "Invalid request");
+}
+
+#[test]
+fn serialize_verify_response_lud_21() {
+    let json = serde_json::to_value(LnurlResponse::Ok(VerifyResponse::pending())).unwrap();
+
+    // LUD-21 responses carry an explicit "OK" status alongside the payment
+    // state
+    assert_eq!(json["status"], "OK");
+    assert_eq!(json["settled"], false);
+    assert_eq!(json["preimage"], serde_json::Value::Null);
+
+    let json =
+        serde_json::to_value(LnurlResponse::Ok(VerifyResponse::settled([0x42; 32]))).unwrap();
+
+    assert_eq!(json["status"], "OK");
+    assert_eq!(json["settled"], true);
+    assert_eq!(json["preimage"], "42".repeat(32));
 }
 
 #[test]

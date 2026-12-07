@@ -27,7 +27,6 @@ use crate::{LightningClientContext, ReceivingKey};
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// State machine that waits on the receipt of a Lightning payment.
 ///
 /// ```mermaid
@@ -315,8 +314,8 @@ impl LightningReceiveConfirmedInvoice {
 
         global_context
             .claim_inputs(
-                dbtx,
-                // The input of the refund tx is managed by this state machine, so no new state
+                dbtx, /* The input of the refund tx is managed by this state machine, so no new
+                       * state */
                 // machines need to be created
                 ClientInputBundle::new_no_sm(vec![client_input]),
             )

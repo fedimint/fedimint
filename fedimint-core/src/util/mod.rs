@@ -1,8 +1,9 @@
 pub mod backoff_util;
 /// Copied from `tokio_stream` 0.1.12 to use our optional Send bounds
 pub mod broadcaststream;
+#[cfg(not(target_family = "wasm"))]
+mod secret_file;
 pub mod update_merge;
-
 use std::convert::Infallible;
 use std::fmt::{Debug, Display, Formatter};
 use std::future::Future;
@@ -17,6 +18,8 @@ use std::{fs, io};
 use fedimint_logging::LOG_CORE;
 pub use fedimint_util_error::*;
 use futures::StreamExt;
+#[cfg(not(target_family = "wasm"))]
+pub use secret_file::{SecretInputError, ensure_single_stdin, read_secret_file};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tracing::{Instrument, Span, debug, warn};
@@ -154,12 +157,36 @@ impl SafeUrl {
     ///
     /// Unlike `Url::join` (RFC 3986), this never drops path
     /// segments from the base — it always appends.
+    ///
+    /// Mutates the underlying [`Url`] path in place so username,
+    /// password, query, and fragment on the base are preserved.
+    /// Going through [`Display`] would redact credentials and drop
+    /// query/fragment.
     pub fn join_path(&self, path: &str) -> Self {
-        let base = self.to_string();
-        let base = base.trim_end_matches('/');
-        let path = path.trim_start_matches('/');
-        Self::parse(&format!("{base}/{path}"))
-            .expect("appending a relative path to a valid URL should produce a valid URL")
+        let mut url = self.clone();
+        // Drop every trailing empty path segment (e.g. `/api///` → `/api`),
+        // matching the previous `trim_end_matches('/')` behavior. A single
+        // `pop_if_empty()` would leave `/api///lnv1` after appending.
+        // `path_segments_mut` fails only for cannot-be-a-base URLs
+        // (e.g. `data:`); SafeUrl callers use hierarchical schemes.
+        while {
+            let p = url.0.path();
+            p != "/" && p.ends_with('/')
+        } {
+            if let Ok(mut segments) = url.0.path_segments_mut() {
+                segments.pop_if_empty();
+            } else {
+                break;
+            }
+        }
+        if let Ok(mut segments) = url.0.path_segments_mut() {
+            for segment in path.trim_matches('/').split('/') {
+                if !segment.is_empty() {
+                    segments.push(segment);
+                }
+            }
+        }
+        url
     }
 
     // It can be removed to use `is_onion_address()` implementation,

@@ -56,8 +56,8 @@ use fedimint_client::secret::RootSecretStrategy;
 use fedimint_client::{Client, ClientHandleArc};
 use fedimint_core::base32::{self, FEDIMINT_PREFIX};
 use fedimint_core::config::FederationId;
-use fedimint_core::core::OperationId;
-use fedimint_core::db::{Database, DatabaseTransaction, apply_migrations};
+use fedimint_core::core::{Account, OperationId};
+use fedimint_core::db::{Committable, Database, DatabaseTransaction, apply_migrations};
 use fedimint_core::envs::is_env_var_set;
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::CommonModuleInit;
@@ -82,12 +82,12 @@ use fedimint_gateway_common::{
     GatewayInfo, GetInvoiceRequest, GetInvoiceResponse, LeaveFedPayload, LightningInfo,
     LightningMode, ListTransactionsPayload, ListTransactionsResponse, MnemonicResponse,
     OpenChannelRequest, PayInvoiceForOperatorPayload, PayOfferPayload, PayOfferResponse,
-    PaymentLogPayload, PaymentLogResponse, PaymentPolicy, PaymentStats, PaymentSummaryPayload,
-    PaymentSummaryResponse, PeginFromOnchainPayload, ReceiveEcashPayload, ReceiveEcashResponse,
-    RegisteredProtocol, SendOnchainRequest, SetChannelFeesRequest, SetFeesPayload,
-    SetMnemonicPayload, SetPaymentPolicyPayload, SpendEcashPayload, SpendEcashResponse,
-    V1_API_ENDPOINT, WithdrawPayload, WithdrawPreviewPayload, WithdrawPreviewResponse,
-    WithdrawResponse, WithdrawToOnchainPayload,
+    PaymentLogPayload, PaymentLogResponse, PaymentPolicy, PaymentPolicyGuard, PaymentStats,
+    PaymentSummaryPayload, PaymentSummaryResponse, PeginFromOnchainPayload, ReceiveEcashPayload,
+    ReceiveEcashResponse, RegisteredProtocol, SendOnchainRequest, SetChannelFeesRequest,
+    SetFeesPayload, SetMnemonicPayload, SetPaymentPolicyPayload, SpendEcashPayload,
+    SpendEcashResponse, V1_API_ENDPOINT, WithdrawPayload, WithdrawPreviewPayload,
+    WithdrawPreviewResponse, WithdrawResponse, WithdrawToOnchainPayload,
 };
 use fedimint_gateway_server_db::{GatewayDbtxNcExt as _, get_gatewayd_database_migrations};
 pub use fedimint_gateway_ui::IAdminGateway;
@@ -102,6 +102,7 @@ use fedimint_gwv2_client::{
     EXPIRATION_DELTA_MINIMUM_V2, FinalReceiveState, GatewayClientModuleV2, GatewayClientV2Error,
     IGatewayClientV2,
 };
+use fedimint_lightning::ldk::MnemonicSource;
 use fedimint_lightning::lnd::GatewayLndClient;
 use fedimint_lightning::{
     CreateInvoiceRequest, ILnRpcClient, InterceptPaymentRequest, InterceptPaymentResponse,
@@ -181,7 +182,6 @@ const DB_FILE: &str = "gatewayd.db";
 /// running in LDK mode.
 const LDK_NODE_DB_FOLDER: &str = "ldk_node";
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// ```mermaid
 /// graph LR
 /// classDef virtual fill:#fff,stroke-dasharray: 5 5
@@ -198,8 +198,8 @@ const LDK_NODE_DB_FOLDER: &str = "ldk_node";
 pub enum GatewayState {
     NotConfigured {
         // Broadcast channel to alert gateway background threads that the mnemonic has been
-        // created/set.
-        mnemonic_sender: tokio::sync::broadcast::Sender<()>,
+        // created/set, and how it was obtained.
+        mnemonic_sender: tokio::sync::broadcast::Sender<MnemonicSource>,
     },
     Disconnected,
     Syncing,
@@ -318,6 +318,7 @@ impl Gateway {
             client_builder,
             gateway_state,
             chain_source,
+            MnemonicSource::Existing,
         )
         .await
     }
@@ -400,6 +401,20 @@ pub struct Gateway {
 
     /// Rate limiter for the public invoice creation endpoint.
     invoice_rate_limiter: Arc<TokenBucketRateLimiter>,
+
+    /// Locks the payment hash of each HOLD invoice whose delivery is being
+    /// handled, so that a duplicate delivery is dropped; see
+    /// [`Self::handle_lightning_payment`].
+    lnv2_hold_invoice_lock_pool: Arc<lockable::LockPool<sha256::Hash>>,
+
+    /// Serializes payment policy changes against the funding of the payments
+    /// those policies admit.
+    payment_policy_lock: Arc<RwLock<()>>,
+
+    /// How the mnemonic was obtained at startup. When the gateway starts
+    /// unconfigured, the source of the mnemonic set later arrives through the
+    /// `mnemonic_sender` channel instead.
+    mnemonic_source: MnemonicSource,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -420,6 +435,33 @@ struct WithdrawDetails {
     amount: Amount,
     mint_fees: Option<Amount>,
     peg_out_fees: PegOutFees,
+    flat_peg_out_fee: bool,
+}
+
+/// Waits for the ecash change of a successful withdrawal to be issued.
+///
+/// A withdrawal is reported successful once its transaction is accepted, but
+/// the primary module issues the change from funding it asynchronously. Until
+/// then the change is missing from the balance, so callers that read the
+/// balance right after a withdrawal would see it understated by the change.
+/// The withdrawal itself has already succeeded, so a failure here is only
+/// logged.
+async fn await_withdraw_change(
+    client: &ClientHandleArc,
+    operation_id: OperationId,
+    change: Vec<fedimint_core::OutPoint>,
+) {
+    if let Err(err) = client
+        .await_primary_bitcoin_module_outputs(operation_id, change)
+        .await
+    {
+        warn!(
+            target: LOG_GATEWAY,
+            err = %err.fmt_compact(),
+            ?operation_id,
+            "Failed to await withdrawal change outputs"
+        );
+    }
 }
 
 /// Executes a withdrawal using the walletv2 module
@@ -428,29 +470,52 @@ async fn withdraw_v2(
     wallet_module: &fedimint_walletv2_client::WalletClientModule,
     address: &Address,
     amount: BitcoinAmountOrAll,
+    quoted_fee: Option<bitcoin::Amount>,
 ) -> AdminResult<WithdrawResponse> {
-    let fee = wallet_module
-        .send_fee()
-        .await
-        .map_err(|e| AdminGatewayError::WithdrawError {
-            failure_reason: e.fmt_compact().to_string(),
-        })?;
+    let current_fee =
+        wallet_module
+            .send_fee()
+            .await
+            .map_err(|e| AdminGatewayError::WithdrawError {
+                failure_reason: e.fmt_compact().to_string(),
+            })?;
+
+    // The federation rejects any send whose fee is below its current send fee,
+    // so a quote that has gone stale would only produce a doomed transaction.
+    // Sending with the quoted fee otherwise keeps the operator paying exactly
+    // what they confirmed in the preview.
+    let fee = match quoted_fee {
+        Some(quoted_fee) if quoted_fee < current_fee => {
+            return Err(AdminGatewayError::WithdrawError {
+                failure_reason: format!(
+                    "The on-chain fee increased from {} to {} sats since the preview, please preview the withdrawal again",
+                    quoted_fee.to_sat(),
+                    current_fee.to_sat()
+                ),
+            });
+        }
+        Some(quoted_fee) => quoted_fee,
+        None => current_fee,
+    };
 
     let withdraw_amount = match amount {
         BitcoinAmountOrAll::All => {
-            let balance = client.get_balance_for_btc().await.map_err(|err| {
-                AdminGatewayError::Unexpected(anyhow!(
-                    "Balance not available: {}",
-                    err.fmt_compact()
-                ))
-            })?;
+            let balance = client
+                .get_balance_for_btc(Account::Primary)
+                .await
+                .map_err(|err| {
+                    AdminGatewayError::Unexpected(anyhow!(
+                        "Balance not available: {}",
+                        err.fmt_compact()
+                    ))
+                })?;
 
             // The on-chain fee is only part of the cost: funding the wallet
             // output also incurs the federation's per-note fees. `fee` is
             // passed on to `send` below so both are computed against the same
             // on-chain fee.
             wallet_module
-                .max_sendable_amount(balance, fee)
+                .max_sendable_amount(Account::Primary, balance, fee)
                 .await
                 .map_err(|err| AdminGatewayError::WithdrawError {
                     failure_reason: format!(
@@ -464,6 +529,7 @@ async fn withdraw_v2(
 
     let operation_id = wallet_module
         .send(
+            Account::Primary,
             address.as_unchecked().clone(),
             withdraw_amount,
             Some(fee),
@@ -485,6 +551,19 @@ async fn withdraw_v2(
 
     match result {
         fedimint_walletv2_client::FinalSendOperationState::Success(txid) => {
+            if let Some(Ok(fedimint_walletv2_client::WalletOperationMeta::Send(meta))) = client
+                .operation_log()
+                .get_operation(operation_id)
+                .await
+                .map(|operation| operation.try_meta())
+            {
+                await_withdraw_change(
+                    client,
+                    operation_id,
+                    meta.change_outpoint_range.into_iter().collect(),
+                )
+                .await;
+            }
             info!(target: LOG_GATEWAY, amount = %withdraw_amount, address = %address, "Sent funds via walletv2");
             Ok(WithdrawResponse { txid, fees })
         }
@@ -506,9 +585,12 @@ async fn calculate_max_withdrawable(
     client: &ClientHandleArc,
     address: &Address,
 ) -> AdminResult<WithdrawDetails> {
-    let balance = client.get_balance_for_btc().await.map_err(|err| {
-        AdminGatewayError::Unexpected(anyhow!("Balance not available: {}", err.fmt_compact()))
-    })?;
+    let balance = client
+        .get_balance_for_btc(Account::Primary)
+        .await
+        .map_err(|err| {
+            AdminGatewayError::Unexpected(anyhow!("Balance not available: {}", err.fmt_compact()))
+        })?;
 
     if let Ok(wallet_module) =
         client.get_first_module::<fedimint_walletv2_client::WalletClientModule>()
@@ -521,7 +603,7 @@ async fn calculate_max_withdrawable(
             })?;
 
         let max_withdrawable = wallet_module
-            .max_sendable_amount(balance, fee)
+            .max_sendable_amount(Account::Primary, balance, fee)
             .await
             .map_err(|err| AdminGatewayError::WithdrawError {
                 failure_reason: err.fmt_compact().to_string(),
@@ -539,6 +621,7 @@ async fn calculate_max_withdrawable(
             amount: Amount::from_sats(max_withdrawable.to_sat()),
             mint_fees: Some(federation_fees),
             peg_out_fees: PegOutFees::from_amount(fee),
+            flat_peg_out_fee: true,
         });
     }
 
@@ -567,6 +650,7 @@ async fn calculate_max_withdrawable(
         amount: Amount::from_sats(max_withdrawable.to_sat()),
         mint_fees: Some(federation_fees),
         peg_out_fees,
+        flat_peg_out_fee: false,
     })
 }
 
@@ -601,9 +685,10 @@ impl Gateway {
     /// Default function for creating a gateway with the `Mint`, `Wallet`, and
     /// `Gateway` modules.
     pub async fn new_with_default_modules(
-        mnemonic_sender: tokio::sync::broadcast::Sender<()>,
+        mnemonic_sender: tokio::sync::broadcast::Sender<MnemonicSource>,
     ) -> anyhow::Result<Gateway> {
-        let opts = GatewayOpts::parse();
+        let mut opts = GatewayOpts::parse();
+        opts.resolve_secret_inputs()?;
         let gateway_parameters = opts.to_gateway_parameters()?;
         let decoders = ModuleDecoderRegistry::default();
 
@@ -678,32 +763,42 @@ impl Gateway {
         let client_builder =
             GatewayClientBuilder::new(opts.data_dir.clone(), registry, opts.db_backend).await?;
 
-        let gateway_state = if Self::load_mnemonic(&gateway_db).await.is_some() {
-            GatewayState::Disconnected
+        let (gateway_state, mnemonic_source) = if Self::load_mnemonic(&gateway_db).await.is_some() {
+            (GatewayState::Disconnected, MnemonicSource::Existing)
         } else {
             // Generate a mnemonic or use one from an environment variable if `skip_setup`
             // is true
             if gateway_parameters.skip_setup {
-                let mnemonic = if let Ok(words) = std::env::var(FM_GATEWAY_MNEMONIC_ENV) {
+                let (mnemonic, mnemonic_source) = if let Ok(words) =
+                    std::env::var(FM_GATEWAY_MNEMONIC_ENV)
+                {
                     info!(target: LOG_GATEWAY, "Using provided mnemonic from environment variable");
-                    Mnemonic::parse_in_normalized(Language::English, words.as_str()).map_err(
-                        |e| {
+                    let mnemonic = Mnemonic::parse_in_normalized(Language::English, words.as_str())
+                        .map_err(|e| {
                             AdminGatewayError::MnemonicError(anyhow!(format!(
                                 "Seed phrase provided in environment was invalid {e:?}"
                             )))
-                        },
-                    )?
+                        })?;
+                    (mnemonic, MnemonicSource::Existing)
                 } else {
                     debug!(target: LOG_GATEWAY, "Generating mnemonic and writing entropy to client storage");
-                    Bip39RootSecretStrategy::<12>::random(&mut OsRng)
+                    (
+                        Bip39RootSecretStrategy::<12>::random(&mut OsRng),
+                        MnemonicSource::Generated,
+                    )
                 };
 
                 Client::store_encodable_client_secret(&gateway_db, mnemonic.to_entropy())
                     .await
                     .map_err(|err| AdminGatewayError::MnemonicError(err.into()))?;
-                GatewayState::Disconnected
+                (GatewayState::Disconnected, mnemonic_source)
             } else {
-                GatewayState::NotConfigured { mnemonic_sender }
+                // The mnemonic's source arrives through `mnemonic_sender` once
+                // it is set
+                (
+                    GatewayState::NotConfigured { mnemonic_sender },
+                    MnemonicSource::Existing,
+                )
             }
         };
 
@@ -720,6 +815,7 @@ impl Gateway {
             client_builder,
             gateway_state,
             chain_source,
+            mnemonic_source,
         )
         .await
     }
@@ -733,6 +829,7 @@ impl Gateway {
         client_builder: GatewayClientBuilder,
         gateway_state: GatewayState,
         chain_source: ChainSource,
+        mnemonic_source: MnemonicSource,
     ) -> anyhow::Result<Gateway> {
         let num_route_hints = gateway_parameters.num_route_hints;
         let network = gateway_parameters.network;
@@ -785,6 +882,9 @@ impl Gateway {
                 gateway_parameters.invoice_rate_limit_burst,
                 gateway_parameters.invoice_rate_limit_per_second,
             )),
+            lnv2_hold_invoice_lock_pool: Arc::new(lockable::LockPool::new()),
+            payment_policy_lock: Arc::new(RwLock::new(())),
+            mnemonic_source,
         })
     }
 
@@ -833,7 +933,7 @@ impl Gateway {
     pub async fn run(
         self,
         runtime: Arc<tokio::runtime::Runtime>,
-        mnemonic_receiver: tokio::sync::broadcast::Receiver<()>,
+        mnemonic_receiver: tokio::sync::broadcast::Receiver<MnemonicSource>,
     ) -> anyhow::Result<TaskShutdownToken> {
         install_crypto_provider().await;
         self.register_clients_timer();
@@ -892,7 +992,7 @@ impl Gateway {
                     let num_pruned = dbtx.prune_registered_incoming_contracts(cutoff_secs).await;
                     match dbtx.commit_tx_result().await {
                         Ok(()) => {
-                            if num_pruned > 0 {
+                            if 0 < num_pruned {
                                 info!(
                                     target: LOG_GATEWAY,
                                     num_pruned,
@@ -991,7 +1091,7 @@ impl Gateway {
     fn start_gateway(
         &self,
         runtime: Arc<tokio::runtime::Runtime>,
-        mut mnemonic_receiver: tokio::sync::broadcast::Receiver<()>,
+        mut mnemonic_receiver: tokio::sync::broadcast::Receiver<MnemonicSource>,
     ) {
         const PAYMENT_STREAM_RETRY_SECONDS: u64 = 60;
 
@@ -1000,6 +1100,7 @@ impl Gateway {
         self.task_group.spawn(
             "Subscribe to intercepted lightning payments in stream",
             |handle| async move {
+                let mut mnemonic_source = self_copy.mnemonic_source;
                 // Repeatedly attempt to establish a connection to the lightning node and create a payment stream, re-trying if the connection is broken.
                 loop {
                     if handle.is_shutting_down() {
@@ -1017,15 +1118,18 @@ impl Gateway {
                             "You might need to provide it from the UI or refer to documentation w.r.t how to initialize it."
                         );
 
-                        let _ = mnemonic_receiver.recv().await;
+                        if let Ok(source) = mnemonic_receiver.recv().await {
+                            mnemonic_source = source;
+                        }
                         info!(
                             target: LOG_GATEWAY,
+                            ?mnemonic_source,
                             "Received mnemonic, attempting to start lightning receive loop"
                         );
                     }
 
                     let payment_stream_task_group = tg.make_subgroup();
-                    let lnrpc_route = self_copy.create_lightning_client(runtime.clone()).await;
+                    let lnrpc_route = self_copy.create_lightning_client(runtime.clone(), mnemonic_source).await;
 
                     debug!(target: LOG_GATEWAY, "Establishing lightning payment stream...");
                     let (stream, ln_client) = match lnrpc_route.route_htlcs(&payment_stream_task_group).await
@@ -1224,7 +1328,8 @@ impl Gateway {
     /// a known federation but no LNv1 or LNv2 offer matched, cancels (fails
     /// back) the HTLC so the sender can retry rather than treating the
     /// gateway as a dead route. Otherwise (real-channel forwards), resumes
-    /// the HTLC so LND can route it as a normal forward.
+    /// the HTLC so LND can route it as a normal forward. A duplicate delivery
+    /// of a HOLD invoice that is still being handled is dropped.
     ///
     /// Returns the outcome label for metrics tracking.
     pub async fn handle_lightning_payment(
@@ -1237,6 +1342,33 @@ impl Gateway {
             lightning_payment = %PrettyInterceptPaymentRequest(&payment_request),
             "Intercepting lightning payment",
         );
+
+        // A payment without an incoming circuit is held by a HOLD invoice, which
+        // the node can deliver more than once. Only one delivery is handled at a
+        // time, from here through settling or cancelling the invoice. A
+        // duplicate is dropped rather than made to wait: whatever the first
+        // delivery decides resolves the whole invoice, and a duplicate handled
+        // afterwards could fund an invoice the first has just cancelled. LND,
+        // for one, replays every accepted invoice when the gateway resubscribes
+        // after a reconnect. Forwards are not deduplicated: each has
+        // its own circuit, and a replay after a reconnect may be the only
+        // delivery still able to resolve it.
+        let _hold_invoice_guard = if payment_request.incoming_circuit().is_none() {
+            let Some(guard) = self
+                .lnv2_hold_invoice_lock_pool
+                .try_lock(payment_request.payment_hash)
+            else {
+                info!(
+                    target: LOG_GATEWAY,
+                    payment_hash = %payment_request.payment_hash,
+                    "Dropping duplicate delivery of a HOLD invoice that is already being handled",
+                );
+                return "duplicate";
+            };
+            Some(guard)
+        } else {
+            None
+        };
 
         let lnv2_start = fedimint_core::time::now();
         let lnv2_result = self
@@ -1257,6 +1389,23 @@ impl Gateway {
             );
         if lnv2_result.is_ok() {
             return "lnv2";
+        }
+
+        // A payment held for a registered LNv2 contract is left to that
+        // contract's receive, or to the Lightning node's expiry, even if its
+        // amount does not match: cancelling it would also fail back HTLCs the
+        // receive may already be settling.
+        if payment_request.incoming_circuit().is_none()
+            && let Err(PublicGatewayError::LNv2(err @ LNv2Error::IncomingAmountMismatch { .. })) =
+                &lnv2_result
+        {
+            warn!(
+                target: LOG_GATEWAY,
+                payment_hash = %payment_request.payment_hash,
+                err = %err.fmt_compact(),
+                "Ignoring payment for a registered LNv2 contract whose amount does not match",
+            );
+            return "ignore";
         }
 
         let lnv1_start = fedimint_core::time::now();
@@ -1294,16 +1443,7 @@ impl Gateway {
             None => false,
         };
 
-        // An LNv2 payment carries no federation scid, so a registered contract
-        // whose federation has receives turned off is only recognisable by the
-        // error the LNv2 attempt returned. It is cancelled explicitly rather
-        // than left to the forward branch, whose meaning for a HOLD invoice is
-        // up to the lightning backend.
-        let receive_disabled = [&lnv2_result, &lnv1_result]
-            .into_iter()
-            .any(|result| matches!(result, Err(PublicGatewayError::ReceiveDisabled { .. })));
-
-        if is_federation_scid || receive_disabled {
+        if is_federation_scid {
             // The HTLC targeted a federation we serve but we couldn't claim
             // it (no LNv1 offer / no LNv2 contract / receives turned off /
             // underfunded gateway / federation timeout / etc.). Surface the
@@ -1317,7 +1457,6 @@ impl Gateway {
                 amount_msat = payment_request.amount_msat,
                 incoming_chan_id = payment_request.incoming_chan_id,
                 htlc_id = payment_request.htlc_id,
-                receive_disabled,
                 lnv2_err = ?lnv2_result.as_ref().err(),
                 lnv1_err = ?lnv1_result.as_ref().err(),
                 "Lightning payment for a served federation could not be accepted: cancelling HTLC",
@@ -1357,6 +1496,17 @@ impl Gateway {
             )
             .await?;
 
+        // An intercepted forward, or an unknown current height, leaves no time
+        // to fund a fresh contract; see `lnv2_blocks_to_claim_deadline`.
+        let current_block_height = lightning_context
+            .lnrpc
+            .info()
+            .await
+            .ok()
+            .map(|info| info.block_height);
+        let blocks_to_claim_deadline =
+            htlc_request.lnv2_blocks_to_claim_deadline(current_block_height);
+
         if let Err(err) = client
             .get_first_module::<GatewayClientModuleV2>()
             .expect("Must have client module")
@@ -1366,6 +1516,7 @@ impl Gateway {
                 htlc_request.htlc_id,
                 contract,
                 htlc_request.incoming_amount_msat,
+                blocks_to_claim_deadline,
             )
             .await
         {
@@ -1412,16 +1563,6 @@ impl Gateway {
         else {
             return Err(PublicGatewayError::LNv1(LNv1Error::IncomingPayment("Incoming payment has a last hop short channel id that does not map to a known federation".to_string())));
         };
-
-        // LNv1 clients cannot be told that receives are off, so their invoices
-        // still route here. Refusing before any federation interaction fails
-        // the HTLC back to the sender without spending anything.
-        let federation_id = client.borrow().with_sync(|client| client.federation_id());
-        if !self.receive_enabled(federation_id).await {
-            return Err(PublicGatewayError::ReceiveDisabled {
-                federation_id_prefix: federation_id.to_prefix(),
-            });
-        }
 
         // Both LND's `incoming_expiry` and LDK's `claim_deadline` are absolute
         // Bitcoin heights. LDK does not currently produce LNv1 forwards (it has
@@ -1597,7 +1738,10 @@ impl Gateway {
             .value()
             .get_first_module::<fedimint_walletv2_client::WalletClientModule>()
         {
-            Ok(wallet_module.receive().await)
+            wallet_module
+                .receive(Account::Primary)
+                .await
+                .map_err(|e| AdminGatewayError::Unexpected(e.into()))
         } else {
             Err(AdminGatewayError::Unexpected(anyhow!(
                 "No wallet module found"
@@ -1825,7 +1969,7 @@ impl Gateway {
             let amount = ecash.amount();
 
             let operation_id = mint
-                .receive(ecash, serde_json::Value::Null)
+                .receive(Account::Primary, ecash, serde_json::Value::Null)
                 .await
                 .map_err(|e| PublicGatewayError::ReceiveEcashError {
                     failure_reason: e.fmt_compact().to_string(),
@@ -2247,6 +2391,7 @@ impl Gateway {
     async fn create_lightning_client(
         &self,
         runtime: Arc<tokio::runtime::Runtime>,
+        mnemonic_source: MnemonicSource,
     ) -> Box<dyn ILnRpcClient> {
         match self.lightning_mode.clone() {
             LightningMode::Lnd {
@@ -2301,6 +2446,7 @@ impl Gateway {
                         lightning_port,
                         alias.clone(),
                         mnemonic.clone(),
+                        mnemonic_source,
                         runtime.clone(),
                     )
                     .map(Box::new)
@@ -2398,7 +2544,7 @@ impl IAdminGateway for Gateway {
         let start = UNIX_EPOCH + Duration::from_millis(start_millis);
         let end = UNIX_EPOCH + Duration::from_millis(end_millis);
 
-        if start > end {
+        if end < start {
             return Err(AdminGatewayError::Unexpected(anyhow!("Invalid time range")));
         }
 
@@ -2529,15 +2675,18 @@ impl IAdminGateway for Gateway {
         let federation_info = FederationInfo {
             federation_id,
             federation_name: federation_manager.federation_name(&client).await,
-            balance_msat: client.get_balance_for_btc().await.unwrap_or_else(|err| {
-                warn!(
-                    target: LOG_GATEWAY,
-                    err = %err.fmt_compact(),
-                    %federation_id,
-                    "Balance not immediately available after joining/recovering."
-                );
-                Amount::default()
-            }),
+            balance_msat: client
+                .get_balance_for_btc(Account::Primary)
+                .await
+                .unwrap_or_else(|err| {
+                    warn!(
+                        target: LOG_GATEWAY,
+                        err = %err.fmt_compact(),
+                        %federation_id,
+                        "Balance not immediately available after joining/recovering."
+                    );
+                    Amount::default()
+                }),
             config: federation_config.clone(),
             last_backup_time: None,
         };
@@ -2619,6 +2768,17 @@ impl IAdminGateway for Gateway {
         } else {
             dbtx.load_federation_configs().await
         };
+
+        // Silently succeeding on an unknown federation would let a mistyped id
+        // pass for fees that were never changed.
+        if let Some(fed_id) = federation_id
+            && fed_configs.is_empty()
+        {
+            return Err(FederationNotConnected {
+                federation_id_prefix: fed_id.to_prefix(),
+            }
+            .into());
+        }
 
         let federation_manager = self.federation_manager.read().await;
 
@@ -2705,6 +2865,11 @@ impl IAdminGateway for Gateway {
             receive_enabled,
         }: SetPaymentPolicyPayload,
     ) -> AdminResult<()> {
+        // Taken before the policy is read anywhere else: every payment admitted
+        // under the old policy funds before this returns, and none is admitted
+        // afterwards.
+        let _policy_change = self.payment_policy_lock.write().await;
+
         let mut dbtx = self.gateway_db.begin_transaction().await;
         let mut fed_configs = if let Some(fed_id) = federation_id {
             dbtx.load_federation_configs()
@@ -2877,6 +3042,9 @@ impl IAdminGateway for Gateway {
 
         Ok(GatewayBalances {
             onchain_balance_sats: lightning_node_balances.onchain_balance_sats,
+            spendable_onchain_balance_sats: Some(
+                lightning_node_balances.spendable_onchain_balance_sats,
+            ),
             lightning_balance_msats: lightning_node_balances.lightning_balance_msats,
             ecash_balances,
             inbound_lightning_liquidity_msats: lightning_node_balances
@@ -3029,7 +3197,12 @@ impl IAdminGateway for Gateway {
             fedimint_core::module::AmountUnit::BITCOIN,
         ) {
             let (_, ecash) = mint_module
-                .send(payload.amount, serde_json::Value::Null, true)
+                .send(
+                    Account::Primary,
+                    payload.amount,
+                    serde_json::Value::Null,
+                    true,
+                )
                 .await
                 .map_err(|e| AdminGatewayError::Unexpected(e.into()))?;
 
@@ -3113,7 +3286,10 @@ impl IAdminGateway for Gateway {
             .value()
             .get_first_module::<fedimint_walletv2_client::WalletClientModule>()
         {
-            return withdraw_v2(client.value(), &wallet_module, &address, amount).await;
+            // The UI round-trips the walletv2 flat fee through
+            // `PegOutFees::from_amount`, so `amount()` recovers it exactly.
+            let quoted_fee = quoted_fees.map(|fees| fees.amount());
+            return withdraw_v2(client.value(), &wallet_module, &address, amount, quoted_fee).await;
         }
 
         let wallet_module = client
@@ -3146,12 +3322,16 @@ impl IAdminGateway for Gateway {
                 // federation's per-note fees. The returned fees are quoted at
                 // the returned amount, so they must be used together.
                 BitcoinAmountOrAll::All => {
-                    let balance = client.value().get_balance_for_btc().await.map_err(|err| {
-                        AdminGatewayError::Unexpected(anyhow!(
-                            "Balance not available: {}",
-                            err.fmt_compact()
-                        ))
-                    })?;
+                    let balance = client
+                        .value()
+                        .get_balance_for_btc(Account::Primary)
+                        .await
+                        .map_err(|err| {
+                            AdminGatewayError::Unexpected(anyhow!(
+                                "Balance not available: {}",
+                                err.fmt_compact()
+                            ))
+                        })?;
 
                     wallet_module
                         .max_withdrawable_amount(&address, balance)
@@ -3207,6 +3387,16 @@ impl IAdminGateway for Gateway {
         &self,
         payload: WithdrawPreviewPayload,
     ) -> AdminResult<WithdrawPreviewResponse> {
+        // Deserialized amounts can bypass BitcoinAmountOrAll::from_str.
+        // Reject them before converting to millisatoshis or querying either wallet.
+        if let BitcoinAmountOrAll::Amount(amount) = payload.amount
+            && amount > bitcoin::Amount::MAX_MONEY
+        {
+            return Err(AdminGatewayError::WithdrawError {
+                failure_reason: "Withdrawal amount exceeds maximum Bitcoin supply".to_string(),
+            });
+        }
+
         let gateway_network = self.network;
         let address_checked = payload
             .address
@@ -3222,6 +3412,7 @@ impl IAdminGateway for Gateway {
             amount,
             mint_fees,
             peg_out_fees,
+            flat_peg_out_fee,
         } = match payload.amount {
             BitcoinAmountOrAll::All => {
                 calculate_max_withdrawable(client.value(), &address_checked).await?
@@ -3235,6 +3426,7 @@ impl IAdminGateway for Gateway {
                             .get_withdraw_fees(&address_checked, btc_amount)
                             .await
                             .map_err(|e| AdminGatewayError::Unexpected(e.into()))?,
+                        flat_peg_out_fee: false,
                     }
                 } else if let Ok(wallet_module) = client
                     .value()
@@ -3245,10 +3437,26 @@ impl IAdminGateway for Gateway {
                             failure_reason: e.fmt_compact().to_string(),
                         }
                     })?;
+                    // The wallet output carries the payment plus the on-chain
+                    // fee; funding it costs the federation fees quoted here.
+                    let output_amount = btc_amount.checked_add(fee).ok_or_else(|| {
+                        AdminGatewayError::WithdrawError {
+                            failure_reason: "Withdrawal amount overflow".to_string(),
+                        }
+                    })?;
+                    let federation_fees = wallet_module
+                        .send_fee_quote(Account::Primary, output_amount)
+                        .await
+                        .map_err(|e| AdminGatewayError::WithdrawError {
+                            failure_reason: e.fmt_compact().to_string(),
+                        })?
+                        .total()
+                        .get_bitcoin();
                     WithdrawDetails {
                         amount: btc_amount.into(),
-                        mint_fees: None,
+                        mint_fees: Some(federation_fees),
                         peg_out_fees: PegOutFees::from_amount(fee),
+                        flat_peg_out_fee: true,
                     }
                 } else {
                     return Err(AdminGatewayError::Unexpected(anyhow!(
@@ -3269,6 +3477,7 @@ impl IAdminGateway for Gateway {
             peg_out_fees,
             total_cost,
             mint_fees,
+            flat_peg_out_fee,
         })
     }
 
@@ -3360,16 +3569,21 @@ impl IAdminGateway for Gateway {
             )));
         };
 
-        let mnemonic = if let Some(words) = payload.words {
+        let (mnemonic, mnemonic_source) = if let Some(words) = payload.words {
             info!(target: LOG_GATEWAY, "Using user provided mnemonic");
-            Mnemonic::parse_in_normalized(Language::English, words.as_str()).map_err(|e| {
-                AdminGatewayError::MnemonicError(anyhow!(format!(
-                    "Seed phrase provided in environment was invalid {e:?}"
-                )))
-            })?
+            let mnemonic = Mnemonic::parse_in_normalized(Language::English, words.as_str())
+                .map_err(|e| {
+                    AdminGatewayError::MnemonicError(anyhow!(format!(
+                        "Seed phrase provided in environment was invalid {e:?}"
+                    )))
+                })?;
+            (mnemonic, MnemonicSource::Existing)
         } else {
             debug!(target: LOG_GATEWAY, "Generating mnemonic and writing entropy to client storage");
-            Bip39RootSecretStrategy::<12>::random(&mut OsRng)
+            (
+                Bip39RootSecretStrategy::<12>::random(&mut OsRng),
+                MnemonicSource::Generated,
+            )
         };
 
         Client::store_encodable_client_secret(&self.gateway_db, mnemonic.to_entropy())
@@ -3380,7 +3594,7 @@ impl IAdminGateway for Gateway {
         drop(state_guard);
 
         // Alert the gateway background threads that the mnemonic has been set
-        let _ = mnemonic_sender.send(());
+        let _ = mnemonic_sender.send(mnemonic_source);
 
         Ok(())
     }
@@ -3495,6 +3709,19 @@ impl Gateway {
             .is_none_or(|config| config.receive_enabled())
     }
 
+    /// Admits a fresh incoming payment when the receive policy allows it,
+    /// returning a guard that holds off a policy change until the caller has
+    /// funded the payment.
+    async fn admit_fresh_receive(&self, federation_id: FederationId) -> Option<PaymentPolicyGuard> {
+        // The policy is read under the guard, so it cannot change between this
+        // read and the funding the caller performs while holding it.
+        let guard = self.payment_policy_lock.clone().read_owned().await;
+
+        self.receive_enabled(federation_id)
+            .await
+            .then(|| PaymentPolicyGuard::new(guard))
+    }
+
     /// Returns payment information that LNv2 clients can use to instruct this
     /// Gateway to pay an invoice or receive a payment.
     pub async fn routing_info_v2(
@@ -3579,7 +3806,10 @@ impl Gateway {
             return Err(PublicGatewayError::RateLimited);
         }
 
-        if !payload.contract.verify() {
+        // Verifying the contract is two pairings; keep them off the async workers.
+        let contract = payload.contract.clone();
+
+        if !fedimint_core::runtime::spawn_blocking(move || contract.verify()).await {
             return Err(PublicGatewayError::LNv2(LNv2Error::IncomingPayment(
                 "The contract is invalid".to_string(),
             )));
@@ -3763,10 +3993,7 @@ impl Gateway {
         let operation_id = OperationId::from_encodable(&registered_contract.contract);
 
         if !(wait || client.operation_exists(operation_id).await) {
-            return Ok(VerifyResponse {
-                settled: false,
-                preimage: None,
-            });
+            return Ok(VerifyResponse::pending());
         }
 
         let module = client
@@ -3775,10 +4002,7 @@ impl Gateway {
 
         let Ok(state) = timeout(VERIFY_WAIT_TIMEOUT, module.await_receive(operation_id)).await
         else {
-            return Ok(VerifyResponse {
-                settled: false,
-                preimage: None,
-            });
+            return Ok(VerifyResponse::pending());
         };
 
         let preimage = match state {
@@ -3788,10 +4012,7 @@ impl Gateway {
             FinalReceiveState::Rejected => Err("Payment has been rejected".to_string()),
         }?;
 
-        Ok(VerifyResponse {
-            settled: true,
-            preimage: Some(preimage),
-        })
+        Ok(VerifyResponse::settled(preimage))
     }
 
     /// Retrieves the persisted `CreateInvoicePayload` from the database
@@ -3813,22 +4034,12 @@ impl Gateway {
             )))?;
 
         if registered_incoming_contract.incoming_amount_msats != amount_msats {
-            return Err(PublicGatewayError::LNv2(LNv2Error::IncomingPayment(
-                "The available decryption contract's amount is not equal to the requested amount"
-                    .to_string(),
-            )));
-        }
-
-        // Turning receives off covers invoices issued before the switch was
-        // flipped: every incoming contract of the federation is refused, whether
-        // it would be funded from an HTLC or from a direct swap.
-        if !self
-            .receive_enabled(registered_incoming_contract.federation_id)
-            .await
-        {
-            return Err(PublicGatewayError::ReceiveDisabled {
-                federation_id_prefix: registered_incoming_contract.federation_id.to_prefix(),
-            });
+            return Err(PublicGatewayError::LNv2(
+                LNv2Error::IncomingAmountMismatch {
+                    registered_msats: registered_incoming_contract.incoming_amount_msats,
+                    payment_msats: amount_msats,
+                },
+            ));
         }
 
         let client = self
@@ -3965,6 +4176,13 @@ impl IGatewayClientV2 for Gateway {
         self.await_outbound_payment_exists(payment_hash).await
     }
 
+    async fn begin_fresh_receive(
+        &self,
+        federation_id: &FederationId,
+    ) -> Option<PaymentPolicyGuard> {
+        self.admit_fresh_receive(*federation_id).await
+    }
+
     async fn min_contract_amount(
         &self,
         federation_id: &FederationId,
@@ -4009,9 +4227,10 @@ impl IGatewayClientV2 for Gateway {
                     || GatewayClientV2Error::new("Amountless invoice not supported"),
                 )?),
             };
+        // Nothing has been paid out yet, so failing here only cancels the send.
         let lnv1 = client
             .get_first_module::<GatewayClientModule>()
-            .expect("No LNv1 module");
+            .map_err(|_| GatewayClientV2Error::new("Federation does not have an LNv1 module"))?;
         let Some(operation_id) = lnv1
             .gateway_handle_direct_swap(swap_params, allow_fresh_dispatch)
             .await
@@ -4076,10 +4295,26 @@ impl IGatewayClientV2 for Gateway {
             .await
             .expect("Retries until the transaction commits")
     }
+
+    async fn is_lightning_connected(&self) -> bool {
+        self.get_lightning_context().await.is_ok()
+    }
+
+    async fn await_lightning_connected(&self) {
+        self.await_lightning_context().await;
+    }
 }
 
 #[async_trait]
 impl IGatewayClientV1 for Gateway {
+    async fn claim_payment_image(
+        &self,
+        payment_image: &PaymentImage,
+        operation_id: OperationId,
+    ) -> bool {
+        IGatewayClientV2::claim_payment_image(self, payment_image, operation_id).await
+    }
+
     async fn verify_preimage_authentication(
         &self,
         payment_hash: sha256::Hash,
@@ -4131,6 +4366,10 @@ impl IGatewayClientV1 for Gateway {
         }
 
         Ok(())
+    }
+
+    async fn begin_fresh_receive(&self, federation_id: FederationId) -> Option<PaymentPolicyGuard> {
+        self.admit_fresh_receive(federation_id).await
     }
 
     async fn get_routing_fees(&self, federation_id: FederationId) -> Option<RoutingFees> {

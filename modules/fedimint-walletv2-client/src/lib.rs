@@ -5,12 +5,14 @@
 #![allow(clippy::module_name_repetitions)]
 
 pub use fedimint_walletv2_common as common;
+pub use fedimint_walletv2_common::MempoolVisibility;
 
 mod api;
 #[cfg(feature = "cli")]
 mod cli;
 pub mod db;
 pub mod events;
+mod migrations;
 mod receive_sm;
 mod send_sm;
 
@@ -21,7 +23,10 @@ use std::time::Duration;
 use api::WalletFederationApi;
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, ScriptBuf};
-use db::{NextOutputIndexKey, ValidAddressIndexKey, ValidAddressIndexPrefix};
+use db::{
+    NextOutputIndexKey, ValidAddressIndexAccountPrefix, ValidAddressIndexKey,
+    ValidAddressIndexPrefix,
+};
 use events::{ReceivePaymentEvent, SendPaymentEvent};
 use fedimint_api_client::api::{DynModuleApi, FederationError, FederationResult};
 use fedimint_client::DynGlobalClientContext;
@@ -36,9 +41,10 @@ use fedimint_client_module::error::{
 use fedimint_client_module::module::init::{ClientModuleInit, ClientModuleInitArgs};
 use fedimint_client_module::module::recovery::NoModuleBackup;
 use fedimint_client_module::module::{ClientContext, ClientModule, OutPointRange};
+use fedimint_client_module::secret::DeriveableSecretClientExt;
 use fedimint_client_module::sm::{Context, DynState, ModuleNotifier, State, StateTransition};
 use fedimint_client_module::sm_enum_variant_translation;
-use fedimint_core::core::{IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
+use fedimint_core::core::{Account, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::db::{
     Database, DatabaseError, DatabaseTransaction, DatabaseVersion, IDatabaseTransactionOpsCoreTyped,
 };
@@ -52,9 +58,11 @@ use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_eventlog::{Event, EventLogId};
 use fedimint_logging::LOG_CLIENT_MODULE_WALLETV2;
 use fedimint_walletv2_common::config::WalletClientConfig;
+use fedimint_walletv2_common::endpoint_constants::OUTPUT_INFO_SLICE_SIZE;
 use fedimint_walletv2_common::{
-    KIND, OutputInfo, StandardScript, TxInfo, WalletCommonInit, WalletInput, WalletInputV0,
-    WalletModuleTypes, WalletOutput, WalletOutputV0, descriptor, is_potential_receive,
+    BLOCK_COUNT_VOTE_DELAY, KIND, OutputInfo, PendingOutput, PendingOutputs, StandardScript,
+    TxInfo, WalletCommonInit, WalletInput, WalletInputV0, WalletModuleTypes, WalletOutput,
+    WalletOutputV0, descriptor, is_potential_receive,
 };
 use futures::StreamExt;
 use receive_sm::{ReceiveSMCommon, ReceiveSMState, ReceiveStateMachine};
@@ -64,9 +72,6 @@ use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
 use tracing::{debug, warn};
-
-/// Number of output info entries to scan per batch.
-const SLICE_SIZE: u64 = 1000;
 
 /// Number of event log entries to read per batch.
 const EVENT_LOG_PAGE_SIZE: u64 = 1000;
@@ -116,9 +121,101 @@ pub enum FinalReceiveOperationState {
     Aborted,
 }
 
+/// Progress of a single incoming peg-in.
+///
+/// Each variant describes one deposit, identified by the outpoint it is looked
+/// up or paired with. An address that has been paid more than once has one of
+/// these per payment rather than a combined view, so nothing is aggregated
+/// away.
+///
+/// There is no "nothing has arrived" variant: a deposit no guardian has seen
+/// has no outpoint to describe it, so absence is expressed by
+/// [`WalletClientModule::address_receive_progress`] reporting no deposits.
+///
+/// Every variant is derived from advisory, non-consensus data reported by
+/// individual guardians, so none of them is authoritative and progress may move
+/// backwards: a reorg or an eviction can take a deposit back to being unseen
+/// entirely. No variant means money has been received - a deposit is only
+/// actually claimed once [`WalletClientModule::await_receive`] returns, and an
+/// output is deliberately still reported here for a short while after that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiveProgress {
+    /// The deposit is in a guardian's mempool but is not mined.
+    ///
+    /// The weakest signal there is: an unmined transaction can be replaced or
+    /// evicted, and a deposit in this state can disappear again. Treat it as
+    /// "we have seen your payment", never as money received.
+    ///
+    /// Only guardians whose bitcoin backend can enumerate a mempool report
+    /// these, so on a federation without one a deposit stays unseen until it is
+    /// mined.
+    Mempool { value: bitcoin::Amount },
+    /// The deposit has been mined but is not yet deep enough for the federation
+    /// to act on it.
+    Confirming {
+        value: bitcoin::Amount,
+        /// Height of the block that mined the deposit.
+        ///
+        /// Reported as the guardians saw it, so a reorg can move a deposit to a
+        /// different height or back to being unseen entirely.
+        height: u64,
+        /// Confirmations counting the block that mined the transaction as the
+        /// first, matching what a block explorer displays.
+        confirmations: u64,
+        /// Confirmations needed before the federation records the output.
+        required: u64,
+    },
+}
+
+/// What the federation currently reports about the deposits to one address.
+///
+/// Returned by [`WalletClientModule::address_receive_progress`]. The two fields
+/// are only meaningful together: they come from a single query, so the
+/// visibility flag describes exactly the view the deposits were read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressReceiveProgress {
+    /// One entry per deposit the guardians can see, ordered by outpoint.
+    pub deposits: Vec<(bitcoin::OutPoint, ReceiveProgress)>,
+    /// The best mempool view any guardian had for this query.
+    ///
+    /// With [`MempoolVisibility::Complete`], empty `deposits` mean no
+    /// matching deposit was observed in the reported snapshot. That is not
+    /// proof that no payment was sent: a guardian only inspects its own
+    /// mempool, which a freshly broadcast transaction may not have reached
+    /// yet, and a deposit mined long enough ago has left the reported block
+    /// window. With [`MempoolVisibility::Partial`] the unmined deposits
+    /// reported are real, but one may also be missing because a guardian
+    /// failed to fetch its transaction or has not reached it yet while still
+    /// working through a large mempool, which is normal progress rather than
+    /// a backend fault; with
+    /// [`MempoolVisibility::Unavailable`] the federation is blind to a
+    /// payment until it is mined. One guardian that inspected its whole
+    /// mempool is enough to make this `Complete` for everyone.
+    ///
+    /// A wallet showing a receive screen wants this to choose between "we have
+    /// not seen your payment yet" and "waiting for the first confirmation",
+    /// which are very different things to tell a user who has just paid.
+    pub mempool_visibility: MempoolVisibility,
+}
+
+/// Deposits to this client's receive addresses, as the federation reports them.
+/// Both fields come from one query.
+///
+/// Returned by [`WalletClientModule::all_receive_progress`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllReceiveProgress {
+    /// One entry per deposit the guardians can see to an address of this
+    /// client, ordered by outpoint.
+    pub deposits: Vec<(Address, bitcoin::OutPoint, ReceiveProgress)>,
+    /// Best mempool view any guardian had for this query.
+    pub mempool_visibility: MempoolVisibility,
+}
+
 #[derive(Debug, Clone)]
 pub struct WalletClientModule {
-    root_secret: DerivableSecret,
+    /// Every account's derivation root, derived once so the address grind
+    /// pays a single child derivation per index.
+    account_secrets: [DerivableSecret; Account::ALL.len()],
     cfg: WalletClientConfig,
     notifier: ModuleNotifier<WalletClientStateMachines>,
     client_ctx: ClientContext<Self>,
@@ -204,12 +301,23 @@ impl ClientModuleInit for WalletClientInit {
             .expect("no version conflicts")
     }
 
+    fn get_database_migrations(&self) -> BTreeMap<DatabaseVersion, ClientModuleMigrationFn> {
+        let mut migrations: BTreeMap<DatabaseVersion, ClientModuleMigrationFn> = BTreeMap::new();
+
+        migrations.insert(DatabaseVersion(0), |dbtx, active, inactive| {
+            Box::pin(migrations::migrate_to_accounts_v1(dbtx, active, inactive))
+        });
+
+        migrations
+    }
+
     async fn init(
         &self,
         args: &ClientModuleInitArgs<Self>,
     ) -> Result<Self::Module, ClientModuleError> {
         let module = WalletClientModule {
-            root_secret: args.module_root_secret().clone(),
+            account_secrets: Account::ALL
+                .map(|account| args.module_root_secret().derive_account_secret(account)),
             cfg: args.cfg().clone(),
             notifier: args.notifier().clone(),
             client_ctx: args.context(),
@@ -220,10 +328,6 @@ impl ClientModuleInit for WalletClientInit {
         module.spawn_output_scanner(args.task_group(), args.client_span());
 
         Ok(module)
-    }
-
-    fn get_database_migrations(&self) -> BTreeMap<DatabaseVersion, ClientModuleMigrationFn> {
-        BTreeMap::new()
     }
 
     fn used_db_prefixes(&self) -> Option<BTreeSet<u8>> {
@@ -290,6 +394,7 @@ impl WalletClientModule {
     /// transaction fee.
     pub async fn send_fee_quote(
         &self,
+        account: Account,
         amount: bitcoin::Amount,
     ) -> Result<FeeQuote, TransactionSubmitError> {
         let amount = Amount::from_sats(amount.to_sat());
@@ -301,6 +406,7 @@ impl WalletClientModule {
                     output_amount: Amounts::new_bitcoin(amount),
                     input_fee: Amounts::ZERO,
                     output_fee: Amounts::new_bitcoin(self.cfg.fee_consensus.fee(amount)),
+                    account,
                 },
             )
             .await
@@ -343,6 +449,7 @@ impl WalletClientModule {
     /// itself failed.
     pub async fn max_sendable_amount(
         &self,
+        account: Account,
         balance: Amount,
         fee: bitcoin::Amount,
     ) -> Result<bitcoin::Amount, SendError> {
@@ -357,7 +464,9 @@ impl WalletClientModule {
             // keeps the predicate conservative and makes the value handed to
             // the quote below an exact satoshi multiple.
             |value: Amount| Amount::from_sats(value.msats.div_ceil(1000)) + fee_msats,
-            |funded: Amount| self.send_fee_quote(bitcoin::Amount::from_sat(funded.msats / 1000)),
+            |funded: Amount| {
+                self.send_fee_quote(account, bitcoin::Amount::from_sat(funded.msats / 1000))
+            },
         )
         .await
         .map_err(SendError::Failed)?
@@ -380,11 +489,19 @@ impl WalletClientModule {
     /// Send an onchain payment with the given fee.
     pub async fn send(
         &self,
+        account: Account,
         address: Address<NetworkUnchecked>,
         value: bitcoin::Amount,
         fee: Option<bitcoin::Amount>,
         custom_meta: serde_json::Value,
     ) -> Result<OperationId, SendError> {
+        if !self
+            .client_ctx
+            .supports_account(AmountUnit::BITCOIN, account)
+        {
+            return Err(SendError::AccountNotSupported);
+        }
+
         if !address.is_valid_for_network(self.cfg.network) {
             return Err(SendError::WrongNetwork);
         }
@@ -442,7 +559,7 @@ impl WalletClientModule {
         let address_clone = address.clone();
 
         self.client_ctx
-            .finalize_and_submit_transaction(
+            .finalize_and_submit_transaction_with_events(
                 operation_id,
                 WalletCommonInit::KIND.as_str(),
                 move |change_outpoint_range| {
@@ -454,29 +571,20 @@ impl WalletClientModule {
                         custom_meta: custom_meta.clone(),
                     })
                 },
-                TransactionBuilder::new().with_outputs(client_output_bundle),
+                TransactionBuilder::new(account).with_outputs(client_output_bundle),
+                vec![self.client_ctx.make_event(SendPaymentEvent {
+                    operation_id,
+                    address,
+                    value,
+                    fee,
+                    account,
+                })],
             )
             .await
             .map_err(|error| match error {
                 TransactionSubmitError::InsufficientFunds(_) => SendError::InsufficientFunds,
                 error => SendError::Failed(error),
             })?;
-
-        let mut dbtx = self.client_ctx.module_db().begin_transaction().await;
-
-        self.client_ctx
-            .log_event(
-                &mut dbtx,
-                SendPaymentEvent {
-                    operation_id,
-                    address,
-                    value,
-                    fee,
-                },
-            )
-            .await;
-
-        dbtx.commit_tx().await;
 
         Ok(operation_id)
     }
@@ -565,17 +673,181 @@ impl WalletClientModule {
         Ok(final_state.expect("Stream contains one final state"))
     }
 
-    /// Returns the highest valid receive address index that the background
-    /// scanner has derived so far, or `None` if it has not derived one yet.
-    async fn valid_index(&self) -> Option<u64> {
+    /// Resolves one of our receive addresses back to the index it was derived
+    /// at.
+    ///
+    /// Only addresses handed out by [`Self::receive`] resolve; the set of valid
+    /// indices is small, so this is a short scan rather than a stored reverse
+    /// index.
+    async fn address_index(&self, address: &Address) -> Option<(Account, u64)> {
+        let script = address.script_pubkey();
+
+        let indices: Vec<(Account, u64)> = self
+            .db
+            .begin_transaction_nc()
+            .await
+            .find_by_prefix(&ValidAddressIndexPrefix)
+            .await
+            .map(|entry| (entry.0.0, entry.0.1))
+            .collect()
+            .await;
+
+        indices.into_iter().find(|(account, index)| {
+            self.derive_address(*account, *index).script_pubkey() == script
+        })
+    }
+
+    /// The current progress of the deposit at `outpoint`.
+    ///
+    /// Reads only the guardians' pending view, which is advisory and may move
+    /// backwards, and which cannot tell a claimed deposit from a reorged one.
+    /// Use [`Self::await_receive`] to establish that a deposit has actually
+    /// been claimed.
+    ///
+    /// Each call queries the federation, so poll it sparingly.
+    ///
+    /// Errors if no deposit at `outpoint` is known to this client, which
+    /// includes one that has been reorged out or evicted since it was last
+    /// seen, and one paying an address this client did not derive.
+    pub async fn receive_progress(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<ReceiveProgress, ReceiveProgressError> {
+        let pending = self.module_api.pending_outputs().await;
+
+        // Guardians report every output passing the receive filter, most of
+        // which belong to other clients, so ownership is established by matching
+        // the script against our own addresses.
+        let ours = self.address_map().await;
+
+        pending
+            .outputs
+            .iter()
+            .find(|output| output.outpoint == outpoint && ours.contains_key(&output.script))
+            .map(|output| Self::pending_progress(output, pending.block_count))
+            .ok_or(ReceiveProgressError::UnknownDeposit)
+    }
+
+    /// The progress of every deposit to `address` the federation has seen,
+    /// ordered by outpoint.
+    ///
+    /// Empty deposits mean no guardian has reported a payment to the address
+    /// yet. Even when [`AddressReceiveProgress::mempool_visibility`] is
+    /// [`MempoolVisibility::Complete`], that only means no matching deposit
+    /// was observed in the reported snapshot, never proof that no payment was
+    /// sent: a broadcast transaction may not have reached the guardians'
+    /// mempools yet. Without `Complete` an unmined deposit may be invisible
+    /// to the federation altogether.
+    ///
+    /// Errors if `address` was not handed out by [`Self::receive`].
+    pub async fn address_receive_progress(
+        &self,
+        address: &Address,
+    ) -> Result<AddressReceiveProgress, ReceiveProgressError> {
+        self.address_index(address)
+            .await
+            .ok_or(ReceiveProgressError::UnknownAddress)?;
+
+        Ok(self.deposits_paying(&address.script_pubkey()).await)
+    }
+
+    /// The progress of every deposit to any address of this client, from a
+    /// single federation query, so that a wallet with many addresses does
+    /// not query the guardians once per address.
+    pub async fn all_receive_progress(&self) -> AllReceiveProgress {
+        let pending = self.module_api.pending_outputs().await;
+        let ours = self.address_map().await;
+
+        owned_receive_progress(&pending, &ours, |(account, index)| {
+            self.derive_address(*account, *index)
+        })
+    }
+
+    /// Every deposit the federation currently reports against `script`.
+    async fn deposits_paying(&self, script: &ScriptBuf) -> AddressReceiveProgress {
+        let pending = self.module_api.pending_outputs().await;
+
+        let mut deposits: Vec<(bitcoin::OutPoint, ReceiveProgress)> = pending
+            .outputs
+            .iter()
+            .filter(|output| output.script == *script)
+            .map(|output| {
+                (
+                    output.outpoint,
+                    Self::pending_progress(output, pending.block_count),
+                )
+            })
+            .collect();
+
+        deposits.sort_by_key(|(outpoint, _)| *outpoint);
+
+        AddressReceiveProgress {
+            deposits,
+            mempool_visibility: pending.mempool_visibility,
+        }
+    }
+
+    /// The scripts of every receive address derived so far, by account and
+    /// index.
+    async fn address_map(&self) -> BTreeMap<ScriptBuf, (Account, u64)> {
         self.db
             .begin_transaction_nc()
             .await
-            .find_by_prefix_sorted_descending(&ValidAddressIndexPrefix)
+            .find_by_prefix(&ValidAddressIndexPrefix)
+            .await
+            .map(|entry| (entry.0.0, entry.0.1))
+            .map(|(account, index)| {
+                (
+                    self.derive_address(account, index).script_pubkey(),
+                    (account, index),
+                )
+            })
+            .collect()
+            .await
+    }
+
+    fn pending_progress(output: &PendingOutput, block_count: Option<u64>) -> ReceiveProgress {
+        // Block count votes trail the chain tip by the vote delay, and an output
+        // is only recorded once the consensus block count is past the block that
+        // mined it, so a peg-in is claimable one standard confirmation later than
+        // the vote delay itself.
+        let required = BLOCK_COUNT_VOTE_DELAY + 1;
+
+        match output.height {
+            Some(height) => ReceiveProgress::Confirming {
+                value: output.value,
+                height,
+                // Confirmations count the block that mined the deposit as the
+                // first, matching what a block explorer displays.
+                //
+                // Guardians keep reporting an output for a while after it turns
+                // final, so that progress does not blank out before the claim
+                // begins. Clamp so a progress display cannot run past its own
+                // target during that overlap.
+                confirmations: block_count
+                    .map_or(0, |count| count.saturating_sub(height))
+                    .min(required),
+                required,
+            },
+            None => ReceiveProgress::Mempool {
+                value: output.value,
+            },
+        }
+    }
+
+    /// Returns the highest valid receive address index that the background
+    /// scanner has derived so far, or `None` if it has not derived one yet.
+    /// All accounts share one table, so this reads the tail of the account's
+    /// own key prefix rather than the table's.
+    async fn valid_index(&self, account: Account) -> Option<u64> {
+        self.db
+            .begin_transaction_nc()
+            .await
+            .find_by_prefix_sorted_descending(&ValidAddressIndexAccountPrefix(account))
             .await
             .next()
             .await
-            .map(|entry| entry.0.0)
+            .map(|entry| entry.0.1)
     }
 
     /// Returns the next unused receive address.
@@ -590,10 +862,20 @@ impl WalletClientModule {
     /// returns immediately. Otherwise it blocks, letting the scanner grind
     /// until it finds the next valid index, and returns once one is
     /// available.
-    pub async fn receive(&self) -> Address {
+    ///
+    /// Refuses an account the primary module cannot hold a balance for before
+    /// handing out an address, since a deposit to it could never be claimed.
+    pub async fn receive(&self, account: Account) -> Result<Address, ReceiveError> {
+        if !self
+            .client_ctx
+            .supports_account(AmountUnit::BITCOIN, account)
+        {
+            return Err(ReceiveError::AccountNotSupported);
+        }
+
         loop {
-            if let Some(index) = self.valid_index().await {
-                return self.derive_address(index);
+            if let Some(index) = self.valid_index(account).await {
+                return Ok(self.derive_address(account, index));
             }
 
             sleep(Duration::from_secs(1)).await;
@@ -612,12 +894,14 @@ impl WalletClientModule {
     /// operation; this keeps waiting until one succeeds.
     pub async fn await_receive(
         &self,
+        account: Account,
         position: EventLogId,
     ) -> Result<(FinalReceiveOperationState, EventLogId), AwaitReceiveError> {
         let mut position = position;
 
         loop {
-            let (operation_id, next_position) = self.next_receive_operation(position).await;
+            let (operation_id, next_position) =
+                self.next_receive_operation(account, position).await;
 
             position = next_position;
 
@@ -653,10 +937,18 @@ impl WalletClientModule {
         }
     }
 
-    /// Scan the event log from `position` for the next [`ReceivePaymentEvent`],
-    /// blocking until one is found, and return its operation id together with
-    /// the event log position just past it.
-    async fn next_receive_operation(&self, position: EventLogId) -> (OperationId, EventLogId) {
+    /// Scan the event log from `position` for the next [`ReceivePaymentEvent`]
+    /// crediting `account`, blocking until one is found, and return its
+    /// operation id together with the event log position just past it.
+    ///
+    /// Every account's deposits land in the same log, so a waiter has to skip
+    /// the other accounts' receives rather than report the first one it sees
+    /// as its own.
+    async fn next_receive_operation(
+        &self,
+        account: Account,
+        position: EventLogId,
+    ) -> (OperationId, EventLogId) {
         let mut position = position;
 
         loop {
@@ -671,6 +963,7 @@ impl WalletClientModule {
                 if entry.module_kind() == Some(&KIND)
                     && entry.kind == ReceivePaymentEvent::KIND
                     && let Some(event) = entry.to_event::<ReceivePaymentEvent>()
+                    && event.account == account
                 {
                     return (event.operation_id, position);
                 }
@@ -683,16 +976,19 @@ impl WalletClientModule {
         }
     }
 
-    fn derive_address(&self, index: u64) -> Address {
+    fn derive_address(&self, account: Account, index: u64) -> Address {
         descriptor(
             &self.cfg.bitcoin_pks,
-            &self.derive_tweak(index).public_key().consensus_hash(),
+            &self
+                .derive_tweak(account, index)
+                .public_key()
+                .consensus_hash(),
         )
         .address(self.cfg.network)
     }
 
-    fn derive_tweak(&self, index: u64) -> Keypair {
-        self.root_secret
+    fn derive_tweak(&self, account: Account, index: u64) -> Keypair {
+        self.account_secrets[usize::from(account.index())]
             .child_key(ChildId(index))
             .to_secp_key(secp256k1::SECP256K1)
     }
@@ -704,7 +1000,12 @@ impl WalletClientModule {
     /// yields to the executor between them, so it does not stall the runtime —
     /// important on wasm, which is single-threaded. It stops and returns `None`
     /// once the task group begins shutting down.
-    async fn next_valid_index(&self, start_index: u64, handle: &TaskHandle) -> Option<u64> {
+    async fn next_valid_index(
+        &self,
+        account: Account,
+        start_index: u64,
+        handle: &TaskHandle,
+    ) -> Option<u64> {
         /// Indices to scan per batch before yielding to the executor.
         const SCAN_BATCH: u64 = 256;
 
@@ -714,7 +1015,10 @@ impl WalletClientModule {
 
         while !handle.is_shutting_down() {
             for _ in 0..SCAN_BATCH {
-                if is_potential_receive(&self.derive_address(index).script_pubkey(), &pks_hash) {
+                if is_potential_receive(
+                    &self.derive_address(account, index).script_pubkey(),
+                    &pks_hash,
+                ) {
                     return Some(index);
                 }
 
@@ -734,6 +1038,7 @@ impl WalletClientModule {
     /// remainder is too small to fund the claim transaction's fees.
     async fn receive_output(
         &self,
+        account: Account,
         output_index: u64,
         value: bitcoin::Amount,
         address_index: u64,
@@ -746,9 +1051,9 @@ impl WalletClientModule {
             input: WalletInput::V0(WalletInputV0 {
                 output_index,
                 fee,
-                tweak: self.derive_tweak(address_index).public_key(),
+                tweak: self.derive_tweak(account, address_index).public_key(),
             }),
-            keys: vec![self.derive_tweak(address_index)],
+            keys: vec![self.derive_tweak(account, address_index)],
             amounts: Amounts::new_bitcoin(Amount::from_sats(value.checked_sub(fee)?.to_sat())),
         };
 
@@ -771,12 +1076,15 @@ impl WalletClientModule {
             vec![client_input_sm],
         ));
 
-        let address = self.derive_address(address_index).as_unchecked().clone();
+        let address = self
+            .derive_address(account, address_index)
+            .as_unchecked()
+            .clone();
 
         let meta_address = address.clone();
         let range = self
             .client_ctx
-            .finalize_and_submit_transaction(
+            .finalize_and_submit_transaction_with_events(
                 operation_id,
                 WalletCommonInit::KIND.as_str(),
                 move |change_outpoint_range| {
@@ -788,27 +1096,18 @@ impl WalletClientModule {
                         outpoint,
                     })
                 },
-                TransactionBuilder::new().with_inputs(client_input_bundle),
-            )
-            .await
-            .ok()?;
-
-        let mut dbtx = self.client_ctx.module_db().begin_transaction().await;
-
-        self.client_ctx
-            .log_event(
-                &mut dbtx,
-                ReceivePaymentEvent {
+                TransactionBuilder::new(account).with_inputs(client_input_bundle),
+                vec![self.client_ctx.make_event(ReceivePaymentEvent {
                     operation_id,
                     value,
                     fee,
                     address,
                     outpoint,
-                },
+                    account,
+                })],
             )
-            .await;
-
-        dbtx.commit_tx().await;
+            .await
+            .ok()?;
 
         Some((operation_id, range.txid()))
     }
@@ -818,28 +1117,38 @@ impl WalletClientModule {
         let handle = task_group.make_handle();
 
         task_group.spawn_cancellable_with_span(client_span.clone(), "output-scanner", async move {
-            // Read the stored index with a short-lived transaction, runs the search
-            // with no transaction open, and inserts the result in its own short
-            // transaction. This avoids holding a transaction snapshot across a
-            // long-running CPU-bound search that might outlive RocksDB's retained
-            // write history, causing a SnapshotTooOld error and panic on commit.
-            // See: https://github.com/fedimint/fedimint/issues/9202
-            let address_index_exists = {
-                let mut dbtx = module.db.begin_transaction().await;
-                dbtx.find_by_prefix(&ValidAddressIndexPrefix)
-                    .await
-                    .next()
-                    .await
-                    .is_some()
-            };
+            // Every account is seeded, not just the ones the user has opened:
+            // a restored seed may have been paid into any of them, and an
+            // account whose frontier was never derived would never be scanned
+            // for. Not filtered by what the primary module supports: this runs
+            // from `init`, before the client handle the query needs is set.
+            //
+            // Each account reads its stored index with a short-lived transaction,
+            // runs the search with no transaction open, and inserts the result in
+            // its own short transaction. This avoids holding a transaction snapshot
+            // across a long-running CPU-bound search that might outlive RocksDB's
+            // retained write history, causing a SnapshotTooOld error and panic on
+            // commit. See: https://github.com/fedimint/fedimint/issues/9202
+            for account in Account::ALL {
+                let address_index_exists = {
+                    let mut dbtx = module.db.begin_transaction().await;
+                    dbtx.find_by_prefix(&ValidAddressIndexAccountPrefix(account))
+                        .await
+                        .next()
+                        .await
+                        .is_some()
+                };
 
-            if !address_index_exists {
-                let Some(index) = module.next_valid_index(0, &handle).await else {
+                if address_index_exists {
+                    continue;
+                }
+
+                let Some(index) = module.next_valid_index(account, 0, &handle).await else {
                     return;
                 };
 
                 let mut dbtx = module.db.begin_transaction().await;
-                dbtx.insert_new_entry(&ValidAddressIndexKey(index), &())
+                dbtx.insert_new_entry(&ValidAddressIndexKey(account, index), &())
                     .await;
                 dbtx.commit_tx().await;
             }
@@ -866,59 +1175,89 @@ impl WalletClientModule {
 
         let next_output_index = dbtx.get_value(&NextOutputIndexKey).await.unwrap_or(0);
 
-        let mut valid_indices: Vec<u64> = dbtx
+        // Every account's indices come out of one prefix scan, already tagged
+        // with the account they belong to.
+        let valid_indices: Vec<(Account, u64)> = dbtx
             .find_by_prefix(&ValidAddressIndexPrefix)
             .await
-            .map(|entry| entry.0.0)
+            .map(|entry| (entry.0.0, entry.0.1))
             .collect()
             .await;
 
-        let mut address_map: BTreeMap<ScriptBuf, u64> = valid_indices
+        let mut address_map: BTreeMap<ScriptBuf, (Account, u64)> = valid_indices
             .iter()
-            .map(|&i| (self.derive_address(i).script_pubkey(), i))
+            .map(|&(account, i)| {
+                (
+                    self.derive_address(account, i).script_pubkey(),
+                    (account, i),
+                )
+            })
             .collect();
+
+        // Highest index reached per account, so a match on one account's
+        // frontier extends that account rather than the whole table's.
+        let mut frontier: BTreeMap<Account, u64> = BTreeMap::new();
+
+        for &(account, i) in &valid_indices {
+            frontier
+                .entry(account)
+                .and_modify(|highest| *highest = (*highest).max(i))
+                .or_insert(i);
+        }
 
         let outputs = self
             .module_api
-            .output_info_slice(next_output_index, next_output_index + SLICE_SIZE)
+            .output_info_slice(
+                next_output_index,
+                next_output_index + OUTPUT_INFO_SLICE_SIZE,
+            )
             .await?;
 
         let returned_num = outputs.len();
         let mut matched_num: usize = 0;
 
         for output in &outputs {
-            if let Some(&address_index) = address_map.get(&output.script) {
+            if let Some(&(account, address_index)) = address_map.get(&output.script) {
                 matched_num += 1;
 
                 // Claim before extending the valid index list: the index search
                 // below is CPU-bound and can take longer than a short-lived
                 // client process (e.g. a cli invocation) lives. The claim is
                 // quick and the extension can be retried on the next scan.
-                if !output.spent && !self.process_unspent_output(output, address_index).await? {
+                if !output.spent
+                    && !self
+                        .process_unspent_output(account, output, address_index)
+                        .await?
+                {
                     return Ok(false);
                 }
 
-                let next_address_index = valid_indices
-                    .last()
-                    .copied()
-                    .expect("we have at least one address index");
+                let next_address_index = *frontier
+                    .get(&account)
+                    .expect("every account in the map has a frontier");
 
-                // If we used the highest valid index, add the next valid one
+                // If we used this account's highest valid index, add its next
                 if address_index == next_address_index {
-                    let Some(index) = self.next_valid_index(next_address_index + 1, handle).await
+                    let Some(index) = self
+                        .next_valid_index(account, next_address_index + 1, handle)
+                        .await
                     else {
                         return Ok(false);
                     };
 
                     let mut dbtx = self.db.begin_transaction().await;
 
-                    dbtx.insert_entry(&ValidAddressIndexKey(index), &()).await;
+                    dbtx.insert_entry(&ValidAddressIndexKey(account, index), &())
+                        .await;
 
                     dbtx.commit_tx_result().await?;
 
-                    valid_indices.push(index);
+                    frontier.insert(account, index);
 
-                    address_map.insert(self.derive_address(index).script_pubkey(), index);
+                    address_map.insert(
+                        self.derive_address(account, index).script_pubkey(),
+                        (account, index),
+                    );
                 }
             }
 
@@ -944,6 +1283,7 @@ impl WalletClientModule {
 
     async fn process_unspent_output(
         &self,
+        account: Account,
         output: &OutputInfo,
         address_index: u64,
     ) -> Result<bool, ProcessOutputError> {
@@ -977,6 +1317,7 @@ impl WalletClientModule {
 
         if let Some((operation_id, txid)) = self
             .receive_output(
+                account,
                 output.index,
                 output.value,
                 address_index,
@@ -1023,6 +1364,8 @@ impl WalletClientModule {
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum SendError {
+    #[error("The primary module only holds a balance for the primary account")]
+    AccountNotSupported,
     /// The destination address is not valid on the federation's network.
     #[error("Address is from a different network than the federation")]
     WrongNetwork,
@@ -1058,6 +1401,8 @@ pub enum SendError {
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum ReceiveError {
+    #[error("The primary module only holds a balance for the primary account")]
+    AccountNotSupported,
     /// The federation could not be asked for the current claim fee.
     #[error("The federation returned an error")]
     Federation(#[source] Box<FederationError>),
@@ -1079,6 +1424,48 @@ pub enum AwaitReceiveError {
     /// The deposit was claimed, but the ecash it mints was never issued.
     #[error("The ecash for the claimed deposit could not be issued")]
     Issuance(#[from] TransactionSubmitError),
+}
+
+/// The deposits in `pending` that pay one of `ours`, ordered by outpoint, with
+/// the mempool visibility of the query that reported them.
+fn owned_receive_progress<A>(
+    pending: &PendingOutputs,
+    ours: &BTreeMap<ScriptBuf, A>,
+    address: impl Fn(&A) -> Address,
+) -> AllReceiveProgress {
+    let mut deposits: Vec<_> = pending
+        .outputs
+        .iter()
+        .filter_map(|output| {
+            Some((
+                address(ours.get(&output.script)?),
+                output.outpoint,
+                WalletClientModule::pending_progress(output, pending.block_count),
+            ))
+        })
+        .collect();
+
+    deposits.sort_by_key(|(_, outpoint, _)| *outpoint);
+
+    AllReceiveProgress {
+        deposits,
+        mempool_visibility: pending.mempool_visibility,
+    }
+}
+
+/// A failure to look up the progress of an incoming peg-in.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ReceiveProgressError {
+    /// No guardian reports a deposit at this outpoint to one of our addresses.
+    /// This includes a deposit that was reorged out or evicted since it was
+    /// last seen.
+    #[error("No deposit of ours at this outpoint")]
+    UnknownDeposit,
+
+    /// The address was not handed out by [`WalletClientModule::receive`].
+    #[error("Address was not derived by this client")]
+    UnknownAddress,
 }
 
 /// A failure while scanning the federation's outputs for payments to this
@@ -1156,3 +1543,6 @@ impl IntoDynInstance for WalletClientStateMachines {
         DynState::from_typed(instance_id, self)
     }
 }
+
+#[cfg(test)]
+mod tests;

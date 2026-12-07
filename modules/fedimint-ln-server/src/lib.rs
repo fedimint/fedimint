@@ -52,12 +52,12 @@ use fedimint_ln_common::federation_endpoint_constants::{
     REMOVE_GATEWAY_ENDPOINT, SUPPORTED_MODULE_CONSENSUS_VERSION_ENDPOINT,
 };
 use fedimint_ln_common::{
-    CONTRACT_FUNDED_ONCE_MODULE_CONSENSUS_VERSION, ContractAccount, LightningCommonInit,
-    LightningConsensusItem, LightningGatewayAnnouncement, LightningGatewayRegistration,
-    LightningInput, LightningInputError, LightningModuleTypes, LightningOutput,
-    LightningOutputError, LightningOutputOutcome, LightningOutputOutcomeV0, LightningOutputV0,
-    MODULE_CONSENSUS_VERSION, RemoveGatewayRequest, create_gateway_registration_message,
-    create_gateway_remove_message,
+    BLOCK_COUNT_PEER_COUNT_MODULE_CONSENSUS_VERSION, CONTRACT_FUNDED_ONCE_MODULE_CONSENSUS_VERSION,
+    ContractAccount, LightningCommonInit, LightningConsensusItem, LightningGatewayAnnouncement,
+    LightningGatewayRegistration, LightningInput, LightningInputError, LightningModuleTypes,
+    LightningOutput, LightningOutputError, LightningOutputOutcome, LightningOutputOutcomeV0,
+    LightningOutputV0, MODULE_CONSENSUS_VERSION, RemoveGatewayRequest,
+    create_gateway_registration_message, create_gateway_remove_message,
 };
 use fedimint_logging::LOG_MODULE_LN;
 use fedimint_server_core::bitcoin_rpc::ServerBitcoinRpcMonitor;
@@ -383,7 +383,17 @@ impl ServerModule for Lightning {
             .collect()
             .await;
 
-        if let Ok(block_count_vote) = self.get_block_count() {
+        // We only propose a vote that our peers accept, mirroring the checks in
+        // process_consensus_item. Proposing a redundant vote every second would
+        // keep the atomic broadcast creating units on an idle federation.
+        let our_block_count_vote = dbtx
+            .get_value(&BlockCountVoteKey(self.our_peer_id))
+            .await
+            .unwrap_or(0);
+
+        if let Ok(block_count_vote) = self.get_block_count()
+            && block_count_vote > our_block_count_vote
+        {
             trace!(target: LOG_MODULE_LN, ?block_count_vote, "Proposing block count");
             items.push(LightningConsensusItem::BlockCount(block_count_vote));
         }
@@ -395,10 +405,17 @@ impl ServerModule for Lightning {
         // before we ever propose the item is what keeps that from happening.
         let active_consensus_version = self.consensus_module_consensus_version(dbtx).await;
 
+        let our_consensus_version_vote = dbtx
+            .get_value(&ConsensusVersionVoteKey(self.our_peer_id))
+            .await
+            .unwrap_or(ModuleConsensusVersion::new(2, 0));
+
         if let Some(supported_consensus_version) = *self.peer_supported_consensus_version.borrow()
             // Only vote if the commonly supported version is higher than the
             // currently active one
             && active_consensus_version < supported_consensus_version
+            // and higher than the vote our peers have already recorded for us
+            && our_consensus_version_vote < supported_consensus_version
         {
             items.push(LightningConsensusItem::ModuleConsensusVersion(
                 supported_consensus_version,
@@ -1192,7 +1209,17 @@ impl Lightning {
     }
 
     async fn consensus_block_count(&self, dbtx: &mut DatabaseTransaction<'_>) -> u64 {
-        let peer_count = 3 * (self.cfg.consensus.threshold() / 2) + 1;
+        // Keep the historical median until the federation activates 2.2.
+        let legacy_count = 3 * (self.cfg.consensus.threshold() / 2) + 1;
+        let configured_count = self.num_peers.total();
+        let peer_count = if configured_count == legacy_count
+            || self.consensus_module_consensus_version(dbtx).await
+                >= BLOCK_COUNT_PEER_COUNT_MODULE_CONSENSUS_VERSION
+        {
+            configured_count
+        } else {
+            legacy_count
+        };
 
         let mut counts = dbtx
             .find_by_prefix(&BlockCountVotePrefix)
@@ -1316,7 +1343,7 @@ impl Lightning {
                     break;
                 }
 
-                sleep(next_poll_delay(all_peers_supported_version.is_some())).await;
+                sleep(next_poll_delay!(all_peers_supported_version.is_some())).await;
             }
         });
         receiver

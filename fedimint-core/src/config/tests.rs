@@ -236,6 +236,21 @@ fn load_from_file_reads_valid_json() {
 }
 
 #[test]
+fn dkg_share_debug_is_redacted() {
+    use bls12_381::Scalar;
+
+    use crate::config::{DkgMessageG1, DkgMessageG2};
+
+    let share_g1 = DkgMessageG1::Share(Scalar::from(1u64));
+    let share_g2 = DkgMessageG2::Share(Scalar::from(2u64));
+
+    assert_eq!(format!("{share_g1:?}"), "Share(<redacted>)");
+    assert_eq!(format!("{share_g1:#?}"), "Share(<redacted>)");
+    assert_eq!(format!("{share_g2:?}"), "Share(<redacted>)");
+    assert_eq!(format!("{share_g2:#?}"), "Share(<redacted>)");
+}
+
+#[test]
 fn dkg_message_deserialize_reports_the_whole_decode_chain() {
     use crate::config::DkgMessageG1;
     use crate::encoding::Decodable;

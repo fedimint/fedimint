@@ -5,6 +5,7 @@
 //! This (Rust) module defines common interoperability types
 //! and functionality that are only used on the server side.
 
+pub mod api;
 pub mod bitcoin_rpc;
 pub mod config;
 pub mod dashboard_ui;
@@ -61,10 +62,16 @@ pub trait ServerModule: Debug + Sized {
     /// a response to a processed transaction. Only use consensus items to
     /// establish consensus on a value that is required to verify
     /// transactions, like unix time, block heights and feerates, and model all
-    /// other state changes trough transactions. The intention for this method
-    /// is to always return all available consensus items even if they are
-    /// redundant while process_consensus_item returns an error for the
-    /// redundant proposals.
+    /// other state changes trough transactions.
+    ///
+    /// Only propose an item that process_consensus_item would accept, e.g. a
+    /// vote that differs from the one already recorded for us, and propose it
+    /// again on every call until it has been accepted. Do not propose items
+    /// that are already reflected in the consensus state: a guardian
+    /// creates units at full pace for as long as it has items to propose,
+    /// so redundant proposals keep an idle federation from slowing down.
+    /// process_consensus_item must still reject redundant items
+    /// deterministically, since peers may propose them regardless.
     ///
     /// If you think you actually do require latency critical consensus items or
     /// have trouble designing your module in order to avoid them please contact
@@ -78,9 +85,8 @@ pub trait ServerModule: Debug + Sized {
     /// should return Ok if and only if the consensus item changes
     /// the system state. *Therefore this method should return an error in case
     /// of merely redundant consensus items such that they will be purged from
-    /// the history of the federation.* This enables consensus_proposal to
-    /// return all available consensus item without wasting disk
-    /// space with redundant consensus items.
+    /// the history of the federation.* This keeps redundant consensus items
+    /// proposed by peers from wasting disk space.
     async fn process_consensus_item<'a, 'b>(
         &'a self,
         dbtx: &mut DatabaseTransaction<'b>,

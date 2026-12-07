@@ -36,7 +36,9 @@ use fedimint_client_module::{
 };
 use fedimint_connectors::ConnectorRegistry;
 use fedimint_core::config::FederationId;
-use fedimint_core::core::{Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
+use fedimint_core::core::{
+    Account, Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId,
+};
 use fedimint_core::db::DatabaseTransaction;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::{Amounts, ApiVersion, ModuleInit, MultiApiVersion};
@@ -59,7 +61,7 @@ use fedimint_ln_client::{
 };
 use fedimint_ln_common::config::LightningClientConfig;
 use fedimint_ln_common::contracts::outgoing::OutgoingContractAccount;
-use fedimint_ln_common::contracts::{ContractId, Preimage};
+use fedimint_ln_common::contracts::{ContractId, FundedContract, Preimage};
 use fedimint_ln_common::route_hints::RouteHint;
 use fedimint_ln_common::{
     GatewayRegistrationAuth, KIND, LNV1_INCOMING_HTLC_ADVERTISED_EXPIRY_DELTA,
@@ -78,8 +80,8 @@ use tracing::{debug, error, info, warn};
 
 use self::complete::GatewayCompleteStateMachine;
 use self::pay::{
-    GatewayPayCommon, GatewayPayInvoice, GatewayPayStateMachine, GatewayPayStates,
-    OutgoingPaymentError,
+    GatewayPayCancelContract, GatewayPayCommon, GatewayPayInvoice, GatewayPayStateMachine,
+    GatewayPayStates, OutgoingPaymentError,
 };
 pub use crate::error::{
     GatewayClientV1Error, GatewayPayInvoiceError, HandleDirectSwapError, HandleInterceptedHtlcError,
@@ -645,28 +647,47 @@ impl GatewayClientModule {
             amounts: Amounts::new_bitcoin(amount),
         };
 
-        let tx = TransactionBuilder::new().with_outputs(self.client_ctx.make_client_outputs(
-            ClientOutputBundle::new(vec![output], vec![client_output_sm]),
-        ));
+        let tx = TransactionBuilder::new(Account::Primary).with_outputs(
+            self.client_ctx.make_client_outputs(ClientOutputBundle::new(
+                vec![output],
+                vec![client_output_sm],
+            )),
+        );
         let operation_meta_gen = |_: OutPointRange| GatewayMeta::Receive;
+
+        // The receive policy admits a fresh payment only here, below the replay
+        // checks above: a circuit this gateway already funded must still be
+        // settled, or the gateway is out of pocket for a contract it paid for.
+        // The guard is held across the funding write, so a payment cannot slip
+        // in after disabling has returned.
+        let federation_id = self
+            .client_ctx
+            .get_config()
+            .await
+            .global
+            .calculate_federation_id();
+        let _policy_guard = self
+            .lightning_manager
+            .begin_fresh_receive(federation_id)
+            .await
+            .ok_or(HandleInterceptedHtlcError::ReceiveDisabled { federation_id })?;
+
         self.client_ctx
-            .finalize_and_submit_transaction(operation_id, KIND.as_str(), operation_meta_gen, tx)
-            .await?;
-        debug!(?operation_id, "Submitted transaction for HTLC {htlc:?}");
-        let mut dbtx = self.client_ctx.module_db().begin_transaction().await;
-        self.client_ctx
-            .log_event(
-                &mut dbtx,
-                IncomingPaymentStarted {
+            .finalize_and_submit_transaction_with_events(
+                operation_id,
+                KIND.as_str(),
+                operation_meta_gen,
+                tx,
+                vec![self.client_ctx.make_event(IncomingPaymentStarted {
                     contract_id,
                     payment_hash: htlc.payment_hash,
                     invoice_amount: htlc.incoming_amount_msat,
                     contract_amount: amount,
                     operation_id,
-                },
+                })],
             )
-            .await;
-        dbtx.commit_tx().await;
+            .await?;
+        debug!(?operation_id, "Submitted transaction for HTLC {htlc:?}");
         Ok(operation_id)
     }
 
@@ -735,6 +756,22 @@ impl GatewayClientModule {
             });
         }
 
+        // A swap is how funds from another federation enter this one through
+        // the gateway, so it is admitted only while receives are on, and the
+        // guard holds that admission across the funding transaction below. A
+        // swap already funded resumes above regardless.
+        let federation_id = self
+            .client_ctx
+            .get_config()
+            .await
+            .global
+            .calculate_federation_id();
+        let _policy_guard = self
+            .lightning_manager
+            .begin_fresh_receive(federation_id)
+            .await
+            .ok_or(HandleDirectSwapError::ReceiveDisabled { federation_id })?;
+
         self.client_ctx
             .module_db()
             .autocommit(
@@ -765,7 +802,7 @@ impl GatewayClientModule {
                             output: LightningOutput::V0(client_output.output),
                             amounts: client_output.amounts,
                         };
-                        let tx = TransactionBuilder::new().with_outputs(
+                        let tx = TransactionBuilder::new(Account::Primary).with_outputs(
                             self.client_ctx.make_client_outputs(ClientOutputBundle::new(
                                 vec![output],
                                 vec![client_output_sm],
@@ -894,11 +931,19 @@ impl GatewayClientModule {
 
     /// Pay lightning invoice on behalf of federation user
     ///
+    /// A funded contract whose invoice hash belongs to another operation is
+    /// cancelled without attempting a payment. The hash claim is retained.
+    ///
     /// # Errors
     ///
     /// Fails with [`GatewayPayInvoiceError::MissingInvoiceAmount`] if the
     /// invoice has no amount, [`GatewayPayInvoiceError::PrunedInvoiceRejected`]
     /// if the gateway cannot pay a pruned invoice,
+    /// [`GatewayPayInvoiceError::PaymentHashAlreadyClaimed`] if another
+    /// operation already claimed the invoice's payment hash and this request
+    /// has no matching funded contract to refund,
+    /// [`GatewayPayInvoiceError::ContractLookup`] if the contract cannot be
+    /// fetched for a refund,
     /// [`GatewayPayInvoiceError::Unauthorized`] if a payment of this contract
     /// is already under way and the request does not carry the
     /// authentication it was started with,
@@ -925,6 +970,48 @@ impl GatewayClientModule {
             .verify_pruned_invoice(pay_invoice_payload.payment_data)
             .await
             .map_err(GatewayPayInvoiceError::PrunedInvoiceRejected)?;
+
+        // Only the first operation to claim a payment image may ever pay it out,
+        // across LNv1, LNv2 and all federations; see the LNv2 `send_payment`.
+        // The claim is taken before the operation is created, and a retry of the
+        // same contract finds its own claim.
+        let initial_state = if self
+            .lightning_manager
+            .claim_payment_image(
+                &fedimint_lnv2_common::contracts::PaymentImage::Hash(
+                    payload.payment_data.payment_hash(),
+                ),
+                OperationId(payload.contract_id.to_byte_array()),
+            )
+            .await
+        {
+            GatewayPayStates::PayInvoice(GatewayPayInvoice {
+                pay_invoice_payload: payload.clone(),
+            })
+        } else {
+            let account = self
+                .module_api
+                .fetch_contract(payload.contract_id)
+                .await
+                .map_err(GatewayPayInvoiceError::ContractLookup)?
+                .ok_or(GatewayPayInvoiceError::PaymentHashAlreadyClaimed)?;
+            let FundedContract::Outgoing(contract) = account.contract else {
+                return Err(GatewayPayInvoiceError::PaymentHashAlreadyClaimed);
+            };
+
+            if account.amount == Amount::ZERO
+                || contract.gateway_key != self.redeem_key.public_key()
+                || contract.hash != payload.payment_data.payment_hash()
+            {
+                return Err(GatewayPayInvoiceError::PaymentHashAlreadyClaimed);
+            }
+            GatewayPayStates::CancelContract(Box::new(GatewayPayCancelContract::for_claimed_hash(
+                OutgoingContractAccount {
+                    amount: account.amount,
+                    contract,
+                },
+            )))
+        };
 
         self.client_ctx.module_db()
             .autocommit(
@@ -978,9 +1065,7 @@ impl GatewayClientModule {
                         let state_machines =
                             vec![GatewayClientStateMachines::Pay(GatewayPayStateMachine {
                                 common: GatewayPayCommon { operation_id },
-                                state: GatewayPayStates::PayInvoice(GatewayPayInvoice {
-                                    pay_invoice_payload: payload.clone(),
-                                }),
+                                state: initial_state.clone(),
                             })];
 
                         let dyn_states = state_machines
@@ -991,14 +1076,9 @@ impl GatewayClientModule {
                             match self.client_ctx.add_state_machines_dbtx(dbtx, dyn_states).await {
                                 Ok(()) => {
                                     self.client_ctx
-                                        .add_operation_log_entry_dbtx(
-                                            dbtx,
-                                            operation_id,
-                                            KIND.as_str(),
-                                            GatewayMeta::Pay {
+                                        .add_operation_log_entry_dbtx(dbtx, operation_id, Account::Primary, KIND.as_str(), GatewayMeta::Pay {
                                                 preimage_auth: payload.preimage_auth,
-                                            },
-                                        )
+                                            })
                                         .await;
                                 }
                                 Err(AddStateMachinesError::StateAlreadyExists) => {
@@ -1312,6 +1392,19 @@ pub trait IGatewayClientV1: Debug + Send + Sync {
     /// Retrieves the federation's routing fees from the federation's config.
     async fn get_routing_fees(&self, federation_id: FederationId) -> Option<RoutingFees>;
 
+    /// Admits a fresh incoming payment for the clients of `federation_id` when
+    /// the operator's receive policy allows one, or answers `None` when
+    /// receives are disabled.
+    ///
+    /// The returned guard must be held until the funding operation exists.
+    /// That is what makes disabling atomic: a policy change waits for the
+    /// guards outstanding when it runs, so a payment admitted here always
+    /// funds, and none is admitted once the change has returned.
+    async fn begin_fresh_receive(
+        &self,
+        federation_id: FederationId,
+    ) -> Option<fedimint_gateway_common::PaymentPolicyGuard>;
+
     /// Retrieve a client given a federation ID, used for swapping ecash between
     /// federations.
     async fn get_client(&self, federation_id: &FederationId) -> Option<Spanned<ClientHandleArc>>;
@@ -1383,4 +1476,12 @@ pub trait IGatewayClientV1: Debug + Send + Sync {
         )>,
         GatewayClientV1Error,
     >;
+
+    /// Claims the payment image for `operation_id` in the claim table shared
+    /// with LNv2, returning `false` if another operation already claimed it.
+    async fn claim_payment_image(
+        &self,
+        payment_image: &fedimint_lnv2_common::contracts::PaymentImage,
+        operation_id: OperationId,
+    ) -> bool;
 }

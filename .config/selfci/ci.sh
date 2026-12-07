@@ -52,7 +52,6 @@ case "$SELFCI_JOB_NAME" in
     selfci job wait "cargo"
 
     selfci job start "cargo-crap"
-    selfci job start "cargo-udeps"
     ;;
 
   cargo)
@@ -60,17 +59,14 @@ case "$SELFCI_JOB_NAME" in
     ;;
 
   lint)
+    nix develop --ignore-environment .#lint --command ast-grep test --config sgconfig.yml
     nix develop --ignore-environment .#lint --command ./misc/git-hooks/pre-commit
-    ;;
-
-  cargo-udeps)
-    nix build -L .#nightly.test.workspaceCargoUdeps
     ;;
 
   cargo-crap)
     selfci step start "cargo-crap"
     if ! nix build -L .#ci.crap ; then
-      >&2 echo "cargo-crap: failed - CRAP-score regression above 1000 detected"
+      >&2 echo "cargo-crap: failed - see diagnostics; ceiling configured in .cargo-crap.toml"
       selfci step fail
     fi
     ;;

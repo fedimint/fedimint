@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::bail;
 use assert_matches::assert_matches;
 use bitcoin_hashes::{Hash, sha256};
+use fedimint_api_client::api::ServerError;
 use fedimint_client::transaction::{
     ClientOutput, ClientOutputBundle, ClientOutputSM, TransactionBuilder, TxSubmissionStates,
     TxSubmissionStatesSM,
@@ -11,31 +12,35 @@ use fedimint_client::transaction::{
 use fedimint_client::{Client, ClientHandleArc};
 use fedimint_client_module::error::OperationLookupError;
 use fedimint_client_module::oplog::OperationLogEntry;
-use fedimint_core::core::{IntoDynInstance, OperationId};
+use fedimint_core::core::{Account, IntoDynInstance, OperationId};
 use fedimint_core::module::{AmountUnit, Amounts, CommonModuleInit as _};
 use fedimint_core::util::backoff_util::aggressive_backoff_long;
 use fedimint_core::util::{BoxStream, NextOrPending, retry};
-use fedimint_core::{Amount, sats, secp256k1};
+use fedimint_core::{Amount, apply, async_trait_maybe_send, sats, secp256k1};
 use fedimint_dummy_client::{DummyClientInit, DummyClientModule};
 use fedimint_dummy_server::DummyInit;
 use fedimint_ln_client::api::LnFederationApi;
 use fedimint_ln_client::incoming::IncomingSmError;
+use fedimint_ln_client::pay::{GatewayPayError, PayInvoicePayload};
 use fedimint_ln_client::receive::{
     LightningReceiveError, LightningReceiveStateMachine, LightningReceiveStates,
     LightningReceiveSubmittedOffer,
 };
 use fedimint_ln_client::{
-    ClaimIncomingContractError, GatewaySelectionError, InternalPayState, LightningClientInit,
-    LightningClientModule, LightningClientStateMachines, LightningOperationMeta,
-    LightningOperationMetaVariant, LnPayState, LnReceiveState, LnSubscribeError,
-    MockGatewayConnection, OutgoingLightningPayment, PayBolt11InvoiceError, PayType, PaymentInfo,
-    PaymentInfoError, ReceivingKey, ReclaimLnReceiveError, SpendableAmountError,
-    create_incoming_contract_output,
+    ClaimIncomingContractError, GatewayConnection, GatewaySelectionError, InternalPayState,
+    LightningClientInit, LightningClientModule, LightningClientStateMachines,
+    LightningOperationMeta, LightningOperationMetaVariant, LnPayState, LnReceiveState,
+    LnSubscribeError, MockGatewayConnection, OutgoingLightningPayment, PayBolt11InvoiceError,
+    PayType, PaymentInfo, PaymentInfoError, ReceivingKey, ReclaimLnReceiveError,
+    SpendableAmountError, create_incoming_contract_output,
 };
 use fedimint_ln_common::contracts::incoming::IncomingContractOffer;
 use fedimint_ln_common::contracts::{EncryptedPreimage, PreimageKey};
-use fedimint_ln_common::{LightningCommonInit, LightningOutput, MODULE_CONSENSUS_VERSION};
+use fedimint_ln_common::{
+    LightningCommonInit, LightningGateway, LightningOutput, MODULE_CONSENSUS_VERSION,
+};
 use fedimint_ln_server::LightningInit;
+use fedimint_logging::LOG_TEST;
 use fedimint_testing::Gateway;
 use fedimint_testing::federation::FederationTest;
 use fedimint_testing::fixtures::Fixtures;
@@ -46,6 +51,7 @@ use lightning_invoice::{
 };
 use rand::rngs::OsRng;
 use secp256k1::Keypair;
+use tracing::warn;
 
 pub async fn ln_operation(
     client: &ClientHandleArc,
@@ -85,13 +91,19 @@ fn fixtures() -> Fixtures {
 /// activates — hence the non-degraded fixture.
 #[tokio::test(flavor = "multi_thread")]
 async fn consensus_version_voting_activates() -> anyhow::Result<()> {
-    let fed = fixtures().new_fed_not_degraded().await;
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
     let client = fed.new_client().await;
 
     retry(
         "waiting for lnv1 consensus version activation",
         aggressive_backoff_long(),
         || async {
+            // The guardians only create units while they have items to order, so we
+            // mine for as long as we wait: a block is a block count vote, hence every
+            // peer produces an item and the votes we wait on get ordered.
+            fixtures.bitcoin().mine_blocks(1).await;
+
             let active_version = client
                 .get_first_module::<LightningClientModule>()?
                 .api
@@ -268,7 +280,7 @@ async fn cannot_pay_same_internal_invoice_twice() -> anyhow::Result<()> {
 
     // Pay the invoice again and verify that it does not deduct the balance, but it
     // does return the preimage
-    let prev_balance = client2.get_balance_for_btc().await?;
+    let prev_balance = client2.get_balance_for_btc(Account::Primary).await?;
     let OutgoingLightningPayment {
         payment_type,
         contract_id: _,
@@ -287,7 +299,7 @@ async fn cannot_pay_same_internal_invoice_twice() -> anyhow::Result<()> {
         _ => panic!("Expected internal payment!"),
     }
 
-    let same_balance = client2.get_balance_for_btc().await?;
+    let same_balance = client2.get_balance_for_btc(Account::Primary).await?;
     assert_eq!(prev_balance, same_balance);
 
     Ok(())
@@ -385,7 +397,7 @@ async fn cannot_pay_same_external_invoice_twice() -> anyhow::Result<()> {
         _ => panic!("Expected lightning payment!"),
     }
 
-    let prev_balance = client.get_balance_for_btc().await?;
+    let prev_balance = client.get_balance_for_btc(Account::Primary).await?;
 
     // Pay the invoice again and verify that it does not deduct the balance, but it
     // does return the preimage
@@ -409,11 +421,95 @@ async fn cannot_pay_same_external_invoice_twice() -> anyhow::Result<()> {
         _ => panic!("Expected lightning payment!"),
     }
 
-    let same_balance = client.get_balance_for_btc().await?;
+    let same_balance = client.get_balance_for_btc(Account::Primary).await?;
     assert_eq!(prev_balance, same_balance);
 
     drop(gw);
 
+    Ok(())
+}
+
+/// A gateway that claims to have paid every invoice, answering with a preimage
+/// that does not hash to the invoice's payment hash.
+#[derive(Debug)]
+struct WrongPreimageGatewayConnection;
+
+#[apply(async_trait_maybe_send!)]
+impl GatewayConnection for WrongPreimageGatewayConnection {
+    async fn verify_gateway_availability(
+        &self,
+        _gateway: &LightningGateway,
+    ) -> Result<(), ServerError> {
+        Ok(())
+    }
+
+    async fn pay_invoice(
+        &self,
+        _gateway: LightningGateway,
+        _payload: PayInvoicePayload,
+    ) -> Result<String, GatewayPayError> {
+        Ok("00".repeat(32))
+    }
+}
+
+/// The client only believes a gateway paid an invoice if the preimage it
+/// returns hashes to the invoice's payment hash. Otherwise the payment stays
+/// funded and the client refunds itself once the contract times out.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_preimage_not_matching_invoice_is_refunded() -> anyhow::Result<()> {
+    if Fixtures::is_real_test() {
+        warn!(
+            target: LOG_TEST,
+            "Skipping test as mining so many blocks is too slow in real bitcoind setup"
+        );
+        return Ok(());
+    }
+
+    let fixtures = Fixtures::new_primary(DummyClientInit, DummyInit).with_module(
+        LightningClientInit {
+            gateway_conn: Some(Arc::new(WrongPreimageGatewayConnection)),
+        },
+        LightningInit,
+    );
+    let fed = fixtures.new_fed_degraded().await;
+    let gw = gateway(&fixtures, &fed).await;
+    let client = fed.new_client().await;
+    client
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(1000), AmountUnit::BITCOIN)
+        .await;
+
+    let invoice = FakeLightningTest::new().invoice(Amount::from_sats(100), None)?;
+    let OutgoingLightningPayment {
+        payment_type,
+        contract_id: _,
+        fee: _,
+    } = pay_invoice(&client, invoice, Some(gw.http_gateway_id().await)).await?;
+    let PayType::Lightning(operation_id) = payment_type else {
+        panic!("Expected lightning payment!");
+    };
+    let mut sub = client
+        .get_first_module::<LightningClientModule>()?
+        .subscribe_ln_pay(operation_id)
+        .await?
+        .into_stream();
+
+    assert_eq!(sub.ok().await?, LnPayState::Created);
+    let LnPayState::Funded { block_height } = sub.ok().await? else {
+        panic!("Expected the outgoing contract to be funded");
+    };
+
+    let blocks_to_timelock =
+        u64::from(block_height).saturating_sub(fixtures.bitcoin().get_block_count().await);
+    fixtures
+        .bitcoin()
+        .mine_blocks(blocks_to_timelock + 12)
+        .await;
+
+    assert_matches!(sub.ok().await?, LnPayState::WaitingForRefund { .. });
+    assert_matches!(sub.ok().await?, LnPayState::Refunded { .. });
+
+    drop(gw);
     Ok(())
 }
 
@@ -584,7 +680,10 @@ async fn can_receive_for_other_user() -> anyhow::Result<()> {
         .into_stream();
     assert_eq!(sub3.ok().await?, LnReceiveState::AwaitingFunds);
     assert_eq!(sub3.ok().await?, LnReceiveState::Claimed);
-    assert_eq!(new_client.get_balance_for_btc().await?, sats(250));
+    assert_eq!(
+        new_client.get_balance_for_btc(Account::Primary).await?,
+        sats(250)
+    );
 
     // TEST internal payment when there is a registered gateway
     let gw = gateway(&fixtures, &fed).await;
@@ -643,7 +742,10 @@ async fn can_receive_for_other_user() -> anyhow::Result<()> {
         .into_stream();
     assert_eq!(sub3.ok().await?, LnReceiveState::AwaitingFunds);
     assert_eq!(sub3.ok().await?, LnReceiveState::Claimed);
-    assert_eq!(new_client.get_balance_for_btc().await?, sats(250));
+    assert_eq!(
+        new_client.get_balance_for_btc(Account::Primary).await?,
+        sats(250)
+    );
 
     Ok(())
 }
@@ -721,7 +823,10 @@ async fn can_receive_for_other_user_tweaked() -> anyhow::Result<()> {
         assert_eq!(sub3.ok().await?, LnReceiveState::AwaitingFunds);
         assert_eq!(sub3.ok().await?, LnReceiveState::Claimed);
     }
-    assert_eq!(new_client.get_balance_for_btc().await?, sats(250));
+    assert_eq!(
+        new_client.get_balance_for_btc(Account::Primary).await?,
+        sats(250)
+    );
 
     Ok(())
 }
@@ -762,6 +867,52 @@ async fn rejects_wrong_network_invoice() -> anyhow::Result<()> {
             expected: Currency::Regtest,
             found: Currency::Signet
         }
+    );
+
+    Ok(())
+}
+
+/// The payee controls the invoice's `min_final_cltv_expiry_delta`, which is
+/// added to the contract's refund timelock. Like LNv2, the client refuses a
+/// total timelock delta above 1440 blocks before funding, so a payee cannot
+/// push the payer's refund out indefinitely or overflow the timelock.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_invoice_with_excessive_min_final_cltv() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_degraded().await;
+    let gw = gateway(&fixtures, &fed).await;
+    let client = fed.new_client().await;
+    client
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(1000), AmountUnit::BITCOIN)
+        .await;
+
+    let ctx = secp256k1::Secp256k1::new();
+    let kp = Keypair::new(&ctx, &mut OsRng);
+    let invoice = InvoiceBuilder::new(Currency::Regtest)
+        .description(String::new())
+        .payment_hash(sha256::Hash::hash(&[0; 32]))
+        .current_timestamp()
+        .min_final_cltv_expiry_delta(942)
+        .payment_secret(PaymentSecret([0; 32]))
+        .amount_milli_satoshis(100_000)
+        .build_signed(|m| ctx.sign_ecdsa_recoverable(m, &secp256k1::SecretKey::from_keypair(&kp)))
+        .expect("Failed to build invoice");
+
+    let error = pay_invoice(&client, invoice, Some(gw.http_gateway_id().await))
+        .await
+        .expect_err("Payment of an invoice with an excessive CLTV delta should fail");
+    assert_matches!(
+        error.downcast::<PayBolt11InvoiceError>()?,
+        // 942 blocks plus the client's own 499 is one past the limit
+        PayBolt11InvoiceError::TimelockDeltaTooLarge {
+            found: 1441,
+            max: 1440
+        }
+    );
+    assert_eq!(
+        client.get_balance_for_btc(Account::Primary).await?,
+        sats(1000)
     );
 
     Ok(())
@@ -880,7 +1031,7 @@ async fn returns_completed_payment_for_expired_invoice_already_paid() -> anyhow:
     // returned — not an "Invoice has expired" error, which would mask the
     // successful payment and push the caller toward paying again through a
     // fresh invoice.
-    let prev_balance = client2.get_balance_for_btc().await?;
+    let prev_balance = client2.get_balance_for_btc(Account::Primary).await?;
     let OutgoingLightningPayment {
         payment_type,
         contract_id: _,
@@ -891,7 +1042,7 @@ async fn returns_completed_payment_for_expired_invoice_already_paid() -> anyhow:
         first_payment_type.operation_id(),
         "the completed payment is returned; no new attempt is started"
     );
-    let same_balance = client2.get_balance_for_btc().await?;
+    let same_balance = client2.get_balance_for_btc(Account::Primary).await?;
     assert_eq!(prev_balance, same_balance);
 
     Ok(())
@@ -946,7 +1097,7 @@ async fn can_reclaim_receive_funded_after_invoice_expiry() -> anyhow::Result<()>
         expiry_time: Some(1),
     });
     let sm_invoice = invoice.clone();
-    let transaction_builder = TransactionBuilder::new().with_outputs(
+    let transaction_builder = TransactionBuilder::new(Account::Primary).with_outputs(
         ClientOutputBundle::new(
             vec![ClientOutput {
                 output: offer_output,
@@ -1009,7 +1160,7 @@ async fn can_reclaim_receive_funded_after_invoice_expiry() -> anyhow::Result<()>
         create_incoming_contract_output(&ln_module.api, payment_hash, amount, &gateway_redeem_key)
             .await?;
     let funding_operation_id = OperationId::new_random();
-    let funding_tx = TransactionBuilder::new().with_outputs(
+    let funding_tx = TransactionBuilder::new(Account::Primary).with_outputs(
         ClientOutputBundle::new_no_sm(vec![ClientOutput {
             output: LightningOutput::V0(incoming_output),
             amounts: Amounts::new_bitcoin(funded_amount),
@@ -1045,7 +1196,7 @@ async fn can_reclaim_receive_funded_after_invoice_expiry() -> anyhow::Result<()>
         }
     }
 
-    assert_eq!(client1.get_balance_for_btc().await?, amount);
+    assert_eq!(client1.get_balance_for_btc(Account::Primary).await?, amount);
 
     Ok(())
 }
@@ -1089,7 +1240,7 @@ async fn funder_refuses_to_fund_an_already_funded_payment_hash() -> anyhow::Resu
                 operation_id,
                 "",
                 |_| (),
-                TransactionBuilder::new().with_outputs(
+                TransactionBuilder::new(Account::Primary).with_outputs(
                     ClientOutputBundle::new_no_sm(vec![ClientOutput {
                         output: offer_output,
                         amounts: Amounts::ZERO,
@@ -1120,7 +1271,7 @@ async fn funder_refuses_to_fund_an_already_funded_payment_hash() -> anyhow::Resu
             operation_id,
             LightningCommonInit::KIND.as_str(),
             |_| (),
-            TransactionBuilder::new().with_outputs(
+            TransactionBuilder::new(Account::Primary).with_outputs(
                 ClientOutputBundle::new_no_sm(vec![ClientOutput {
                     output: LightningOutput::V0(incoming_output),
                     amounts: Amounts::new_bitcoin(funded_amount),
@@ -1178,7 +1329,7 @@ async fn server_rejects_duplicate_offer() -> anyhow::Result<()> {
         encrypted_preimage: encrypted_preimage_1.clone(),
         expiry_time: None,
     });
-    let transaction_builder_1 = TransactionBuilder::new().with_outputs(
+    let transaction_builder_1 = TransactionBuilder::new(Account::Primary).with_outputs(
         ClientOutputBundle::new_no_sm(vec![ClientOutput {
             output: offer_output_1,
             amounts: Amounts::ZERO,
@@ -1194,7 +1345,7 @@ async fn server_rejects_duplicate_offer() -> anyhow::Result<()> {
         encrypted_preimage: encrypted_preimage_2.clone(),
         expiry_time: None,
     });
-    let transaction_builder_2 = TransactionBuilder::new().with_outputs(
+    let transaction_builder_2 = TransactionBuilder::new(Account::Primary).with_outputs(
         ClientOutputBundle::new_no_sm(vec![ClientOutput {
             output: offer_output_2,
             amounts: Amounts::ZERO,
@@ -1395,6 +1546,57 @@ async fn payment_info_names_its_refusals() -> anyhow::Result<()> {
             .await,
         Err(PaymentInfoError::AmountInInvoiceAndCommandLine)
     );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_availability_reports_the_offline_peer() -> anyhow::Result<()> {
+    use fedimint_core::PeerId;
+
+    let fixtures = fixtures();
+    // Peers 0, 1 and 2 run, peer 3 never starts
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let offline = PeerId::from(3);
+
+    // Tests use 10-second observation slots and 10-second persistence ticks, but
+    // positive weekly coverage still needs over 30 seconds of observed activity.
+    // Poll only the online guardians while waiting: each merged query also waits
+    // for the offline peer and can return reports sampled before persistence.
+    retry(
+        "availability reports from online guardians",
+        std::iter::repeat_n(Duration::from_millis(200), 450),
+        || async {
+            for peer in fed.online_peer_ids() {
+                let report = client.api().peer_availability(peer).await?;
+                if report
+                    .windows
+                    .first()
+                    .is_none_or(|week| week.coverage_bps == 0 || week.peers.len() < 4)
+                {
+                    bail!("guardian {peer} has no usable weekly report yet: {report:?}");
+                }
+            }
+            Ok(())
+        },
+    )
+    .await?;
+
+    // Exercise the real merged API, including its handling of the offline peer.
+    let merged = client.peer_availability().await;
+    let week = &merged.windows[0];
+    assert_eq!(week.len(), 4, "{merged:?}");
+    assert_eq!(week[&offline], 0, "{merged:?}");
+    assert!(!merged.last_seen_secs.contains_key(&offline), "{merged:?}");
+    for peer in fed.online_peer_ids() {
+        assert!(9_000 <= week[&peer], "{merged:?}");
+        assert!(merged.last_seen_secs.contains_key(&peer), "{merged:?}");
+
+        // Each online guardian sees the offline one as down too
+        let report = client.api().peer_availability(peer).await?;
+        assert_eq!(report.windows[0].peers[&offline], 0, "{peer}: {report:?}");
+    }
 
     Ok(())
 }

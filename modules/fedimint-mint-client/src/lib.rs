@@ -61,8 +61,8 @@ use fedimint_client_module::module::init::{
 };
 use fedimint_client_module::module::recovery::RecoveryProgress;
 use fedimint_client_module::module::{
-    ClientContext, ClientModule, IClientModule, OutPointRange, PrimaryModulePriority,
-    PrimaryModuleSupport,
+    AccountSupport, ClientContext, ClientModule, IClientModule, OutPointRange,
+    PrimaryModulePriority, PrimaryModuleSupport,
 };
 use fedimint_client_module::oplog::{OperationLogEntry, UpdateStreamOrOutcome};
 use fedimint_client_module::sm::{Context, DynState, ModuleNotifier, State, StateTransition};
@@ -73,7 +73,9 @@ use fedimint_client_module::transaction::{
 use fedimint_client_module::{DynGlobalClientContext, sm_enum_variant_translation};
 use fedimint_core::base32::{FEDIMINT_PREFIX, encode_prefixed};
 use fedimint_core::config::{FederationId, FederationIdPrefix};
-use fedimint_core::core::{Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
+use fedimint_core::core::{
+    Account, Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId,
+};
 use fedimint_core::db::{
     AutocommitError, Database, DatabaseTransaction, DatabaseVersion,
     IDatabaseTransactionOpsCoreTyped,
@@ -96,6 +98,7 @@ use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_logging::LOG_CLIENT_MODULE_MINT;
 pub use fedimint_mint_common as common;
 use fedimint_mint_common::config::{FeeConsensus, MintClientConfig};
+use fedimint_mint_common::endpoint_constants::RECOVERY_SLICE_SIZE;
 pub use fedimint_mint_common::*;
 use futures::future::try_join_all;
 use futures::{StreamExt, TryStreamExt as _, pin_mut};
@@ -589,7 +592,6 @@ pub enum MintOperationMetaVariant {
 #[derive(Debug, Clone)]
 pub struct MintClientInit;
 
-const SLICE_SIZE: u64 = 10000;
 const PARALLEL_HASH_REQUESTS: usize = 10;
 const PARALLEL_SLICE_REQUESTS: usize = 10;
 
@@ -626,11 +628,11 @@ impl MintClientInit {
         let peer_selector = PeerSelector::new(args.api().all_peers().clone());
 
         let mut recovery_stream = futures::stream::iter(
-            (state.next_index..state.total_items).step_by(SLICE_SIZE as usize),
+            (state.next_index..state.total_items).step_by(RECOVERY_SLICE_SIZE as usize),
         )
         .map(move |start| {
             let api = args.module_api().clone();
-            let end = std::cmp::min(start + SLICE_SIZE, state.total_items);
+            let end = std::cmp::min(start + RECOVERY_SLICE_SIZE, state.total_items);
 
             async move { (start, end, api.fetch_recovery_slice_hash(start, end).await) }
         })
@@ -1077,7 +1079,11 @@ impl ClientModule for MintClientModule {
     }
 
     fn supports_being_primary(&self) -> PrimaryModuleSupport {
-        PrimaryModuleSupport::selected(PrimaryModulePriority::HIGH, [AmountUnit::BITCOIN])
+        PrimaryModuleSupport::selected(
+            PrimaryModulePriority::HIGH,
+            [AmountUnit::BITCOIN],
+            AccountSupport::PrimaryOnly,
+        )
     }
 
     async fn create_final_inputs_and_outputs(
@@ -1087,6 +1093,7 @@ impl ClientModule for MintClientModule {
         unit: AmountUnit,
         mut input_amount: Amount,
         mut output_amount: Amount,
+        _account: Account,
     ) -> Result<
         (
             ClientInputBundle<MintInput, MintClientStateMachines>,
@@ -1155,10 +1162,16 @@ impl ClientModule for MintClientModule {
             .map_err(ClientModuleError::other)
     }
 
-    async fn get_balance(&self, dbtx: &mut DatabaseTransaction<'_>, unit: AmountUnit) -> Amount {
+    async fn get_balance(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        unit: AmountUnit,
+        _account: Account,
+    ) -> Amount {
         if unit != AmountUnit::BITCOIN {
             return Amount::ZERO;
         }
+
         self.get_note_counts_by_denomination(dbtx)
             .await
             .total_amount()
@@ -1166,7 +1179,8 @@ impl ClientModule for MintClientModule {
 
     async fn get_balances(&self, dbtx: &mut DatabaseTransaction<'_>) -> Amounts {
         Amounts::new_bitcoin(
-            <Self as ClientModule>::get_balance(self, dbtx, AmountUnit::BITCOIN).await,
+            <Self as ClientModule>::get_balance(self, dbtx, AmountUnit::BITCOIN, Account::Primary)
+                .await,
         )
     }
 
@@ -2020,6 +2034,7 @@ impl MintClientModule {
                     output_amount: Amounts::ZERO,
                     input_fee: Amounts::new_bitcoin(input_fee),
                     output_fee: Amounts::ZERO,
+                    account: Account::Primary,
                 },
             )
             .await
@@ -2081,6 +2096,7 @@ impl MintClientModule {
                     output_amount: Amounts::new_bitcoin(output_amount),
                     input_fee: Amounts::ZERO,
                     output_fee: Amounts::new_bitcoin(output_fee),
+                    account: Account::Primary,
                 },
             )
             .await
@@ -2138,7 +2154,7 @@ impl MintClientModule {
         let amount = notes.total_amount();
         let mint_inputs = self.create_input_from_notes(notes)?;
 
-        let tx = TransactionBuilder::new().with_inputs(
+        let tx = TransactionBuilder::new(Account::Primary).with_inputs(
             self.client_ctx
                 .make_dyn(create_bundle_for_inputs(mint_inputs, operation_id)),
         );
@@ -2159,11 +2175,18 @@ impl MintClientModule {
         };
 
         self.client_ctx
-            .finalize_and_submit_transaction(
+            .finalize_and_submit_transaction_with_events(
                 operation_id,
                 MintCommonInit::KIND.as_str(),
                 operation_meta_gen,
                 tx,
+                vec![
+                    self.client_ctx.make_event(OOBNotesReissued { amount }),
+                    self.client_ctx.make_event(ReceivePaymentEvent {
+                        operation_id,
+                        amount,
+                    }),
+                ],
             )
             .await
             .map_err(|error| match error {
@@ -2172,24 +2195,6 @@ impl MintClientModule {
                 }
                 error => ReissueExternalNotesError::Transaction(error),
             })?;
-
-        let mut dbtx = self.client_ctx.module_db().begin_transaction().await;
-
-        self.client_ctx
-            .log_event(&mut dbtx, OOBNotesReissued { amount })
-            .await;
-
-        self.client_ctx
-            .log_event(
-                &mut dbtx,
-                ReceivePaymentEvent {
-                    operation_id,
-                    amount,
-                },
-            )
-            .await;
-
-        dbtx.commit_tx().await;
 
         Ok(operation_id)
     }
@@ -2361,6 +2366,7 @@ impl MintClientModule {
                             .add_operation_log_entry_dbtx(
                                 dbtx,
                                 operation_id,
+                                Account::Primary,
                                 MintCommonInit::KIND.as_str(),
                                 MintOperationMeta {
                                     variant: MintOperationMetaVariant::SpendOOB {
@@ -2546,7 +2552,7 @@ impl MintClientModule {
                     amount,
                     extra_meta: em_clone.clone(),
                 },
-                TransactionBuilder::new().with_outputs(outputs),
+                TransactionBuilder::new(Account::Primary).with_outputs(outputs),
             )
             .await?;
 
@@ -2603,6 +2609,7 @@ impl MintClientModule {
             .add_operation_log_entry_dbtx(
                 dbtx,
                 operation_id,
+                Account::Primary,
                 MintCommonInit::KIND.as_str(),
                 MintOperationMeta {
                     variant: MintOperationMetaVariant::SpendOOB {

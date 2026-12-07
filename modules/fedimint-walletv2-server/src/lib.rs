@@ -11,7 +11,11 @@
 #![allow(clippy::too_many_lines)]
 
 pub mod db;
+pub mod envs;
 mod metrics;
+mod pending;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +36,7 @@ use db::{
     SignaturesKey, SignaturesPrefix, SignaturesTxidPrefix, SpentOutputKey, SpentOutputPrefix,
     TxInfoIndexKey, TxInfoIndexPrefix,
 };
+use envs::FM_WALLETV2_DISABLE_MEMPOOL_SCAN_ENV;
 use fedimint_core::config::{
     ServerModuleConfig, ServerModuleConsensusConfig, TypedServerModuleConfig,
     TypedServerModuleConsensusConfig,
@@ -57,6 +62,7 @@ use fedimint_core::{
     InPoint, NumPeersExt, OutPoint, PeerId, apply, async_trait_maybe_send, push_db_pair_items, util,
 };
 use fedimint_logging::LOG_MODULE_WALLETV2;
+use fedimint_server_core::api::validate_page_range;
 use fedimint_server_core::bitcoin_rpc::ServerBitcoinRpcMonitor;
 use fedimint_server_core::config::{PeerHandleOps, PeerHandleOpsExt};
 use fedimint_server_core::migration::ServerModuleDbMigrationFn;
@@ -69,12 +75,16 @@ use fedimint_walletv2_common::config::{
 };
 use fedimint_walletv2_common::endpoint_constants::{
     CONSENSUS_BLOCK_COUNT_ENDPOINT, CONSENSUS_FEERATE_ENDPOINT, FEDERATION_WALLET_ENDPOINT,
-    OUTPUT_INFO_SLICE_ENDPOINT, PENDING_TRANSACTION_CHAIN_ENDPOINT, RECEIVE_FEE_ENDPOINT,
-    SEND_FEE_ENDPOINT, TRANSACTION_CHAIN_ENDPOINT, TRANSACTION_ID_ENDPOINT,
+    OUTPUT_INFO_SLICE_ENDPOINT, OUTPUT_INFO_SLICE_SIZE, PENDING_OUTPUTS_ENDPOINT,
+    PENDING_TRANSACTION_CHAIN_ENDPOINT, RECEIVE_FEE_ENDPOINT, SEND_FEE_ENDPOINT,
+    TRANSACTION_CHAIN_ENDPOINT, TRANSACTION_ID_ENDPOINT,
 };
+/// Re-exported for existing callers; the constants live in the common crate so
+/// that the client can render peg-in confirmation progress against them.
+pub use fedimint_walletv2_common::{BLOCK_COUNT_VOTE_DELAY, CONFIRMATION_FINALITY_DELAY};
 use fedimint_walletv2_common::{
-    FederationWallet, MODULE_CONSENSUS_VERSION, TxInfo, WalletInputError, WalletOutputError,
-    descriptor, is_potential_receive, tweak_public_key,
+    FederationWallet, MODULE_CONSENSUS_VERSION, PendingOutputs, TxInfo, WalletInputError,
+    WalletOutputError, descriptor, is_potential_receive, tweak_public_key,
 };
 use futures::StreamExt;
 use miniscript::descriptor::Wsh;
@@ -83,6 +93,7 @@ use secp256k1::ecdsa::Signature;
 use secp256k1::{PublicKey, Scalar, SecretKey};
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
+use tokio::sync::watch;
 use tracing::{debug, info};
 
 use crate::db::{
@@ -93,11 +104,6 @@ use crate::metrics::{
     WALLET_BLOCK_COUNT, WALLET_INOUT_FEES_SATS, WALLET_INOUT_SATS, WALLET_PEGIN_FEES_SATS,
     WALLET_PEGIN_SATS, WALLET_PEGOUT_FEES_SATS, WALLET_PEGOUT_SATS,
 };
-
-/// Number of confirmations required for a transaction to be considered as
-/// final by the federation. The block that mines the transaction does
-/// not count towards the number of confirmations.
-pub const CONFIRMATION_FINALITY_DELAY: u64 = 6;
 
 /// Maximum number of blocks the consensus block count can advance in a single
 /// consensus item to limit the work done in one `process_consensus_item` step.
@@ -110,6 +116,20 @@ const TEST_MAX_BLOCK_COUNT_INCREMENT: u64 = 100;
 /// Minimum fee rate vote of 1 sat/vB to ensure we never propose a fee rate
 /// below what Bitcoin Core will relay.
 const MIN_FEERATE_VOTE_SATS_PER_KVB: u64 = 1000;
+
+/// The fee rate item to propose given the vote our peers recorded for us, if
+/// any, and our current vote, where `None` retracts it. We only propose a vote
+/// that `process_consensus_item` accepts, i.e. one that differs from the
+/// recorded one, since proposing a redundant vote every second would keep the
+/// atomic broadcast creating units on an idle federation.
+// The recorded vote is itself optional, since a retraction is recorded too.
+#[allow(clippy::option_option)]
+fn feerate_proposal(
+    recorded_vote: Option<Option<u64>>,
+    vote: Option<u64>,
+) -> Option<WalletConsensusItem> {
+    (recorded_vote != Some(vote)).then_some(WalletConsensusItem::Feerate(vote))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Encodable, Decodable)]
 pub struct FederationTx {
@@ -282,10 +302,18 @@ impl ServerModuleInit for WalletInit {
     }
 
     fn get_documented_env_vars(&self) -> Vec<EnvVarDoc> {
-        vec![EnvVarDoc {
-            name: FM_ENABLE_MODULE_WALLETV2_ENV,
-            description: "Set to 0/false to disable the WalletV2 module. Enabled by default.",
-        }]
+        vec![
+            EnvVarDoc {
+                name: FM_ENABLE_MODULE_WALLETV2_ENV,
+                description: "Set to 0/false to disable the WalletV2 module. Enabled by default.",
+            },
+            EnvVarDoc {
+                name: FM_WALLETV2_DISABLE_MEMPOOL_SCAN_ENV,
+                description: "Set to 1/true to stop scanning the mempool for pending receives. \
+                              Peg-in progress is then only reported once a deposit is mined, as \
+                              it already is on an esplora backend. Enabled by default.",
+            },
+        ]
     }
 
     async fn init(&self, args: &ServerModuleInitArgs<Self>) -> anyhow::Result<Self::Module> {
@@ -305,6 +333,7 @@ impl ServerModuleInit for WalletInit {
 
         Ok(Wallet::new(
             args.cfg().to_typed()?,
+            args.our_peer_id(),
             args.db(),
             args.task_group(),
             args.server_bitcoin_rpc_monitor(),
@@ -443,13 +472,11 @@ impl ServerModule for Wallet {
         if let Some(status) = self.btc_rpc.status() {
             assert_eq!(status.network, self.cfg.consensus.network);
 
-            let block_count_vote = status
-                .block_count
-                .saturating_sub(CONFIRMATION_FINALITY_DELAY);
+            let block_count_vote = status.block_count.saturating_sub(BLOCK_COUNT_VOTE_DELAY);
 
             let consensus_block_count = self.consensus_block_count(dbtx).await;
 
-            let max_block_count_increment = if is_running_in_test_env() {
+            let max_block_count_increment = if is_running_in_test_env!() {
                 TEST_MAX_BLOCK_COUNT_INCREMENT
             } else {
                 MAX_BLOCK_COUNT_INCREMENT
@@ -462,7 +489,12 @@ impl ServerModule for Wallet {
 
             WALLET_BLOCK_COUNT.set(i64::try_from(block_count_vote).unwrap_or(i64::MAX));
 
-            items.push(WalletConsensusItem::BlockCount(block_count_vote));
+            // We only propose a vote that our peers accept, mirroring the checks in
+            // process_consensus_item. Proposing a redundant vote every second would
+            // keep the atomic broadcast creating units on an idle federation.
+            if block_count_vote > self.our_block_count_vote(dbtx).await {
+                items.push(WalletConsensusItem::BlockCount(block_count_vote));
+            }
 
             // `None` retracts our vote while the backend cannot estimate
             // fees yet, e.g. while it is still syncing.
@@ -470,10 +502,13 @@ impl ServerModule for Wallet {
                 .fee_rate
                 .map(|fee_rate| fee_rate.sats_per_kvb.max(MIN_FEERATE_VOTE_SATS_PER_KVB));
 
-            items.push(WalletConsensusItem::Feerate(feerate_vote));
+            items.extend(feerate_proposal(
+                self.our_feerate_vote(dbtx).await,
+                feerate_vote,
+            ));
         } else {
             // Bitcoin backend not connected, retract fee rate vote
-            items.push(WalletConsensusItem::Feerate(None));
+            items.extend(feerate_proposal(self.our_feerate_vote(dbtx).await, None));
         }
 
         items
@@ -883,6 +918,7 @@ impl ServerModule for Wallet {
                 OUTPUT_INFO_SLICE_ENDPOINT,
                 ApiVersion::new(0, 0),
                 async |module: &Wallet, context, params: (u64, u64)| -> Vec<OutputInfo> {
+                    validate_page_range(params, OUTPUT_INFO_SLICE_SIZE)?;
                     let db = context.db();
                     let mut dbtx = db.begin_transaction_nc().await;
                     Ok(module.get_outputs(&mut dbtx, params.0, params.1).await)
@@ -906,11 +942,21 @@ impl ServerModule for Wallet {
                     Ok(module.tx_chain(&mut dbtx).await)
                 }
             },
+            public_api_endpoint! {
+                PENDING_OUTPUTS_ENDPOINT,
+                ApiVersion::new(0, 2),
+                async |module: &Wallet, _context, _params: ()| -> PendingOutputs {
+                    // Deliberately reads local, non-consensus state rather than
+                    // the database. Clients must not request this via threshold
+                    // consensus; see the client side api for details.
+                    Ok(module.pending_outputs.borrow().clone())
+                }
+            },
         ]
     }
 
     fn supported_api_versions(&self) -> MultiApiVersion {
-        MultiApiVersion::try_from_iter([ApiVersion::new(0, 1)])
+        MultiApiVersion::try_from_iter([ApiVersion::new(0, 2)])
             .expect("walletv2 declares one API version per major version")
     }
 }
@@ -918,23 +964,47 @@ impl ServerModule for Wallet {
 #[derive(Debug)]
 pub struct Wallet {
     cfg: WalletConfig,
+    our_peer_id: PeerId,
     db: Database,
     btc_rpc: ServerBitcoinRpcMonitor,
+    /// Local, non-consensus view of the receive outputs this guardian can see
+    /// ahead of the consensus output log: mempool candidates plus the receive
+    /// outputs of the last [`pending::MAX_PENDING_DEPTH`] blocks, the latter
+    /// retained past finality so that clients see continuous progress.
+    ///
+    /// Maintained by the `scan_pending_receives` background task and read by
+    /// the pending outputs endpoint. This is intentionally in-memory only: it
+    /// is per-guardian divergent data that has no business in the consensus
+    /// database, and it is cheap to rebuild from a handful of blocks on
+    /// restart.
+    pending_outputs: watch::Receiver<PendingOutputs>,
 }
 
 impl Wallet {
     fn new(
         cfg: WalletConfig,
+        our_peer_id: PeerId,
         db: &Database,
         task_group: &TaskGroup,
         btc_rpc: ServerBitcoinRpcMonitor,
     ) -> Wallet {
         Self::spawn_broadcast_unconfirmed_txs_task(btc_rpc.clone(), db.clone(), task_group);
 
+        let (pending_sender, pending_outputs) = watch::channel(PendingOutputs::default());
+
+        pending::spawn_pending_receive_scanner(
+            btc_rpc.clone(),
+            cfg.consensus.bitcoin_pks.consensus_hash(),
+            pending_sender,
+            task_group,
+        );
+
         Wallet {
             cfg,
+            our_peer_id,
             btc_rpc,
             db: db.clone(),
+            pending_outputs,
         }
     }
 
@@ -967,6 +1037,16 @@ impl Wallet {
                 sleep(common::sleep_duration()).await;
             }
         });
+    }
+
+    async fn our_block_count_vote(&self, dbtx: &mut DatabaseTransaction<'_>) -> u64 {
+        dbtx.get_value(&BlockCountVoteKey(self.our_peer_id))
+            .await
+            .unwrap_or(0)
+    }
+
+    async fn our_feerate_vote(&self, dbtx: &mut DatabaseTransaction<'_>) -> Option<Option<u64>> {
+        dbtx.get_value(&FeeRateVoteKey(self.our_peer_id)).await
     }
 
     async fn process_block_count(
@@ -1227,6 +1307,19 @@ impl Wallet {
 
         let pending_txs = pending_txs_unordered(dbtx).await;
 
+        // A defensive backstop, not a liveness bound a user hits under the
+        // generated configuration. The feerate floor below is
+        // `feerate_base << pending_txs.len()`, which doubles with each pending
+        // transaction, and the feerate the next tx is charged is the max of that
+        // floor and the consensus feerate. With the default `feerate_base` (set
+        // below the 1 sat/vB vote floor) the floor only overtakes the consensus
+        // feerate past the first few pending txs; from there it doubles each step.
+        // By depth 32 the floor is `feerate_base << 32`, ~1.07e9 sat/vByte (~10.7
+        // BTC/vByte) for the default 250 sat/kvB, so under those parameters driving
+        // the stack to 33 costs tens of thousands of BTC in fees and it stays far
+        // below the cap. The cap also bounds the shift amount `pending_txs.len()`
+        // below u64's width, keeping `feerate_base << n` well-defined, and bounds
+        // the `stack_vbytes` fold the `expect` below relies on.
         assert!(pending_txs.len() <= 32);
 
         let feerate = self

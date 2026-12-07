@@ -20,7 +20,7 @@ use fedimint_bitcoind::DynBitcoindRpc;
 use fedimint_client_module::module::recovery::RecoveryProgress;
 use fedimint_client_module::module::{
     ClientContextIface, ClientModule, ClientModuleRegistry, DynClientModule, FinalClientIface,
-    IClientModule, IdxRange, OutPointRange, PrimaryModulePriority,
+    IClientModule, IdxRange, OutPointRange, PrimaryModulePriority, PrimaryModuleSupport,
 };
 use fedimint_client_module::oplog::IOperationLog;
 use fedimint_client_module::secret::{PlainRootSecretStrategy, RootSecretStrategy as _};
@@ -38,7 +38,9 @@ use fedimint_connectors::{ConnectorRegistry, PeerStatus};
 use fedimint_core::config::{
     ClientConfig, FederationId, GlobalClientConfig, JsonClientConfig, ModuleInitRegistry,
 };
-use fedimint_core::core::{DynInput, DynOutput, ModuleInstanceId, ModuleKind, OperationId};
+use fedimint_core::core::{
+    Account, DynInput, DynOutput, ModuleInstanceId, ModuleKind, OperationId,
+};
 use fedimint_core::db::{
     AutocommitError, Database, DatabaseRecord, DatabaseTransaction, DbMigrationError,
     IDatabaseTransactionOpsCore as _, IDatabaseTransactionOpsCoreTyped as _, NonCommittable,
@@ -53,6 +55,7 @@ use fedimint_core::module::{
     SupportedApiVersionsSummary, SupportedCoreApiVersions, SupportedModuleApiVersions,
 };
 use fedimint_core::net::api_announcement::SignedApiAnnouncement;
+use fedimint_core::peer_availability::{MergedPeerAvailability, merge_peer_availability};
 use fedimint_core::runtime::sleep;
 use fedimint_core::task::{
     Elapsed, MaybeSend, MaybeSync, ShuttingDownError, TaskGroup, TaskHandle,
@@ -86,9 +89,9 @@ use crate::client::event_log::DefaultApplicationEventLogKey;
 use crate::db::{
     ApiSecretKey, CachedApiVersionSet, CachedApiVersionSetKey, ChainIdKey,
     ChronologicalOperationLogKey, ClientConfigKey, ClientMetadataKey, ClientModuleRecovery,
-    ClientModuleRecoveryState, EncodedClientSecretKey, OperationLogKey, PeerLastApiVersionsSummary,
-    PeerLastApiVersionsSummaryKey, PendingClientConfigKey, TransactionFeesKey,
-    apply_migrations_core_client_dbtx, verify_client_db_integrity_dbtx,
+    ClientModuleRecoveryState, EncodedClientSecretKey, OperationAccountKey, OperationLogKey,
+    PeerLastApiVersionsSummary, PeerLastApiVersionsSummaryKey, PendingClientConfigKey,
+    TransactionFeesKey, apply_migrations_core_client_dbtx, verify_client_db_integrity_dbtx,
 };
 use crate::error::{
     ApiVersionDiscoveryError, ClientModuleError, ClientSecretError, GlobalRpcError,
@@ -298,10 +301,27 @@ pub struct GetOperationIdRequest {
     operation_id: OperationId,
 }
 
+/// Which balance `get_balance` and `subscribe_balance_changes` are asking
+/// about. Both fields default, so a caller that predates either the multi-unit
+/// or the multi-account world can keep sending what it always sent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GetBalanceChangesRequest {
+pub struct BalanceRequest {
     #[serde(default = "AmountUnit::bitcoin")]
     unit: AmountUnit,
+    #[serde(default = "Account::primary")]
+    account: Account,
+}
+
+/// Spelt out rather than derived, since [`Account`] has no `Default` on
+/// purpose. What is defaulted here is one RPC's legacy wire shape, not an
+/// account-scoped write.
+impl Default for BalanceRequest {
+    fn default() -> Self {
+        Self {
+            unit: AmountUnit::bitcoin(),
+            account: Account::primary(),
+        }
+    }
 }
 
 impl Client {
@@ -655,38 +675,69 @@ impl Client {
     /// # Panics
     /// If any of the input or output versions in the transaction builder are
     /// unknown by the respective module.
-    fn transaction_builder_get_balance(&self, builder: &TransactionBuilder) -> (Amounts, Amounts) {
-        // FIXME: prevent overflows, currently not suitable for untrusted input
-        let mut in_amounts = Amounts::ZERO;
-        let mut out_amounts = Amounts::ZERO;
-        let mut fee_amounts = Amounts::ZERO;
-
-        for input in builder.inputs() {
+    fn transaction_builder_get_balance(
+        &self,
+        builder: &TransactionBuilder,
+    ) -> Result<(Amounts, Amounts), TransactionSubmitError> {
+        let inputs = builder.inputs().map(|input| {
             let module = self.get_module(input.input.module_instance_id());
 
             let item_fees = module.input_fee(&input.amounts, &input.input).expect(
                 "We only build transactions with input versions that are supported by the module",
             );
 
-            in_amounts.checked_add_mut(&input.amounts);
-            fee_amounts.checked_add_mut(&item_fees);
-        }
+            (&input.amounts, item_fees)
+        });
 
-        for output in builder.outputs() {
+        let outputs = builder.outputs().map(|output| {
             let module = self.get_module(output.output.module_instance_id());
 
             let item_fees = module.output_fee(&output.amounts, &output.output).expect(
                 "We only build transactions with output versions that are supported by the module",
             );
 
-            out_amounts.checked_add_mut(&output.amounts);
-            fee_amounts.checked_add_mut(&item_fees);
-        }
+            (&output.amounts, item_fees)
+        });
 
-        out_amounts.checked_add_mut(&fee_amounts);
-        (in_amounts, out_amounts)
+        accumulate_transaction_balance(inputs, outputs)
+    }
+}
+
+/// Accumulate the transaction input and output amounts (including fees) and
+/// check for overflow.
+fn accumulate_transaction_balance<'a>(
+    inputs: impl IntoIterator<Item = (&'a Amounts, Amounts)>,
+    outputs: impl IntoIterator<Item = (&'a Amounts, Amounts)>,
+) -> Result<(Amounts, Amounts), TransactionSubmitError> {
+    let mut in_amounts = Amounts::ZERO;
+    let mut out_amounts = Amounts::ZERO;
+    let mut fee_amounts = Amounts::ZERO;
+
+    for (amount, item_fees) in inputs {
+        in_amounts
+            .checked_add_mut(amount)
+            .ok_or(TransactionSubmitError::AmountOverflow)?;
+        fee_amounts
+            .checked_add_mut(&item_fees)
+            .ok_or(TransactionSubmitError::AmountOverflow)?;
     }
 
+    for (amount, item_fees) in outputs {
+        out_amounts
+            .checked_add_mut(amount)
+            .ok_or(TransactionSubmitError::AmountOverflow)?;
+        fee_amounts
+            .checked_add_mut(&item_fees)
+            .ok_or(TransactionSubmitError::AmountOverflow)?;
+    }
+
+    out_amounts
+        .checked_add_mut(&fee_amounts)
+        .ok_or(TransactionSubmitError::AmountOverflow)?;
+    Ok((in_amounts, out_amounts))
+}
+
+impl Client {
     pub fn get_internal_payment_markers(
         &self,
     ) -> Result<(PublicKey, u64), bitcoin::secp256k1::Error> {
@@ -754,7 +805,8 @@ impl Client {
         operation_id: OperationId,
         mut partial_transaction: TransactionBuilder,
     ) -> Result<FinalizedTransaction, TransactionSubmitError> {
-        let (in_amounts, out_amounts) = self.transaction_builder_get_balance(&partial_transaction);
+        let (in_amounts, out_amounts) =
+            self.transaction_builder_get_balance(&partial_transaction)?;
 
         let mut added_inputs_bundles = vec![];
         let mut added_outputs_bundles = vec![];
@@ -780,6 +832,15 @@ impl Client {
                 return Err(TransactionSubmitError::NoPrimaryModule { unit: *unit });
             };
 
+            let account = partial_transaction.account();
+
+            if !Self::module_supports_account(module, account) {
+                return Err(TransactionSubmitError::AccountNotSupported {
+                    unit: *unit,
+                    account,
+                });
+            }
+
             let (added_input_bundle, added_output_bundle) = module
                 .create_final_inputs_and_outputs(
                     module_id,
@@ -788,6 +849,7 @@ impl Client {
                     *unit,
                     input_amount,
                     output_amount,
+                    account,
                 )
                 .await?;
 
@@ -816,7 +878,7 @@ impl Client {
         }
 
         let (input_amounts, output_amounts) =
-            self.transaction_builder_get_balance(&partial_transaction);
+            self.transaction_builder_get_balance(&partial_transaction)?;
 
         for (unit, output_amount) in output_amounts {
             let input_amount = input_amounts.get(&unit).copied().unwrap_or_default();
@@ -860,9 +922,10 @@ impl Client {
     /// anything.
     ///
     /// This is the read-only twin of `Self::finalize_transaction`: it runs
-    /// the exact same primary-module balancing
-    /// (`create_final_inputs_and_outputs`, including funding selection /
-    /// consolidation / rebalancing) against a non-committable transaction
+    /// primary-module balancing through `quote_final_inputs_and_outputs`,
+    /// using the same funding selection, consolidation, and rebalancing as
+    /// finalization without requiring cryptographic change outputs.
+    /// It uses a non-committable transaction
     /// that is dropped rather than committed, so the client's funds are
     /// read but left untouched. The quote is point-in-time: it depends on
     /// the current inventory and can move as funds change.
@@ -884,6 +947,7 @@ impl Client {
             output_amount,
             input_fee,
             output_fee,
+            account,
         } = request;
 
         // Start the totals from the explicit side; the change the primary
@@ -923,39 +987,29 @@ impl Client {
                 return Err(TransactionSubmitError::NoPrimaryModule { unit: *unit });
             };
 
-            let (change_input, change_output) = module
-                .create_final_inputs_and_outputs(
+            if !Self::module_supports_account(module, account) {
+                return Err(TransactionSubmitError::AccountNotSupported {
+                    unit: *unit,
+                    account,
+                });
+            }
+
+            let change = module
+                .quote_final_inputs_and_outputs(
                     module_id,
                     &mut dbtx.to_ref_nc(),
                     operation_id,
                     *unit,
                     balance_input_amount,
                     balance_output_amount,
+                    account,
                 )
                 .await?;
 
-            // Fold the change into the totals. These are a disjoint set of items
-            // from the explicit ones (the primary module only sees the scalar
-            // amounts to balance, never the explicit items), so this is not
-            // double-counting. Iterate the bundles the way `finalize_transaction`
-            // would, looking each fee up via the module that owns the item.
-            for input in change_input.inputs() {
-                let module = self.get_module(input.input.module_instance_id());
-                let fee = module
-                    .input_fee(&input.amounts, &input.input)
-                    .expect("Primary module must know its own change input fees");
-                gross_input.checked_add_mut(&input.amounts);
-                input_fees.checked_add_mut(&fee);
-            }
-
-            for output in change_output.outputs() {
-                let module = self.get_module(output.output.module_instance_id());
-                let fee = module
-                    .output_fee(&output.amounts, &output.output)
-                    .expect("Primary module must know its own change output fees");
-                gross_output.checked_add_mut(&output.amounts);
-                output_fees.checked_add_mut(&fee);
-            }
+            gross_input.checked_add_mut(&change.input_amount);
+            gross_output.checked_add_mut(&change.output_amount);
+            input_fees.checked_add_mut(&change.input_fee);
+            output_fees.checked_add_mut(&change.output_fee);
         }
 
         // Mark the dropped dbtx as intentionally uncommitted so the commit
@@ -1008,7 +1062,8 @@ impl Client {
     /// transaction, and [`PrimaryModule`] for every other failure of that
     /// module; [`TransactionTooLarge`] if the finalized transaction exceeds
     /// the federation's size limit; [`StateMachines`] if the transaction's
-    /// state machines cannot be registered; and [`Database`] if the
+    /// state machines cannot be registered; [`AmountOverflow`] if calculating
+    /// the transaction balance or fees overflowed; and [`Database`] if the
     /// transaction keeps colliding with others and cannot be committed within
     /// its retry budget, which should not happen except in excessively
     /// concurrent scenarios.
@@ -1019,6 +1074,7 @@ impl Client {
     /// [`PrimaryModule`]: TransactionSubmitError::PrimaryModule
     /// [`TransactionTooLarge`]: TransactionSubmitError::TransactionTooLarge
     /// [`StateMachines`]: TransactionSubmitError::StateMachines
+    /// [`AmountOverflow`]: TransactionSubmitError::AmountOverflow
     /// [`Database`]: TransactionSubmitError::Database
     pub async fn finalize_and_submit_transaction<F, M>(
         &self,
@@ -1088,6 +1144,8 @@ impl Client {
             return Err(OperationAlreadyExistsError { operation_id }.into());
         }
 
+        let account = tx_builder.account();
+
         let out_point_range = self
             .finalize_and_submit_transaction_inner(dbtx, operation_id, tx_builder)
             .await?;
@@ -1096,6 +1154,7 @@ impl Client {
             .add_operation_log_entry_dbtx(
                 dbtx,
                 operation_id,
+                account,
                 operation_type,
                 operation_meta_gen(out_point_range),
             )
@@ -1110,6 +1169,7 @@ impl Client {
         operation_id: OperationId,
         tx_builder: TransactionBuilder,
     ) -> Result<OutPointRange, TransactionSubmitError> {
+        let account = tx_builder.account();
         let FinalizedTransaction {
             transaction,
             mut states,
@@ -1168,8 +1228,16 @@ impl Client {
         dbtx.insert_new_entry(&TransactionFeesKey(txid), &fees)
             .await;
 
-        self.log_event_dbtx(dbtx, None, TxCreatedEvent { txid, operation_id })
-            .await;
+        self.log_event_dbtx(
+            dbtx,
+            None,
+            TxCreatedEvent {
+                txid,
+                operation_id,
+                account,
+            },
+        )
+        .await;
 
         Ok(OutPointRange::new(txid, IdxRange::from(change_range)))
     }
@@ -1194,6 +1262,49 @@ impl Client {
         Client::operation_exists_dbtx(&mut dbtx, operation_id).await
     }
 
+    /// The account `operation_id` acts on. See [`OperationAccountKey`] for
+    /// why an absent row is primary.
+    pub async fn operation_account_dbtx(
+        dbtx: &mut DatabaseTransaction<'_>,
+        operation_id: OperationId,
+    ) -> Account {
+        dbtx.get_value(&OperationAccountKey(operation_id))
+            .await
+            .unwrap_or(Account::Primary)
+    }
+
+    /// Records the account an operation acts on. The operation log calls
+    /// this as it writes an entry; a module that starts state machines
+    /// without one, as a recovery does, calls it directly.
+    ///
+    /// Write-once: the binding is what a state machine's later claims and
+    /// refunds are credited by, so an operation already bound to one account
+    /// cannot be rebound to another. Recording the same account again is a
+    /// no-op, so an operation recorded here and then started through the log
+    /// is fine. Absent reads as primary, see [`OperationAccountKey`].
+    pub async fn set_operation_account_dbtx(
+        dbtx: &mut DatabaseTransaction<'_>,
+        operation_id: OperationId,
+        account: Account,
+    ) {
+        let key = OperationAccountKey(operation_id);
+
+        if let Some(existing) = dbtx.get_value(&key).await {
+            assert_eq!(
+                existing,
+                account,
+                "operation {} is bound to {existing} and cannot be rebound to {account}",
+                operation_id.fmt_full()
+            );
+
+            return;
+        }
+
+        if account != Account::Primary {
+            dbtx.insert_entry(&key, &account).await;
+        }
+    }
+
     pub async fn operation_exists_dbtx(
         dbtx: &mut DatabaseTransaction<'_>,
         operation_id: OperationId,
@@ -1215,15 +1326,32 @@ impl Client {
         active_state_exists || inactive_state_exists
     }
 
+    /// Whether any state machine of the operation is still running.
     pub async fn has_active_states(&self, operation_id: OperationId) -> bool {
-        self.db
-            .begin_transaction_nc()
-            .await
-            .find_by_prefix(&ActiveOperationStateKeyPrefix { operation_id })
-            .await
-            .next()
-            .await
-            .is_some()
+        self.executor.has_active_states(operation_id).await
+    }
+
+    /// Waits until no state machine of the operation is running any more:
+    /// every transaction it submitted has been accepted or rejected, and
+    /// every input and output state machine those started, the primary
+    /// module's among them, has reached its final state.
+    ///
+    /// This is the wait to use for "the operation is over", whatever it
+    /// consisted of. Unlike [`Self::await_primary_bitcoin_module_outputs`] it
+    /// needs no outputs named, and it also covers transactions the
+    /// operation's state machines submit along the way, such as a refund. It
+    /// does not report how the operation ended; ask the module the operation
+    /// belongs to for that.
+    ///
+    /// Returns at once if no state machine of the operation is running, which
+    /// includes an operation that never started one. State machines added to
+    /// the operation after this returns make it active again.
+    ///
+    /// State machines only make progress while the client runs, so this never
+    /// returns for an operation that still has some once the client has shut
+    /// down.
+    pub async fn await_no_active_states(&self, operation_id: OperationId) {
+        self.executor.await_no_active_states(operation_id).await;
     }
 
     /// Calculates the federation fees paid in the course of the operation.
@@ -1392,30 +1520,45 @@ impl Client {
     #[doc(hidden)]
     /// Like [`Self::get_balance`] but returns an error if primary module is not
     /// available
-    pub async fn get_balance_for_btc(&self) -> Result<Amount, ModuleLookupError> {
-        self.get_balance_for_unit(AmountUnit::BITCOIN).await
+    pub async fn get_balance_for_btc(&self, account: Account) -> Result<Amount, ModuleLookupError> {
+        self.get_balance_for_unit(AmountUnit::BITCOIN, account)
+            .await
     }
 
     pub async fn get_balance_for_unit(
         &self,
         unit: AmountUnit,
+        account: Account,
     ) -> Result<Amount, ModuleLookupError> {
         let (id, module) = self
             .primary_module_for_unit(unit)
             .ok_or(ModuleLookupError::NoPrimaryModule { unit })?;
+
+        if !Self::module_supports_account(module, account) {
+            return Ok(Amount::ZERO);
+        }
         Ok(module
-            .get_balance(id, &mut self.db().begin_transaction_nc().await, unit)
+            .get_balance(
+                id,
+                &mut self.db().begin_transaction_nc().await,
+                unit,
+                account,
+            )
             .await)
     }
 
     /// Returns a stream that yields the current client balance every time it
     /// changes.
-    pub async fn subscribe_balance_changes(&self, unit: AmountUnit) -> BoxStream<'static, Amount> {
+    pub async fn subscribe_balance_changes(
+        &self,
+        unit: AmountUnit,
+        account: Account,
+    ) -> BoxStream<'static, Amount> {
         let primary_module_things =
             if let Some((primary_module_id, primary_module)) = self.primary_module_for_unit(unit) {
                 let balance_changes = primary_module.subscribe_balance_changes().await;
                 let initial_balance = self
-                    .get_balance_for_unit(unit)
+                    .get_balance_for_unit(unit, account)
                     .await
                     .expect("Primary is present");
 
@@ -1443,7 +1586,7 @@ impl Client {
             while let Some(()) = balance_changes.next().await {
                 let mut dbtx = db.begin_transaction_nc().await;
                 let balance = primary_module
-                     .get_balance(primary_module_id, &mut dbtx, unit)
+                     .get_balance(primary_module_id, &mut dbtx, unit, account)
                     .await;
 
                 // Deduplicate in case modules cannot always tell if the balance actually changed
@@ -2381,6 +2524,28 @@ impl Client {
             .await
     }
 
+    /// Asks every guardian for its view of the others' availability and
+    /// combines the answers with [`merge_peer_availability`]. Guardians that do
+    /// not answer within a few seconds are left out.
+    pub async fn peer_availability(&self) -> MergedPeerAvailability {
+        let reports =
+            futures::future::join_all(self.api.all_peers().iter().map(|peer| async move {
+                let report =
+                    runtime::timeout(Duration::from_secs(10), self.api.peer_availability(*peer))
+                        .await;
+                (*peer, report)
+            }))
+            .await
+            .into_iter()
+            .filter_map(|(peer, report)| Some((peer, report.ok()?.ok()?)))
+            .collect();
+
+        merge_peer_availability(
+            &reports,
+            fedimint_core::NumPeersExt::to_num_peers(self.api.all_peers()),
+        )
+    }
+
     /// Returns a list of guardian API URLs
     pub async fn get_peer_urls(&self) -> BTreeMap<PeerId, SafeUrl> {
         get_api_urls(&self.db, &self.config().await, self.iroh_enable_next).await
@@ -2501,12 +2666,21 @@ impl Client {
         Box::pin(try_stream! {
             match method.as_str() {
                 "get_balance" => {
-                    let balance = self.get_balance_for_btc().await.unwrap_or_default();
+                    // Callers that predate accounts send no params at all.
+                    let req: BalanceRequest = if params.is_null() {
+                        BalanceRequest::default()
+                    } else {
+                        serde_json::from_value(params)?
+                    };
+                    let balance = self
+                        .get_balance_for_unit(req.unit, req.account)
+                        .await
+                        .unwrap_or_default();
                     yield serde_json::to_value(balance)?;
                 }
                 "subscribe_balance_changes" => {
-                    let req: GetBalanceChangesRequest= serde_json::from_value(params)?;
-                    let mut stream = self.subscribe_balance_changes(req.unit).await;
+                    let req: BalanceRequest = serde_json::from_value(params)?;
+                    let mut stream = self.subscribe_balance_changes(req.unit, req.account).await;
                     while let Some(balance) = stream.next().await {
                         yield serde_json::to_value(balance)?;
                     }
@@ -2813,7 +2987,7 @@ impl Client {
         let mut dbtx = db_no_decoders.begin_transaction().await;
         apply_migrations_core_client_dbtx(&mut dbtx.to_ref_nc(), "fedimint-client".to_string())
             .await?;
-        if is_running_in_test_env() {
+        if is_running_in_test_env!() {
             verify_client_db_integrity_dbtx(&mut dbtx.to_ref_nc()).await;
         }
         dbtx.commit_tx_result().await?;
@@ -2848,6 +3022,28 @@ impl Client {
         unit: AmountUnit,
     ) -> Option<(ModuleInstanceId, &DynClientModule)> {
         self.primary_modules_for_unit(unit).next()
+    }
+
+    /// Whether the primary module for `unit` can hold a balance for
+    /// `account`. False when there is no primary module for the unit at all.
+    ///
+    /// Enforced here rather than by each primary module: balancing a
+    /// transaction or a fee quote against an unsupported account fails, and
+    /// its balance reads as zero, so a module only ever sees accounts it
+    /// advertised.
+    pub fn supports_account(&self, unit: AmountUnit, account: Account) -> bool {
+        self.primary_module_for_unit(unit)
+            .is_some_and(|(_, module)| Self::module_supports_account(module, account))
+    }
+
+    fn module_supports_account(module: &DynClientModule, account: Account) -> bool {
+        match module.supports_being_primary() {
+            PrimaryModuleSupport::Any { accounts, .. }
+            | PrimaryModuleSupport::Selected { accounts, .. } => accounts.supports(account),
+            PrimaryModuleSupport::None => {
+                unreachable!("a module selected as primary advertises primary support")
+            }
+        }
     }
 
     /// [`Self::primary_module_for_unit`] for Bitcoin
@@ -2952,8 +3148,33 @@ impl ClientContextIface for Client {
         Client::fee_quote(self, operation_id, request).await
     }
 
-    async fn get_balance_for_unit(&self, unit: AmountUnit) -> Result<Amount, ModuleLookupError> {
-        Client::get_balance_for_unit(self, unit).await
+    async fn get_balance_for_unit(
+        &self,
+        unit: AmountUnit,
+        account: Account,
+    ) -> Result<Amount, ModuleLookupError> {
+        Client::get_balance_for_unit(self, unit, account).await
+    }
+
+    fn supports_account(&self, unit: AmountUnit, account: Account) -> bool {
+        Client::supports_account(self, unit, account)
+    }
+
+    async fn operation_account_dbtx(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        operation_id: OperationId,
+    ) -> Account {
+        Client::operation_account_dbtx(dbtx, operation_id).await
+    }
+
+    async fn set_operation_account_dbtx(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        operation_id: OperationId,
+        account: Account,
+    ) {
+        Client::set_operation_account_dbtx(dbtx, operation_id, account).await;
     }
 
     async fn transaction_updates(&self, operation_id: OperationId) -> TransactionUpdates {
@@ -2975,6 +3196,10 @@ impl ClientContextIface for Client {
 
     async fn has_active_states(&self, operation_id: OperationId) -> bool {
         Client::has_active_states(self, operation_id).await
+    }
+
+    async fn await_no_active_states(&self, operation_id: OperationId) {
+        Client::await_no_active_states(self, operation_id).await;
     }
 
     async fn operation_exists(&self, operation_id: OperationId) -> bool {

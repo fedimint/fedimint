@@ -35,13 +35,14 @@ use fedimint_mintv2_common::config::{
 };
 use fedimint_mintv2_common::endpoint_constants::{
     RECOVERY_COUNT_ENDPOINT, RECOVERY_SLICE_ENDPOINT, RECOVERY_SLICE_HASH_ENDPOINT,
-    SIGNATURE_SHARES_ENDPOINT, SIGNATURE_SHARES_RECOVERY_ENDPOINT,
+    RECOVERY_SLICE_SIZE, SIGNATURE_SHARES_ENDPOINT, SIGNATURE_SHARES_RECOVERY_ENDPOINT,
 };
 use fedimint_mintv2_common::{
     Denomination, MODULE_CONSENSUS_VERSION, MintCommonInit, MintConsensusItem, MintInput,
     MintInputError, MintModuleTypes, MintOutput, MintOutputError, MintOutputOutcome, RecoveryItem,
     verify_note,
 };
+use fedimint_server_core::api::validate_page_range;
 use fedimint_server_core::config::{PeerHandleOps, eval_poly_g2};
 use fedimint_server_core::migration::ServerModuleDbMigrationFn;
 use fedimint_server_core::{
@@ -532,11 +533,13 @@ impl ServerModule for Mint {
         vec![
             public_api_endpoint! {
                 SIGNATURE_SHARES_ENDPOINT,
-                ApiVersion::new(0, 1),
+                ApiVersion::new(0, 2),
                 async |_module: &Mint, context, range: fedimint_core::OutPointRange| -> Vec<BlindedSignatureShare> {
-                    let db = context.db();
-                    let mut dbtx = db.begin_transaction_nc().await;
-                    Ok(get_signature_shares(&mut dbtx, range).await)
+                    // Long-polls like the LNv2 decryption key share endpoint, so a
+                    // client can request the shares before acceptance and receive
+                    // them the instant they are written; a client of API 0.1 asks
+                    // after acceptance and is answered at once.
+                    Ok(await_signature_shares(&context.db(), range).await)
                 }
             },
             public_api_endpoint! {
@@ -552,6 +555,7 @@ impl ServerModule for Mint {
                 RECOVERY_SLICE_ENDPOINT,
                 ApiVersion::new(0, 1),
                 async |_module: &Mint, context, range: (u64, u64)| -> Vec<RecoveryItem> {
+                    validate_page_range(range, RECOVERY_SLICE_SIZE)?;
                     let db = context.db();
                     let mut dbtx = db.begin_transaction_nc().await;
                     Ok(get_recovery_slice(&mut dbtx, range).await)
@@ -561,6 +565,7 @@ impl ServerModule for Mint {
                 RECOVERY_SLICE_HASH_ENDPOINT,
                 ApiVersion::new(0, 1),
                 async |_module: &Mint, context, range: (u64, u64)| -> bitcoin::hashes::sha256::Hash {
+                    validate_page_range(range, RECOVERY_SLICE_SIZE)?;
                     let db = context.db();
                     let mut dbtx = db.begin_transaction_nc().await;
                     Ok(get_recovery_slice(&mut dbtx, range).await.consensus_hash())
@@ -577,6 +582,33 @@ impl ServerModule for Mint {
             },
         ]
     }
+}
+
+/// The signature shares of the range, waiting for them to be written. A
+/// transaction's outputs are processed in one database transaction, so the
+/// range's last share appearing means every share has, and the wait is on
+/// that one. An empty or descending range, which an untrusted request may
+/// carry, has no shares.
+async fn await_signature_shares(
+    db: &Database,
+    range: fedimint_core::OutPointRange,
+) -> Vec<BlindedSignatureShare> {
+    let last = match range.checked_count() {
+        Some(count) if 0 < count => OutPoint {
+            txid: range.txid(),
+            out_idx: range.end_out_point().out_idx - 1,
+        },
+        _ => return Vec::new(),
+    };
+
+    let mut dbtx = db
+        .wait_key_check(&BlindedSignatureShareKey(last), std::convert::identity)
+        .await
+        .1;
+
+    let shares = get_signature_shares(&mut dbtx.to_ref_nc(), range).await;
+
+    shares
 }
 
 async fn get_signature_shares(
@@ -665,3 +697,6 @@ fn calculate_mint_redeemed_ecash_metrics(
         MINT_REDEEMED_ECASH_FEES_SATS.observe(fee.sats_f64());
     });
 }
+
+#[cfg(test)]
+mod tests;
