@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 use bitcoin::secp256k1::Keypair;
 use fedimint_client::ClientHandleArc;
 use fedimint_core::config::{FederationId, FederationIdPrefix, JsonClientConfig};
-use fedimint_core::db::{Committable, DatabaseTransaction, NonCommittable};
+use fedimint_core::db::{DatabaseTransaction, NonCommittable};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::util::{FmtCompact as _, Spanned};
 use fedimint_core::{PeerId, TieredCounts};
@@ -337,26 +336,35 @@ impl FederationManager {
         federations
     }
 
-    pub async fn backup_federation(
-        &self,
-        federation_id: &FederationId,
-        dbtx: &mut DatabaseTransaction<'_, Committable>,
-        now: SystemTime,
-    ) {
-        if let Some(client) = self.client(federation_id) {
-            let metadata: BTreeMap<String, String> = BTreeMap::new();
-            #[allow(deprecated)]
-            if client
-                .value()
-                .backup_to_federation(fedimint_client::backup::Metadata::from_json_serialized(
-                    metadata,
-                ))
-                .await
-                .is_ok()
-            {
-                dbtx.save_federation_backup_record(*federation_id, Some(now))
-                    .await;
+    /// Backs up the federation's client state to the federation. Returns
+    /// whether the backup succeeded. Intentionally takes no database
+    /// transaction, since the backup is a network round trip of unbounded
+    /// duration; the caller records the backup time in its own short
+    /// transaction.
+    pub async fn backup_federation(&self, federation_id: &FederationId) -> bool {
+        let Some(client) = self.client(federation_id) else {
+            return false;
+        };
+        let metadata: BTreeMap<String, String> = BTreeMap::new();
+        #[allow(deprecated)]
+        let result = client
+            .value()
+            .backup_to_federation(fedimint_client::backup::Metadata::from_json_serialized(
+                metadata,
+            ))
+            .await;
+        match result {
+            Ok(()) => {
                 info!(federation_id = %federation_id, "Successfully backed up federation");
+                true
+            }
+            Err(err) => {
+                warn!(
+                    federation_id = %federation_id,
+                    err = %err.fmt_compact(),
+                    "Failed to back up federation"
+                );
+                false
             }
         }
     }

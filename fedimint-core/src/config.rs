@@ -63,12 +63,6 @@ impl JsonWithKind {
     /// However empty module structs, like `struct FooConfigLocal;` (unit
     /// struct), will fail to deserialize with this value, as they expect
     /// `Value::Null`.
-    ///
-    /// We can turn manually empty object into null, and that's what
-    /// we do in this function. This fixes the deserialization into
-    /// unit type, but in turn breaks deserialization into `struct Foo{}`,
-    /// which is arguably much less common, but valid.
-    ///
     /// TODO: In the future, we should have a typed and erased versions of
     /// module construction traits, and then we can try with and
     /// without the workaround to have both cases working.
