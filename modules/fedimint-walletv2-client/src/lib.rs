@@ -1165,13 +1165,10 @@ impl WalletClientModule {
         task_group.spawn_cancellable_with_span(client_span.clone(), "output-scanner", async move {
             // Scan position used while some account is still unseeded; it is
             // never persisted, see `check_outputs`.
-            let mut provisional_output_index = 0;
+            let mut provisional = None;
 
             loop {
-                match module
-                    .check_outputs(&handle, &mut provisional_output_index)
-                    .await
-                {
+                match module.check_outputs(&handle, &mut provisional).await {
                     Ok(skip_wait) => {
                         if skip_wait {
                             continue;
@@ -1194,15 +1191,16 @@ impl WalletClientModule {
     /// address set is incomplete: an output paid to an unseeded account would
     /// not match, and persisting the scan position past it would skip it for
     /// good. So while seeding is in progress the scan only advances
-    /// `provisional_output_index` in memory, claiming deposits to the accounts
-    /// seeded so far, and leaves [`NextOutputIndexKey`] untouched. The first
-    /// scan after seeding completes restarts from the persisted position with
-    /// every account's addresses; outputs claimed in the meantime are reported
-    /// as spent by then and are skipped.
+    /// `provisional` in memory, claiming deposits to the accounts seeded so
+    /// far, and leaves [`NextOutputIndexKey`] untouched. Whenever another
+    /// account gets seeded the scan restarts from the persisted position, so
+    /// that account's earlier deposits are claimed without waiting for the
+    /// rest; see [`scan_start`]. Outputs claimed by an earlier pass are
+    /// reported as spent by then and are skipped.
     async fn check_outputs(
         &self,
         handle: &TaskHandle,
-        provisional_output_index: &mut u64,
+        provisional: &mut Option<ProvisionalScan>,
     ) -> Result<bool, CheckOutputsError> {
         let mut dbtx = self.db.begin_transaction_nc().await;
 
@@ -1238,14 +1236,15 @@ impl WalletClientModule {
                 .or_insert(i);
         }
 
-        let all_accounts_seeded = Account::ALL
-            .iter()
-            .all(|account| frontier.contains_key(account));
+        let seeded: BTreeSet<Account> = frontier.keys().copied().collect();
 
-        let next_output_index = if all_accounts_seeded {
-            persisted_output_index
-        } else {
-            persisted_output_index.max(*provisional_output_index)
+        let all_accounts_seeded = seeded.len() == Account::ALL.len();
+
+        let Some(next_output_index) =
+            scan_start(persisted_output_index, provisional.as_ref(), &seeded)
+        else {
+            // No account has an address to match yet.
+            return Ok(false);
         };
 
         let outputs = self
@@ -1312,7 +1311,10 @@ impl WalletClientModule {
 
                 dbtx.commit_tx_result().await?;
             } else {
-                *provisional_output_index = output.index + 1;
+                *provisional = Some(ProvisionalScan {
+                    seeded: seeded.clone(),
+                    next_output_index: output.index + 1,
+                });
             }
         }
 
@@ -1472,6 +1474,40 @@ pub enum AwaitReceiveError {
     /// The deposit was claimed, but the ecash it mints was never issued.
     #[error("The ecash for the claimed deposit could not be issued")]
     Issuance(#[from] TransactionSubmitError),
+}
+
+/// How far the output scanner got while some account was still unseeded, and
+/// which accounts' addresses it was matching against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProvisionalScan {
+    seeded: BTreeSet<Account>,
+    next_output_index: u64,
+}
+
+/// The output index the scanner resumes from, or `None` if no account is
+/// seeded yet and there is nothing to match.
+///
+/// A provisional position is only valid for the set of accounts it was
+/// scanned against: once another account is seeded, the outputs it skipped
+/// may pay that account, so the scan rewinds to the persisted position. Once
+/// every account is seeded the persisted position is authoritative.
+fn scan_start(
+    persisted: u64,
+    provisional: Option<&ProvisionalScan>,
+    seeded: &BTreeSet<Account>,
+) -> Option<u64> {
+    if seeded.is_empty() {
+        return None;
+    }
+
+    if seeded.len() == Account::ALL.len() {
+        return Some(persisted);
+    }
+
+    match provisional {
+        Some(scan) if scan.seeded == *seeded => Some(persisted.max(scan.next_output_index)),
+        _ => Some(persisted),
+    }
 }
 
 /// The deposits in `pending` that pay one of `ours`, ordered by outpoint, with

@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bitcoin::hashes::Hash;
 use bitcoin::{Address, Amount, Network, OutPoint, ScriptBuf, Txid, WScriptHash};
+use fedimint_core::core::Account;
 use fedimint_walletv2_common::{MempoolVisibility, PendingOutput, PendingOutputs};
 
-use super::{ReceiveProgress, owned_receive_progress};
+use super::{ProvisionalScan, ReceiveProgress, owned_receive_progress, scan_start};
 
 fn script(byte: u8) -> ScriptBuf {
     ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array([byte; 32]))
@@ -84,4 +85,65 @@ fn no_deposits_keep_the_mempool_visibility_they_were_read_with() {
         assert!(progress.deposits.is_empty());
         assert_eq!(progress.mempool_visibility, mempool_visibility);
     }
+}
+
+fn accounts(accounts: &[Account]) -> BTreeSet<Account> {
+    accounts.iter().copied().collect()
+}
+
+fn provisional(seeded: &[Account], next_output_index: u64) -> ProvisionalScan {
+    ProvisionalScan {
+        seeded: accounts(seeded),
+        next_output_index,
+    }
+}
+
+#[test]
+fn scan_waits_until_an_account_is_seeded() {
+    assert_eq!(scan_start(3, None, &accounts(&[])), None);
+}
+
+#[test]
+fn scan_resumes_provisionally_while_the_seeded_accounts_are_unchanged() {
+    let seeded = [Account::Primary];
+
+    assert_eq!(scan_start(3, None, &accounts(&seeded)), Some(3));
+
+    assert_eq!(
+        scan_start(3, Some(&provisional(&seeded, 10)), &accounts(&seeded)),
+        Some(10)
+    );
+}
+
+#[test]
+fn scan_rewinds_when_another_account_is_seeded() {
+    // A deposit to account 1 at an output below 10 was passed while only
+    // account 0 was seeded; it must be scanned again now that account 1 is.
+    let before = provisional(&[Account::Primary], 10);
+
+    assert_eq!(
+        scan_start(
+            3,
+            Some(&before),
+            &accounts(&[Account::Primary, Account::Secondary])
+        ),
+        Some(3)
+    );
+}
+
+#[test]
+fn scan_uses_the_persisted_position_once_every_account_is_seeded() {
+    let all = accounts(&Account::ALL);
+    let before = provisional(&Account::ALL[..4], 10);
+
+    assert_eq!(scan_start(3, Some(&before), &all), Some(3));
+
+    // Even a provisional position matching the full set is not trusted: it is
+    // only ever written while some account is unseeded.
+    let full = ProvisionalScan {
+        seeded: all.clone(),
+        next_output_index: 10,
+    };
+
+    assert_eq!(scan_start(3, Some(&full), &all), Some(3));
 }
