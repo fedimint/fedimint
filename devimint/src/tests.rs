@@ -202,13 +202,20 @@ async fn latency_reissue(
 ) -> Result<()> {
     info!("Testing latency of reissue");
     let mut reissues = Vec::with_capacity(iterations);
-    // Use the highest 2^n - 1 amount that fits, to spend as many notes as possible.
+    // Use the highest 2^n - 1 amount that fits, to spend as many notes as
+    // possible.
     let amount_per_iteration_msats =
         ((initial_balance_sats * 1000 / iterations as u64).next_power_of_two() >> 1) - 1;
     for _ in 0..iterations {
-        let notes = cmd!(client, "spend", amount_per_iteration_msats.to_string())
-            .out_json()
-            .await?["notes"]
+        let notes = cmd!(
+            client,
+            "module",
+            "mint",
+            "spend",
+            amount_per_iteration_msats.to_string()
+        )
+        .out_json()
+        .await?["notes"]
             .as_str()
             .context("note must be a string")?
             .to_owned();
@@ -356,7 +363,9 @@ async fn latency_fm_pay(
             .run()
             .await?;
 
-        cmd!(client, "await-invoice", recv_op).run().await?;
+        cmd!(client, "module", "ln", "await-invoice", recv_op)
+            .run()
+            .await?;
         fm_internal_pay.push(start_time.elapsed());
     }
     let fm_pay_stats = stats_for(fm_internal_pay);
@@ -681,12 +690,12 @@ pub struct UpgradeClients {
 async fn stress_test_fed(dev_fed: &DevFed, clients: Option<&UpgradeClients>) -> anyhow::Result<()> {
     use futures::FutureExt;
 
-    // local environments can fail due to latency thresholds, however this shouldn't
-    // cause the upgrade test to fail
+    // local environments can fail due to latency thresholds, however this
+    // shouldn't cause the upgrade test to fail
     let assert_thresholds = false;
 
-    // running only one iteration greatly improves the total test time while still
-    // testing the same types of database entries
+    // running only one iteration greatly improves the total test time while
+    // still testing the same types of database entries
     let iterations = 1;
 
     // skip restore test for client upgrades, since restoring a client doesn't
@@ -704,8 +713,8 @@ async fn stress_test_fed(dev_fed: &DevFed, clients: Option<&UpgradeClients>) -> 
         .left_future()
     };
 
-    // tests are run in sequence so parallelism is controlled using gnu `parallel`
-    // in `upgrade-test.sh`
+    // tests are run in sequence so parallelism is controlled using gnu
+    // `parallel` in `upgrade-test.sh`
     latency_tests(
         dev_fed.clone(),
         LatencyTest::Reissue,
@@ -751,7 +760,8 @@ pub async fn upgrade_tests(process_mgr: &ProcessManager, binary: UpgradeTest) ->
     match binary {
         UpgradeTest::Fedimintd { paths } => {
             if let Some(oldest_fedimintd) = paths.first() {
-                // TODO: Audit that the environment access only happens in single-threaded code.
+                // TODO: Audit that the environment access only happens in
+                // single-threaded code.
                 unsafe { std::env::set_var("FM_FEDIMINTD_BASE_EXECUTABLE", oldest_fedimintd) };
             } else {
                 bail!("Must provide at least 1 binary path");
@@ -789,14 +799,16 @@ pub async fn upgrade_tests(process_mgr: &ProcessManager, binary: UpgradeTest) ->
         }
         UpgradeTest::FedimintCli { paths } => {
             let set_fedimint_cli_path = |path: &PathBuf| {
-                // TODO: Audit that the environment access only happens in single-threaded code.
+                // TODO: Audit that the environment access only happens in
+                // single-threaded code.
                 unsafe { std::env::set_var("FM_FEDIMINT_CLI_BASE_EXECUTABLE", path) };
                 let fm_mint_client: String = format!(
                     "{fedimint_cli} --data-dir {datadir}",
                     fedimint_cli = crate::util::get_fedimint_cli_path().join(" "),
                     datadir = crate::vars::utf8(&process_mgr.globals.FM_CLIENT_DIR)
                 );
-                // TODO: Audit that the environment access only happens in single-threaded code.
+                // TODO: Audit that the environment access only happens in
+                // single-threaded code.
                 unsafe { std::env::set_var("FM_MINT_CLIENT", fm_mint_client) };
             };
 
@@ -847,14 +859,16 @@ pub async fn upgrade_tests(process_mgr: &ProcessManager, binary: UpgradeTest) ->
             gateway_cli_paths,
         } => {
             if let Some(oldest_gatewayd) = gatewayd_paths.first() {
-                // TODO: Audit that the environment access only happens in single-threaded code.
+                // TODO: Audit that the environment access only happens in
+                // single-threaded code.
                 unsafe { std::env::set_var("FM_GATEWAYD_BASE_EXECUTABLE", oldest_gatewayd) };
             } else {
                 bail!("Must provide at least 1 gatewayd path");
             }
 
             if let Some(oldest_gateway_cli) = gateway_cli_paths.first() {
-                // TODO: Audit that the environment access only happens in single-threaded code.
+                // TODO: Audit that the environment access only happens in
+                // single-threaded code.
                 unsafe { std::env::set_var("FM_GATEWAY_CLI_BASE_EXECUTABLE", oldest_gateway_cli) };
             } else {
                 bail!("Must provide at least 1 gateway-cli path");
@@ -1020,7 +1034,7 @@ pub async fn cli_tests(dev_fed: DevFed) -> Result<()> {
 
         // # Spend from client
         info!("Testing spending from client");
-        let notes = cmd!(client, "spend", CLIENT_SPEND_AMOUNT)
+        let notes = cmd!(client, "module", "mint", "spend", CLIENT_SPEND_AMOUNT)
             .out_json()
             .await?
             .get("notes")
@@ -1049,7 +1063,7 @@ pub async fn cli_tests(dev_fed: DevFed) -> Result<()> {
 
         // Ensure that client can reissue after spending
         info!("Testing reissuing e-cash after spending");
-        let _notes = cmd!(client, "spend", CLIENT_SPEND_AMOUNT)
+        let _notes = cmd!(client, "module", "mint", "spend", CLIENT_SPEND_AMOUNT)
             .out_json()
             .await?
             .as_object()
@@ -1059,7 +1073,9 @@ pub async fn cli_tests(dev_fed: DevFed) -> Result<()> {
             .as_str()
             .unwrap();
 
-        let reissue_notes = cmd!(client, "spend", reissue_amount).out_json().await?["notes"]
+        let reissue_notes = cmd!(client, "module", "mint", "spend", reissue_amount)
+            .out_json()
+            .await?["notes"]
             .as_str()
             .map(ToOwned::to_owned)
             .unwrap();
@@ -1072,7 +1088,9 @@ pub async fn cli_tests(dev_fed: DevFed) -> Result<()> {
 
         // Ensure that client can reissue via module commands
         info!("Testing reissuing e-cash via module commands");
-        let reissue_notes = cmd!(client, "spend", reissue_amount).out_json().await?["notes"]
+        let reissue_notes = cmd!(client, "module", "mint", "spend", reissue_amount)
+            .out_json()
+            .await?["notes"]
             .as_str()
             .map(ToOwned::to_owned)
             .unwrap();
@@ -1100,7 +1118,8 @@ pub async fn cli_tests(dev_fed: DevFed) -> Result<()> {
             .wait_bolt11_invoice(invoice.payment_hash().consensus_encode_to_vec())
             .await?;
 
-        // Assert balances changed by 2_000_000 msat (amount sent) + 0 msat (fee)
+        // Assert balances changed by 2_000_000 msat (amount sent) + 0 msat
+        // (fee)
         let final_lnd_outgoing_gateway_balance = gw_lnd.ecash_balance(fed_id.clone()).await?;
         info!(
             ?final_lnd_outgoing_gateway_balance,
@@ -1129,9 +1148,15 @@ pub async fn cli_tests(dev_fed: DevFed) -> Result<()> {
             .pay_invoice(Bolt11Invoice::from_str(&recv.invoice).expect("Could not parse invoice"))
             .await?;
         let operation_id = recv.operation_id;
-        cmd!(client, "await-invoice", operation_id.fmt_full())
-            .run()
-            .await?;
+        cmd!(
+            client,
+            "module",
+            "ln",
+            "await-invoice",
+            operation_id.fmt_full()
+        )
+        .run()
+        .await?;
     }
 
     info!("Testing outgoing payment from client to LDK via LND gateway");
@@ -1174,9 +1199,15 @@ pub async fn cli_tests(dev_fed: DevFed) -> Result<()> {
     // Receive the ecash notes
     info!("Testing receiving ecash notes");
     let operation_id = recv.operation_id;
-    cmd!(client, "await-invoice", operation_id.fmt_full())
-        .run()
-        .await?;
+    cmd!(
+        client,
+        "module",
+        "ln",
+        "await-invoice",
+        operation_id.fmt_full()
+    )
+    .run()
+    .await?;
 
     // Only validate balance changes on v0.11 and above because there is a race
     // condition in older versions that causes the balances to not match.
@@ -1244,6 +1275,8 @@ async fn cli_wallet_tests(
     let address = bitcoind.get_new_address().await?;
     let withdraw_res = cmd!(
         client,
+        "module",
+        "wallet",
         "withdraw",
         "--address",
         &address,
@@ -1766,7 +1799,8 @@ pub async fn lightning_gw_reconnect_test(
     drop(lnd);
 
     tracing::info!("Stopping LND");
-    // Verify that the gateway can query the lightning node for the pubkey and alias
+    // Verify that the gateway can query the lightning node for the pubkey and
+    // alias
     assert!(gw_lnd.client().get_info().await.is_ok());
 
     // Verify that after stopping the lightning node, info no longer returns the
@@ -1852,8 +1886,8 @@ pub async fn gw_reboot_test(dev_fed: DevFed, process_mgr: &ProcessManager) -> Re
     drop(gw_lnd);
     drop(gw_ldk);
 
-    // Verify that making a payment while the gateways are down does not result in
-    // funds being stuck
+    // Verify that making a payment while the gateways are down does not result
+    // in funds being stuck
     info!("Making payment while gateway is down");
     let initial_client_balance = client.balance().await?;
     let invoice = gw_ldk_second.client().create_invoice(3000).await?;
@@ -1982,8 +2016,9 @@ async fn ln_pay(client: &Client, invoice: String, gw_id: String) -> anyhow::Resu
         .expect("Could not deserialize Lightning payment outcome");
     match outcome {
         LightningPaymentOutcome::Success { preimage } => {
-            // Clients before v0.14.0 cut the first and last hex digit off the preimage
-            // the gateway returns, so only newer clients can be checked
+            // Clients before v0.14.0 cut the first and last hex digit off the
+            // preimage the gateway returns, so only newer clients can be
+            // checked
             if crate::util::FedimintCli::version_or_default().await >= *VERSION_0_14_0_ALPHA {
                 let preimage_bytes = hex::decode(&preimage).context("Preimage is not hex")?;
                 anyhow::ensure!(
@@ -2156,6 +2191,8 @@ pub async fn recoverytool_test(dev_fed: DevFed) -> Result<()> {
         let withdrawal_address = bitcoind.get_new_address().await?;
         let withdraw_res = cmd!(
             client,
+            "module",
+            "wallet",
             "withdraw",
             "--address",
             &withdrawal_address,
@@ -2203,9 +2240,9 @@ pub async fn recoverytool_test(dev_fed: DevFed) -> Result<()> {
     let total_fed_sats = fed_utxos_sats.iter().sum::<u64>();
     fed.finalize_mempool_tx().await?;
 
-    // We are done transacting and save the current session id so we can wait for
-    // the next session later on. We already save it here so that if in the meantime
-    // a session is generated we don't wait for another.
+    // We are done transacting and save the current session id so we can wait
+    // for the next session later on. We already save it here so that if in the
+    // meantime a session is generated we don't wait for another.
     let last_tx_session = client.get_session_count().await?;
 
     info!("Recovering using utxos method");
@@ -2264,10 +2301,10 @@ pub async fn recoverytool_test(dev_fed: DevFed) -> Result<()> {
         - balances_before.mine.immature
         - balances_before.mine.trusted;
 
-    // We need to wait for a session to be generated to make sure we have the signed
-    // session outcome in our DB. If there ever is another problem here: wait for
-    // fedimintd-0 specifically to acknowledge the session switch. In practice this
-    // should be sufficiently synchronous though.
+    // We need to wait for a session to be generated to make sure we have the
+    // signed session outcome in our DB. If there ever is another problem here:
+    // wait for fedimintd-0 specifically to acknowledge the session switch. In
+    // practice this should be sufficiently synchronous though.
     client
         .wait_session_outcome(&bitcoind, last_tx_session)
         .await?;
@@ -2468,7 +2505,7 @@ pub async fn cannot_replay_tx_test(dev_fed: DevFed) -> Result<()> {
     let double_spend_client = client.new_forked("double-spender").await?;
 
     // Spend and reissue all ecash from the client
-    let notes = cmd!(client, "spend", CLIENT_SPEND_AMOUNT)
+    let notes = cmd!(client, "module", "mint", "spend", CLIENT_SPEND_AMOUNT)
         .out_json()
         .await?
         .get("notes")
@@ -2492,14 +2529,20 @@ pub async fn cannot_replay_tx_test(dev_fed: DevFed) -> Result<()> {
     crate::util::almost_equal(client_post_reissue_balance, CLIENT_START_AMOUNT, 20_000).unwrap();
 
     // Attempt to spend the same ecash from the forked client
-    let double_spend_notes = cmd!(double_spend_client, "spend", CLIENT_SPEND_AMOUNT)
-        .out_json()
-        .await?
-        .get("notes")
-        .expect("Output didn't contain e-cash notes")
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let double_spend_notes = cmd!(
+        double_spend_client,
+        "module",
+        "mint",
+        "spend",
+        CLIENT_SPEND_AMOUNT
+    )
+    .out_json()
+    .await?
+    .get("notes")
+    .expect("Output didn't contain e-cash notes")
+    .as_str()
+    .unwrap()
+    .to_owned();
 
     let double_spend_client_post_spend_balance = double_spend_client.balance().await?;
     crate::util::almost_equal(
@@ -2618,8 +2661,9 @@ pub async fn test_client_config_change_detection(
 
     // This test edits the guardians' on-disk config out-of-band and restarts
     // them. Since v0.12.0-alpha the private config is stored as plaintext
-    // `private.json`; older fedimintd only reads the encrypted `private.encrypt`
-    // format, so the rewritten config would be invisible to it on restart.
+    // `private.json`; older fedimintd only reads the encrypted
+    // `private.encrypt` format, so the rewritten config would be invisible to
+    // it on restart.
     let fedimintd_version = crate::util::FedimintdCmd::version_or_default().await;
     if fedimintd_version < *VERSION_0_12_0_ALPHA {
         info!(
@@ -2672,7 +2716,8 @@ pub async fn test_client_config_change_detection(
     info!(target: LOG_DEVIMINT, "Wait for peers to get back up");
     fed.await_all_peers().await?;
 
-    // Use fedimint-cli dev wait to let the client read the new config in background
+    // Use fedimint-cli dev wait to let the client read the new config in
+    // background
     info!(target: LOG_DEVIMINT, "Waiting for client to fetch updated configuration...");
     cmd!(client, "dev", "wait", "3")
         .run()
@@ -2688,7 +2733,8 @@ pub async fn test_client_config_change_detection(
 
     info!(target: LOG_DEVIMINT, "Updated config modules: {:?}", updated_config["modules"].as_object().unwrap().keys().collect::<Vec<_>>());
 
-    // Verify that the configuration has changed (new meta module should be present)
+    // Verify that the configuration has changed (new meta module should be
+    // present)
     let initial_modules = initial_config["modules"].as_object().unwrap();
     let updated_modules = updated_config["modules"].as_object().unwrap();
 
@@ -3142,12 +3188,14 @@ pub async fn handle_command(cmd: TestCmd, common_args: CommonArgs) -> Result<()>
         }
         TestCmd::TestAdminAuth => run_admin_auth_tests(common_args).await?,
         TestCmd::UpgradeTests { binary, lnv2 } => {
-            // TODO: Audit that the environment access only happens in single-threaded code.
+            // TODO: Audit that the environment access only happens in
+            // single-threaded code.
             unsafe {
                 std::env::set_var(FM_ENABLE_MODULE_LNV2_ENV, lnv2);
                 // fedimintd now defaults to the v2 module set; pin the upgrade
                 // federation to the v1 modules (matching the previous default)
-                // so upgrade paths starting from older versions stay consistent.
+                // so upgrade paths starting from older versions stay
+                // consistent.
                 std::env::set_var(FM_ENABLE_MODULE_LNV1_ENV, "1");
                 std::env::set_var(FM_ENABLE_MODULE_MINT_ENV, "1");
                 std::env::set_var(FM_ENABLE_MODULE_MINTV2_ENV, "0");

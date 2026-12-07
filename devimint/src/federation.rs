@@ -307,9 +307,9 @@ impl Client {
     pub async fn get_deposit_addr(&self) -> Result<(String, String)> {
         if crate::util::supports_wallet_v2() {
             if crate::util::FedimintCli::version_or_default().await >= *VERSION_0_12_0_ALPHA {
-                // Capture the event log position *before* deriving the address so
-                // `await_receive` can wait from it; there is no operation id as
-                // deposits are auto-claimed.
+                // Capture the event log position *before* deriving the address
+                // so `await_receive` can wait from it; there is no operation id
+                // as deposits are auto-claimed.
                 let position = cmd!(self, "dev", "next-event-log-id").out_json().await?;
 
                 let address = cmd!(self, "module", "walletv2", "receive")
@@ -437,7 +437,8 @@ impl Federation {
         skip_setup: bool,
         pre_dkg: bool,
         pre_restore: bool,
-        // Which of the pre-allocated federations to use (most tests just use single `0` one)
+        // Which of the pre-allocated federations to use (most tests just use
+        // single `0` one)
         fed_index: usize,
         federation_name: String,
     ) -> Result<Self> {
@@ -866,7 +867,8 @@ impl Federation {
             }
         }
 
-        // TODO: Audit that the environment access only happens in single-threaded code.
+        // TODO: Audit that the environment access only happens in
+        // single-threaded code.
         unsafe { std::env::set_var("FM_FEDIMINTD_BASE_EXECUTABLE", bin_path) };
 
         // staggered restart
@@ -893,11 +895,14 @@ impl Federation {
         process_mgr: &ProcessManager,
         bin_path: &PathBuf,
     ) -> Result<()> {
-        // get the version we're upgrading to, temporarily updating the fedimintd path
+        // get the version we're upgrading to, temporarily updating the
+        // fedimintd path
         let current_fedimintd_path = std::env::var("FM_FEDIMINTD_BASE_EXECUTABLE")?;
-        // TODO: Audit that the environment access only happens in single-threaded code.
+        // TODO: Audit that the environment access only happens in
+        // single-threaded code.
         unsafe { std::env::set_var("FM_FEDIMINTD_BASE_EXECUTABLE", bin_path) };
-        // TODO: Audit that the environment access only happens in single-threaded code.
+        // TODO: Audit that the environment access only happens in
+        // single-threaded code.
         unsafe { std::env::set_var("FM_FEDIMINTD_BASE_EXECUTABLE", current_fedimintd_path) };
 
         self.restart_all_staggered_with_bin(process_mgr, bin_path)
@@ -1009,9 +1014,9 @@ impl Federation {
         let walletv2_claim_wait = uses_walletv2
             && crate::util::GatewayCli::version_or_default().await >= *VERSION_0_10_0_ALPHA;
 
-        // For walletv2, capture initial balances since deposits are auto-claimed
-        // and we need to check balance change rather than absolute balance
-        // (same approach as pegin_client).
+        // For walletv2, capture initial balances since deposits are
+        // auto-claimed and we need to check balance change rather than absolute
+        // balance (same approach as pegin_client).
         let mut initial_balances = Vec::new();
         if uses_walletv2 {
             for gw in &gateways {
@@ -1296,7 +1301,8 @@ impl Federation {
         let expected = block_count.saturating_sub(finality_delay.into());
 
         if crate::util::supports_wallet_v2() {
-            // Walletv2 doesn't have `dev wait-block-count`, poll using CLI instead
+            // Walletv2 doesn't have `dev wait-block-count`, poll using CLI
+            // instead
             let client = self.internal_client().await?;
             loop {
                 let value = cmd!(client, "module", "walletv2", "info", "block-count")
@@ -1368,6 +1374,8 @@ impl Federation {
                 self.internal_client()
                     .await
                     .map_err(ControlFlow::Continue)?,
+                "module",
+                "ln",
                 "list-gateways"
             )
             .out_json()
@@ -1378,8 +1386,8 @@ impl Federation {
             .map_err(ControlFlow::Break)?
             .len();
 
-            // After version v0.10.0, the LND gateway will register twice. Once for the HTTP
-            // server, and once for the iroh endpoint.
+            // After version v0.10.0, the LND gateway will register twice. Once
+            // for the HTTP server, and once for the iroh endpoint.
             let expected_gateways =
                 if crate::util::Gatewayd::version_or_default().await < *VERSION_0_10_0_ALPHA {
                     1
@@ -1621,8 +1629,8 @@ pub async fn run_cli_dkg_v2(endpoints: BTreeMap<PeerId, String>) -> Result<()> {
 
     debug!(target: LOG_DEVIMINT, "Exchanging peer connection info...");
 
-    // Parallelize peer addition - flatten the nested loop into a single parallel
-    // operation
+    // Parallelize peer addition - flatten the nested loop into a single
+    // parallel operation
     let add_peer_futures = connection_info.iter().flat_map(|(peer, info)| {
         endpoints
             .iter()
