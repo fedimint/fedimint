@@ -48,6 +48,7 @@ pub const FM_BITCOIND_USERNAME_ENV: &str = "FM_BITCOIND_USERNAME";
 
 pub const FM_BITCOIND_PASSWORD_ENV: &str = "FM_BITCOIND_PASSWORD";
 
+/// Deprecated and ignored: the transitional Iroh API listener always runs.
 pub const FM_IROH_NEXT_ENABLE_ENV: &str = "FM_IROH_NEXT_ENABLE";
 
 pub const FM_BIND_API_NEXT_ENV: &str = "FM_BIND_API_NEXT";

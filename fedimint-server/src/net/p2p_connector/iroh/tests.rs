@@ -6,8 +6,8 @@ use fedimint_server_core::dashboard_ui::ConnectionType;
 use iroh::{NodeAddr, SecretKey};
 use iroh_next::{RelayUrl, TransportAddr};
 
-use super::endpoint::guardian_pkarr_addr_filter;
 use super::{IP2PConnector, IrohConnector, endpoint_id_stable_to_next, secret_key_stable_to_next};
+use crate::net::iroh::guardian_pkarr_addr_filter;
 
 #[test]
 fn stable_identity_converts_to_same_iroh_v1_identity() {
