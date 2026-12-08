@@ -19,7 +19,7 @@ use fedimint_core::{OutPoint, TransactionId};
 use fedimint_logging::LOG_CLIENT_MODULE_WALLET;
 use fedimint_wallet_common::WalletInput;
 use fedimint_wallet_common::tweakable::Tweakable;
-use fedimint_wallet_common::txoproof::PegInProof;
+use fedimint_wallet_common::txoproof::{PegInProof, PegInProofError};
 use tracing::{debug, instrument, trace, warn};
 
 use crate::WalletClientContext;
@@ -259,9 +259,11 @@ async fn await_btc_transaction_confirmed(
         debug!(proof_block_hash = ?txout_proof.block_header.block_hash(), "Generated merkle proof");
 
         // Validate before leaving the await loop. A well-formed proof for a
-        // different transaction fails here; the Bitcoin backend is federation
-        // suggested by default, so treat that as retryable rather than panicking
-        // the deposit transition (and the whole client executor with it).
+        // different transaction fails with TransactionNotInProof; the Bitcoin
+        // backend is federation suggested by default, so treat that as retryable
+        // rather than panicking the deposit transition (and the whole client
+        // executor with it). Output-index / output-count errors come from our
+        // own deposit state and cannot heal by re-fetching, so fail loudly.
         let pegin_proof = match PegInProof::new(
             txout_proof,
             waiting_state.btc_transaction.clone(),
@@ -269,16 +271,29 @@ async fn await_btc_transaction_confirmed(
             waiting_state.tweak_key.public_key(),
         ) {
             Ok(pegin_proof) => pegin_proof,
-            Err(error) => {
+            Err(PegInProofError::TransactionNotInProof) => {
                 warn!(
                     target: LOG_CLIENT_MODULE_WALLET,
-                    error = %error.fmt_compact(),
                     %txid,
                     out_idx = waiting_state.out_idx,
                     "Bitcoin backend returned a proof that does not cover this deposit; retrying"
                 );
                 sleep(TRANSACTION_STATUS_FETCH_INTERVAL).await;
                 continue;
+            }
+            Err(
+                error @ (PegInProofError::OutputIndexOutOfRange(..)
+                | PegInProofError::TooManyTransactionOutputs),
+            ) => {
+                panic!(
+                    "Deposit state is inconsistent with its bitcoin transaction \
+                     (txid={txid}, out_idx={}): {}",
+                    waiting_state.out_idx,
+                    error.fmt_compact()
+                );
+            }
+            Err(PegInProofError::ScriptDoesNotMatch) => {
+                unreachable!("PegInProof::new does not return ScriptDoesNotMatch")
             }
         };
 
