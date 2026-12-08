@@ -59,6 +59,10 @@ on_error() {
   echo "## LOG LDK-0 GATEWAY:"
   { cat "$FM_RUN_TEST_TMPDIR"/devimint-*/logs/gatewayd-ldk-0.log | sed 's/^/ldg /'; } || true
   echo
+  echo
+  echo "## LOG V2 GATEWAY:"
+  { cat "$FM_RUN_TEST_TMPDIR"/devimint-*/logs/gatewayd-v2-0.log | sed 's/^/gv2 /'; } || true
+  echo
   echo "## FAIL END $test_name$version_str."
 }
 
