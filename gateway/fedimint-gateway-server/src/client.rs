@@ -79,7 +79,7 @@ impl GatewayClientBuilder {
         });
 
         registry.attach(GatewayClientInitV2 {
-            gateway: gateway.clone(),
+            gateway: Some(gateway.clone()),
         });
 
         let mut client_builder = Client::builder().await.with_iroh_enable_dht(true);

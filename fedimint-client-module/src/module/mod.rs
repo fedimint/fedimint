@@ -175,6 +175,7 @@ pub trait ClientContextIface: MaybeSend + MaybeSync {
         dbtx: &mut DatabaseTransaction<'_, NonCommittable>,
         module_kind: Option<ModuleKind>,
         module_id: ModuleInstanceId,
+        operation: Option<OperationId>,
         kind: EventKind,
         payload: serde_json::Value,
         persist: EventPersistence,
@@ -475,7 +476,8 @@ where
                             )
                             .await?;
                         for event in events {
-                            self.log_serialized_event(dbtx, event.clone()).await;
+                            self.log_serialized_event(dbtx, Some(operation_id), event.clone())
+                                .await;
                         }
                         Ok(range)
                     })
@@ -1049,13 +1051,30 @@ where
         E: Event + Send,
         Cap: Send,
     {
-        self.log_serialized_event(dbtx, self.make_event(event))
+        self.log_serialized_event(dbtx, None, self.make_event(event))
+            .await;
+    }
+
+    /// Like [`Self::log_event`], but tags the event with `operation`, so it
+    /// is also indexed per operation and can be read or streamed through
+    /// `read_operation_events` and `subscribe_operation_events`.
+    pub async fn log_event_for_operation<E, Cap>(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_, Cap>,
+        operation: OperationId,
+        event: E,
+    ) where
+        E: Event + Send,
+        Cap: Send,
+    {
+        self.log_serialized_event(dbtx, Some(operation), self.make_event(event))
             .await;
     }
 
     async fn log_serialized_event<Cap: Send>(
         &self,
         dbtx: &mut DatabaseTransaction<'_, Cap>,
+        operation: Option<OperationId>,
         event: ClientModuleEvent,
     ) {
         self.client
@@ -1064,6 +1083,7 @@ where
                 &mut dbtx.global_dbtx(self.global_dbtx_access_token).to_ref_nc(),
                 event.module_kind,
                 self.module_instance_id,
+                operation,
                 event.kind,
                 event.payload,
                 event.persistence,

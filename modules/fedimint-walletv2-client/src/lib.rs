@@ -49,6 +49,7 @@ use fedimint_core::db::{
     Database, DatabaseError, DatabaseTransaction, DatabaseVersion, IDatabaseTransactionOpsCoreTyped,
 };
 use fedimint_core::encoding::{Decodable, Encodable};
+use fedimint_core::error::ErrorCode;
 use fedimint_core::module::{
     AmountUnit, Amounts, ApiVersion, CommonModuleInit, ModuleCommon, ModuleInit, MultiApiVersion,
 };
@@ -1361,7 +1362,7 @@ impl WalletClientModule {
 }
 
 /// A failure to send an on-chain payment.
-#[derive(Error, Debug)]
+#[derive(Error, Debug, ErrorCode)]
 #[non_exhaustive]
 pub enum SendError {
     #[error("The primary module only holds a balance for the primary account")]
@@ -1398,7 +1399,7 @@ pub enum SendError {
 }
 
 /// A failure to quote the fee for claiming an on-chain deposit.
-#[derive(Error, Debug)]
+#[derive(Error, Debug, ErrorCode)]
 #[non_exhaustive]
 pub enum ReceiveError {
     #[error("The primary module only holds a balance for the primary account")]
