@@ -1,0 +1,121 @@
+# Reference deployment for `gatewaydv2`, mirroring the mainnet host that serves
+# the Good Hope federation.
+#
+# The image is published by `.github/workflows/gatewaydv2-image.yml` on every
+# push to `gatewayv2`. It pushes `ghcr.io/joschisan/gatewaydv2:latest` and
+# `ghcr.io/joschisan/gatewaydv2:<sha>`. The deployment host pulls and restarts:
+#
+#   docker compose pull && docker compose up -d
+#
+# Pin to a `<sha>` tag instead of `latest` if you want reproducible deploys.
+#
+# Before first use, replace both REPLACE_ME credentials below — see the
+# bitcoind service for how to generate a matching pair.
+
+services:
+  gatewaydv2:
+    image: ghcr.io/joschisan/gatewaydv2:latest
+    container_name: gatewaydv2
+    restart: unless-stopped
+    ports:
+      # LDK lightning P2P (BOLT default port)
+      - "9735:9735"
+    volumes:
+      - gatewaydv2_data:/data
+    environment:
+      # Read by both the daemon and `gatewaydv2-cli`, so CLI commands run via
+      # `docker exec` find the admin socket without extra flags.
+      FM_DATA_DIR: /data
+      # Required: the network of every federation the gateway serves.
+      FM_NETWORK: bitcoin
+      RUST_LOG: "info,lightning::ln::outbound_payment=debug,lightning::ln::channelmanager=debug"
+      # Local chain backend. The password is the plaintext half of the pair
+      # whose HMAC appears in bitcoind's `-rpcauth` below; the two must match.
+      FM_BITCOIND_URL: http://gatewaydv2:REPLACE_ME_RPC_PASSWORD@bitcoind:8332
+      # Inert while FM_BITCOIND_URL is set — bitcoind wins whenever both are
+      # present. Kept as a one-line revert back to a public backend.
+      FM_ESPLORA_URL: https://mempool.bitaroo.net/api
+    logging:
+      driver: json-file
+      options:
+        max-size: "200m"
+        max-file: "5"
+
+  # Local chain backend for the LDK node, replacing the public esplora
+  # endpoints that have twice taken the gateway down: fee estimates come from
+  # `estimatesmartfee` over an RPC that never leaves the compose network, so
+  # nothing in the startup path depends on a third party being reachable or
+  # under its rate limit.
+  #
+  # Pruned to a ~30 day window: 12000 MiB covers roughly 4300 blocks plus
+  # their undo data. The chainstate is not prunable and adds ~13 GB on top.
+  #
+  # Generate the credential pair with bitcoin core's helper, which prints the
+  # `-rpcauth` string and the plaintext password separately:
+  #
+  #   python3 share/rpcauth/rpcauth.py gatewaydv2
+  #
+  # Put the password in FM_BITCOIND_URL above and the salt$hash here — but
+  # double the `$` to `$$`, since compose interpolates a single one away.
+  bitcoind:
+    image: bitcoin/bitcoin:31.1
+    container_name: bitcoind
+    restart: unless-stopped
+    command:
+      - -chain=main
+      - -server=1
+      - -prune=12000
+      - -dbcache=300
+      - -rpcbind=0.0.0.0
+      # The compose network sits inside this range; nothing outside it can
+      # reach the RPC port, which is never published to the host.
+      - -rpcallowip=172.16.0.0/12
+      - -rpcauth=gatewaydv2:REPLACE_ME_SALT$$REPLACE_ME_HMAC
+      # Inbound peers are refused and uploads capped: this node exists to feed
+      # the gateway, and serving blocks would compete with payment traffic for
+      # the link. Outbound peers for the download itself are unaffected.
+      - -listen=0
+      - -maxuploadtarget=500M
+    volumes:
+      - bitcoind_data:/home/bitcoin/.bitcoin
+    # The box has 2 vCPU and 3.8 GB of RAM, of which the gateway uses 250 MB.
+    # Capping bitcoind leaves a core free for payment processing during the
+    # initial block download, and makes the kernel pick bitcoind rather than
+    # the gateway if memory ever runs short.
+    cpus: 1.0
+    mem_limit: 1500m
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+  # TLS termination for the public API: serves https://gatewayv2.fedimint.org
+  # with an automatic Lets Encrypt certificate and proxies plain HTTP on
+  # port 80 so the gateway stays reachable by bare IP. See ./Caddyfile.
+  caddy:
+    image: caddy:2
+    container_name: caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  gatewaydv2_data:
+  bitcoind_data:
+  caddy_data:
+  caddy_config:
+
+# Startup ordering: there is deliberately no `depends_on` here, because a
+# healthcheck-gated dependency would still not cover the case that matters.
+# LDK treats a failed fee-rate fetch at startup as fatal, so on a cold `up -d`
+# the gateway exits with "Failed to start LDK Node: Failed to update fee rate
+# estimates" while bitcoind is still loading its block index, and again while
+# it verifies blocks. `restart: unless-stopped` retries until bitcoind answers;
+# expect roughly half a dozen restarts over ~20 seconds before it settles.
+# This is recovery working as intended, not a fault to debug.
