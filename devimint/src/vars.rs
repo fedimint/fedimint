@@ -123,21 +123,23 @@ pub fn utf8(path: &Path) -> &str {
     path.as_os_str().to_str().expect("must be valid utf8")
 }
 
-// Port offsets from FM_GATEWAY_BASE_PORT when set: 0-2 are Iroh ports for each
-// gateway, 3-4 LND, 5-6 LDK, 7-8 LDK2
-const GATEWAY_PORT_OFFSET_LND: u16 = 3;
-const GATEWAY_PORT_OFFSET_LND_METRICS: u16 = 4;
-const GATEWAY_PORT_OFFSET_LDK: u16 = 5;
-const GATEWAY_PORT_OFFSET_LDK_METRICS: u16 = 6;
-const GATEWAY_PORT_OFFSET_LDK2: u16 = 7;
-const GATEWAY_PORT_OFFSET_LDK2_METRICS: u16 = 8;
+// Port offsets from FM_GATEWAY_BASE_PORT when set: 0-3 are Iroh ports for each
+// gateway, 4-5 LND, 6-7 LDK, 8-9 LDK2, 10-11 GWV2
+const GATEWAY_PORT_OFFSET_LND: u16 = 4;
+const GATEWAY_PORT_OFFSET_LND_METRICS: u16 = 5;
+const GATEWAY_PORT_OFFSET_LDK: u16 = 6;
+const GATEWAY_PORT_OFFSET_LDK_METRICS: u16 = 7;
+const GATEWAY_PORT_OFFSET_LDK2: u16 = 8;
+const GATEWAY_PORT_OFFSET_LDK2_METRICS: u16 = 9;
+const GATEWAY_PORT_OFFSET_V2: u16 = 10;
+const GATEWAY_PORT_OFFSET_V2_METRICS: u16 = 11;
 
 fn gateway_port(base: u16, offset: u16) -> anyhow::Result<u16> {
     base.checked_add(offset).with_context(|| {
         f!(
             "--gateway-base-port/{FM_GATEWAY_BASE_PORT_ENV} value {base} must accommodate \
-             gateway port offset {GATEWAY_PORT_OFFSET_LDK2_METRICS} (maximum base port {})",
-            u16::MAX - GATEWAY_PORT_OFFSET_LDK2_METRICS
+             gateway port offset {GATEWAY_PORT_OFFSET_V2_METRICS} (maximum base port {})",
+            u16::MAX - GATEWAY_PORT_OFFSET_V2_METRICS
         )
     })
 }
@@ -171,6 +173,7 @@ declare_vars! {
         FM_PORT_LND_LISTEN: u16 = ports.take(1)?; env: "FM_PORT_LND_LISTEN";
         FM_PORT_LDK: u16 = ports.take(1)?; env: "FM_PORT_LDK";
         FM_PORT_LDK2: u16 = ports.take(1)?; env: "FM_PORT_LDK2";
+        FM_PORT_LDK3: u16 = ports.take(1)?; env: "FM_PORT_LDK3";
         FM_PORT_LND_RPC: u16 = ports.take(1)?; env: "FM_PORT_LND_RPC";
         FM_PORT_LND_REST: u16 = ports.take(1)?; env: "FM_PORT_LND_REST";
         FM_PORT_ESPLORA: u16 = ports.take(1)?; env: "FM_PORT_ESPLORA";
@@ -200,6 +203,14 @@ declare_vars! {
             Some(b) => gateway_port(b, GATEWAY_PORT_OFFSET_LDK2_METRICS)?,
             None => ports.take(1)?,
         }; env: "FM_PORT_GW_LDK2_METRICS";
+        FM_PORT_GW_V2: u16 = match gateway_base_port {
+            Some(b) => gateway_port(b, GATEWAY_PORT_OFFSET_V2)?,
+            None => ports.take(1)?,
+        }; env: "FM_PORT_GW_V2";
+        FM_PORT_GW_V2_METRICS: u16 = match gateway_base_port {
+            Some(b) => gateway_port(b, GATEWAY_PORT_OFFSET_V2_METRICS)?,
+            None => ports.take(1)?,
+        }; env: "FM_PORT_GW_V2_METRICS";
         FM_PORT_FAUCET: u16 = match std::env::var(FM_FAUCET_PORT_ENV) {
             Ok(port) => port.parse().with_context(|| f!("parsing {FM_FAUCET_PORT_ENV}={port}"))?,
             Err(_) => ports.take(1)?,
@@ -211,7 +222,7 @@ declare_vars! {
         fedimintd_overrides: FederationsNetOverrides = FederationsNetOverrides::new(FM_FEDERATION_BASE_PORT, num_feds, NumPeers::new(fed_size).ok_or_else(|| anyhow::anyhow!("a federation must have at least one guardian"))?); env: "NOT_USED_FOR_ANYTHING";
         gw_base_port: u16 = match gateway_base_port {
             Some(b) => b,
-            None => ports.take(3)?,
+            None => ports.take(4)?,
         }; env: "NOT_USED_FOR_ANYTHING";
         gatewayd_overrides: GatewaydNetOverrides = GatewaydNetOverrides::new(gw_base_port, num_gateways); env: "NOT_USED_FOR_ANYTHING";
 
@@ -287,7 +298,7 @@ impl Global {
         gateway_base_port: Option<u16>,
     ) -> anyhow::Result<Self> {
         if let Some(gateway_base_port) = gateway_base_port {
-            gateway_port(gateway_base_port, GATEWAY_PORT_OFFSET_LDK2_METRICS)?;
+            gateway_port(gateway_base_port, GATEWAY_PORT_OFFSET_V2_METRICS)?;
         }
 
         let federations_base_port = if let Some(federations_base_port) = federations_base_port {
@@ -299,7 +310,7 @@ impl Global {
                     .unwrap(),
             )?
         };
-        let num_gateways: usize = 3;
+        let num_gateways: usize = 4;
         let mut ports = PortRange::alloc(GLOBAL_PORTS)?;
         let this = Self::init(
             test_dir,

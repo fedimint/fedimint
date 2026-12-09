@@ -1,10 +1,11 @@
-mod api;
+pub mod api;
 mod complete_sm;
 pub mod events;
 mod receive_sm;
 mod send_sm;
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -13,7 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitcoin::hashes::sha256;
 use bitcoin::secp256k1::Message;
-use events::{IncomingPaymentStarted, OutgoingPaymentStarted};
+use events::{
+    IncomingPaymentStarted, OutgoingPaymentFailed, OutgoingPaymentStarted, OutgoingPaymentSucceeded,
+};
 use fedimint_api_client::api::{DynModuleApi, FederationError};
 use fedimint_client::ClientHandleArc;
 use fedimint_client_module::error::ClientModuleError;
@@ -22,7 +25,8 @@ use fedimint_client_module::module::recovery::NoModuleBackup;
 use fedimint_client_module::module::{ClientContext, ClientModule, IClientModule, OutPointRange};
 use fedimint_client_module::sm::{Context, DynState, ModuleNotifier, State, StateTransition};
 use fedimint_client_module::transaction::{
-    ClientOutput, ClientOutputBundle, ClientOutputSM, TransactionBuilder,
+    ClientInput, ClientInputBundle, ClientOutput, ClientOutputBundle, ClientOutputSM,
+    TransactionBuilder,
 };
 use fedimint_client_module::{
     DynGlobalClientContext, TransactionSubmitError, sm_enum_variant_translation,
@@ -31,7 +35,7 @@ use fedimint_core::config::FederationId;
 use fedimint_core::core::{
     Account, Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId,
 };
-use fedimint_core::db::DatabaseTransaction;
+use fedimint_core::db::{AutocommitError, DatabaseTransaction};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::{
     Amounts, ApiVersion, CommonModuleInit, ModuleCommon, ModuleInit, MultiApiVersion,
@@ -43,15 +47,17 @@ use fedimint_core::util::{FmtCompact, Spanned, backoff_util, retry};
 use fedimint_core::{Amount, OutPoint, PeerId, apply, async_trait_maybe_send, secp256k1};
 use fedimint_lightning::{InterceptPaymentResponse, LightningRpcError};
 use fedimint_lnv2_common::config::LightningClientConfig;
-use fedimint_lnv2_common::contracts::{IncomingContract, PaymentImage};
+use fedimint_lnv2_common::contracts::{IncomingContract, OutgoingContract, PaymentImage};
 use fedimint_lnv2_common::gateway_api::SendPaymentPayload;
 use fedimint_lnv2_common::{
-    LightningCommonInit, LightningInvoice, LightningModuleTypes, LightningOutput, LightningOutputV0,
+    LightningCommonInit, LightningInput, LightningInputV0, LightningInvoice, LightningModuleTypes,
+    LightningOutput, LightningOutputV0, OutgoingWitness,
 };
 use futures::StreamExt;
 use lightning_invoice::Bolt11Invoice;
 use receive_sm::{ReceiveSMState, ReceiveStateMachine};
 use secp256k1::schnorr::Signature;
+pub use send_sm::Cancelled;
 use send_sm::{SendSMState, SendStateMachine};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -190,7 +196,11 @@ impl GatewayOperationMetaV2 {
 
 #[derive(Debug, Clone)]
 pub struct GatewayClientInitV2 {
-    pub gateway: Arc<dyn IGatewayClientV2>,
+    /// Daemon-side callback interface used by the send and complete state
+    /// machines and by [`GatewayClientModuleV2::send_payment`]. Only the v1
+    /// gateway drives those paths and it always provides the callback; the v2
+    /// gateway orchestrates payments in the daemon itself and passes `None`.
+    pub gateway: Option<Arc<dyn IGatewayClientV2>>,
 }
 
 impl ModuleInit for GatewayClientInitV2 {
@@ -241,7 +251,18 @@ pub struct GatewayClientModuleV2 {
     pub client_ctx: ClientContext<Self>,
     pub module_api: DynModuleApi,
     pub keypair: Keypair,
-    pub gateway: Arc<dyn IGatewayClientV2>,
+    pub gateway: Option<Arc<dyn IGatewayClientV2>>,
+}
+
+impl GatewayClientModuleV2 {
+    /// The daemon-side callback interface. See
+    /// [`GatewayClientInitV2::gateway`] for why only the v1 gateway provides
+    /// it.
+    fn gateway(&self) -> &Arc<dyn IGatewayClientV2> {
+        self.gateway.as_ref().expect(
+            "only the v1 gateway calls back into the daemon and it always provides the callback",
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -250,7 +271,18 @@ pub struct GatewayClientContextV2 {
     pub decoder: Decoder,
     pub tpe_agg_pk: AggregatePublicKey,
     pub tpe_pks: BTreeMap<PeerId, PublicKeyShare>,
-    pub gateway: Arc<dyn IGatewayClientV2>,
+    pub gateway: Option<Arc<dyn IGatewayClientV2>>,
+}
+
+impl GatewayClientContextV2 {
+    /// The daemon-side callback interface. See
+    /// [`GatewayClientInitV2::gateway`] for why only the v1 gateway provides
+    /// it.
+    fn gateway(&self) -> &Arc<dyn IGatewayClientV2> {
+        self.gateway.as_ref().expect(
+            "only the v1 gateway calls back into the daemon and it always provides the callback",
+        )
+    }
 }
 
 impl Context for GatewayClientContextV2 {
@@ -451,7 +483,7 @@ impl GatewayClientModuleV2 {
         // Refusing up front keeps the sender free to use another gateway. Only
         // new sends are refused: joining an existing operation above resumes
         // one already started.
-        if !self.gateway.is_lightning_connected().await {
+        if !self.gateway().is_lightning_connected().await {
             return Err(GatewaySendPaymentError::LightningNotConnected);
         }
 
@@ -467,12 +499,13 @@ impl GatewayClientModuleV2 {
             return Err(GatewaySendPaymentError::ContractIdMismatch);
         }
 
-        let (payment_hash, amount) = match &payload.invoice {
+        let (payment_hash, amount, destination_node) = match &payload.invoice {
             LightningInvoice::Bolt11(invoice) => (
                 invoice.payment_hash(),
                 invoice
                     .amount_milli_satoshis()
                     .ok_or(GatewaySendPaymentError::MissingInvoiceAmount)?,
+                invoice.get_payee_pub_key(),
             ),
         };
 
@@ -481,7 +514,7 @@ impl GatewayClientModuleV2 {
         }
 
         let min_contract_amount = self
-            .gateway
+            .gateway()
             .min_contract_amount(&payload.federation_id, amount)
             .await
             .map_err(GatewaySendPaymentError::MinContractAmount)?;
@@ -498,7 +531,7 @@ impl GatewayClientModuleV2 {
         // contract's expiration. It should be: a refused contract can never take
         // the claim later, so we never pay out on it.
         if !self
-            .gateway
+            .gateway()
             .claim_payment_image(&payload.contract.payment_image, operation_id)
             .await
         {
@@ -541,6 +574,7 @@ impl GatewayClientModuleV2 {
                     min_contract_amount,
                     invoice_amount: Amount::from_msats(amount),
                     max_delay: expiration.saturating_sub(EXPIRATION_DELTA_MINIMUM_V2),
+                    destination_node: Some(destination_node),
                 },
             )
             .await;
@@ -721,7 +755,7 @@ impl GatewayClientModuleV2 {
             // strand a contract the gateway has already funded. The guard is
             // held until the funding write below has happened.
             let _policy_guard = self
-                .gateway
+                .gateway()
                 .begin_fresh_receive(&self.federation_id)
                 .await
                 .ok_or(RelayIncomingHtlcError::ReceiveDisabled {
@@ -826,35 +860,55 @@ impl GatewayClientModuleV2 {
     /// Fails with [`RelayDirectSwapError::ReceiveDisabled`] if the operator
     /// has disabled receives, and [`RelayDirectSwapError::Transaction`] if
     /// the funding transaction of a fresh swap could not be submitted.
-    pub async fn relay_direct_swap(
+    /// Funds the incoming contract and spawns the receive state machine for
+    /// it, without waiting for the outcome. The v2 gateway drives receives
+    /// this way and follows the operation through its events instead.
+    ///
+    /// Idempotent on `operation_id`: a retry with the same contract is a
+    /// no-op.
+    pub async fn start_receive(
         &self,
+        operation_id: OperationId,
         contract: IncomingContract,
         amount_msat: u64,
-        allow_fresh_dispatch: bool,
-    ) -> Result<Option<FinalReceiveState>, RelayDirectSwapError> {
+    ) -> Result<(), TransactionSubmitError> {
+        self.client_ctx
+            .module_db()
+            .autocommit(
+                |dbtx, _| {
+                    let contract = contract.clone();
+                    Box::pin(async move {
+                        self.start_receive_dbtx(dbtx, operation_id, contract, amount_msat)
+                            .await
+                    })
+                },
+                Some(100),
+            )
+            .await
+            .map_err(|error| match error {
+                AutocommitError::ClosureError { error, .. } => error,
+                AutocommitError::CommitFailed { last_error, .. } => {
+                    TransactionSubmitError::Database(last_error)
+                }
+            })
+    }
+
+    /// Same as [`Self::start_receive`], inside the caller's database
+    /// transaction, which must be isolated to this module. The v2 gateway's
+    /// LDK event loop uses this to commit the receive atomically with its
+    /// once-per-event marker.
+    pub async fn start_receive_dbtx(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        operation_id: OperationId,
+        contract: IncomingContract,
+        amount_msat: u64,
+    ) -> Result<(), TransactionSubmitError> {
         let operation_start = now();
 
-        let operation_id = OperationId::from_encodable(&contract);
-
         if self.client_ctx.operation_exists(operation_id).await {
-            return Ok(Some(self.await_receive(operation_id).await));
+            return Ok(());
         }
-
-        if !allow_fresh_dispatch {
-            return Ok(None);
-        }
-
-        // A swap funds an incoming contract in this federation, so it is
-        // admitted only while receives are on. That happens below the resume
-        // path: a swap already funded must still be joined, or the gateway
-        // forfeits the payer's contract after having paid the recipient.
-        let policy_guard = self
-            .gateway
-            .begin_fresh_receive(&self.federation_id)
-            .await
-            .ok_or(RelayDirectSwapError::ReceiveDisabled {
-                federation_id: self.federation_id,
-            })?;
 
         let refund_keypair = self.keypair;
 
@@ -887,17 +941,59 @@ impl GatewayClientModuleV2 {
         let transaction = TransactionBuilder::new(Account::Primary).with_outputs(client_output);
 
         self.client_ctx
-            .finalize_and_submit_transaction_with_events(
+            .finalize_and_submit_transaction_dbtx(
+                dbtx,
                 operation_id,
                 LightningCommonInit::KIND.as_str(),
                 |_| GatewayOperationMetaV2::role(GatewayOperationRoleV2::Receive),
                 transaction,
-                vec![self.client_ctx.make_event(IncomingPaymentStarted {
+            )
+            .await?;
+
+        self.client_ctx
+            .log_event_for_operation(
+                dbtx,
+                operation_id,
+                IncomingPaymentStarted {
                     operation_start,
                     incoming_contract_commitment: commitment,
                     invoice_amount: Amount::from_msats(amount_msat),
-                })],
+                },
             )
+            .await;
+
+        Ok(())
+    }
+
+    pub async fn relay_direct_swap(
+        &self,
+        contract: IncomingContract,
+        amount_msat: u64,
+        allow_fresh_dispatch: bool,
+    ) -> Result<Option<FinalReceiveState>, RelayDirectSwapError> {
+        let operation_id = OperationId::from_encodable(&contract);
+
+        if self.client_ctx.operation_exists(operation_id).await {
+            return Ok(Some(self.await_receive(operation_id).await));
+        }
+
+        if !allow_fresh_dispatch {
+            return Ok(None);
+        }
+
+        // A swap funds an incoming contract in this federation, so it is
+        // admitted only while receives are on. That happens below the resume
+        // path: a swap already funded must still be joined, or the gateway
+        // forfeits the payer's contract after having paid the recipient.
+        let policy_guard = self
+            .gateway()
+            .begin_fresh_receive(&self.federation_id)
+            .await
+            .ok_or(RelayDirectSwapError::ReceiveDisabled {
+                federation_id: self.federation_id,
+            })?;
+
+        self.start_receive(operation_id, contract, amount_msat)
             .await?;
 
         // The operation exists, so the policy may change again: what follows
@@ -980,6 +1076,131 @@ impl GatewayClientModuleV2 {
                     return;
                 }
                 None => return,
+            }
+        }
+    }
+
+    /// Logs [`OutgoingPaymentStarted`] for a send the v2 gateway drives
+    /// itself, tagged with its operation so the send can be followed through
+    /// `subscribe_operation_events`. Unlike [`Self::send_payment`] this spawns
+    /// no state machine: the gateway owns the outgoing payment and calls
+    /// [`Self::finalize_send`] once it knows the outcome.
+    ///
+    /// `dbtx` must be isolated to this module.
+    pub async fn log_send_started_dbtx(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        operation_id: OperationId,
+        event: OutgoingPaymentStarted,
+    ) {
+        self.client_ctx
+            .log_event_for_operation(dbtx, operation_id, event)
+            .await;
+    }
+
+    /// Settles an outgoing contract the v2 gateway paid itself, taking the
+    /// place of the send state machine's claim or forfeit transition:
+    ///
+    /// - `Ok((preimage, ln_fee))` claims the contract and logs
+    ///   [`OutgoingPaymentSucceeded`]; `ln_fee` is the realized Lightning
+    ///   routing fee, zero for a direct swap.
+    /// - `Err(error)` signs the forfeit message and logs
+    ///   [`OutgoingPaymentFailed`] with the reason and the forfeit signature
+    ///   the sending client is refunded with.
+    ///
+    /// Both events are tagged with the operation, which is how the gateway
+    /// retrieves the preimage or forfeit signature.
+    pub async fn finalize_send(
+        &self,
+        operation_id: OperationId,
+        contract: OutgoingContract,
+        outpoint: OutPoint,
+        outcome: Result<([u8; 32], Amount), Cancelled>,
+    ) {
+        self.client_ctx
+            .module_db()
+            .autocommit(
+                |dbtx, _| {
+                    let contract = contract.clone();
+                    let outcome = outcome.clone();
+                    Box::pin(async move {
+                        self.finalize_send_dbtx(dbtx, operation_id, contract, outpoint, outcome)
+                            .await;
+
+                        Ok::<_, Infallible>(())
+                    })
+                },
+                Some(100),
+            )
+            .await
+            .expect("Failed to commit finalize_send dbtx");
+    }
+
+    /// Same as [`Self::finalize_send`], inside the caller's database
+    /// transaction, which must be isolated to this module. The v2 gateway's
+    /// LDK event loop uses this to commit the outcome atomically with its
+    /// once-per-event marker.
+    pub async fn finalize_send_dbtx(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        operation_id: OperationId,
+        contract: OutgoingContract,
+        outpoint: OutPoint,
+        outcome: Result<([u8; 32], Amount), Cancelled>,
+    ) {
+        match outcome {
+            Ok((preimage, ln_fee)) => {
+                let client_input = ClientInput::<LightningInput> {
+                    input: LightningInput::V0(LightningInputV0::Outgoing(
+                        outpoint,
+                        OutgoingWitness::Claim(preimage),
+                    )),
+                    amounts: Amounts::new_bitcoin(contract.amount),
+                    keys: vec![self.keypair],
+                };
+
+                let inputs = self
+                    .client_ctx
+                    .make_client_inputs(ClientInputBundle::new_no_sm(vec![client_input]));
+
+                self.client_ctx
+                    .finalize_and_submit_transaction_dbtx(
+                        dbtx,
+                        operation_id,
+                        LightningCommonInit::KIND.as_str(),
+                        |_| GatewayOperationMetaV2::role(GatewayOperationRoleV2::Send),
+                        TransactionBuilder::new(Account::Primary).with_inputs(inputs),
+                    )
+                    .await
+                    .expect("a claim of an outgoing contract needs no further funding");
+
+                self.client_ctx
+                    .log_event_for_operation(
+                        dbtx,
+                        operation_id,
+                        OutgoingPaymentSucceeded {
+                            payment_image: contract.payment_image.clone(),
+                            target_federation: None,
+                            preimage: Some(preimage),
+                            ln_fee: Some(ln_fee),
+                        },
+                    )
+                    .await;
+            }
+            Err(error) => {
+                let signature = self.keypair.sign_schnorr(contract.forfeit_message());
+
+                self.client_ctx
+                    .log_event_for_operation(
+                        dbtx,
+                        operation_id,
+                        OutgoingPaymentFailed {
+                            payment_image: contract.payment_image.clone(),
+                            error,
+                            forfeit_signature: Some(signature),
+                        },
+                    )
+                    .await;
             }
         }
     }

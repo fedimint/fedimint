@@ -6,7 +6,7 @@ use clap::Parser as _;
 
 use super::ports::{GLOBAL_PORTS, PortRange};
 use super::{
-    GATEWAY_PORT_OFFSET_LDK, GATEWAY_PORT_OFFSET_LDK2_METRICS, GATEWAY_PORT_OFFSET_LND, Global,
+    GATEWAY_PORT_OFFSET_LDK, GATEWAY_PORT_OFFSET_LND, GATEWAY_PORT_OFFSET_V2_METRICS, Global,
     gateway_port,
 };
 use crate::cli::CommonArgs;
@@ -28,32 +28,32 @@ fn unique_test_dir(name: &str) -> std::path::PathBuf {
 #[test]
 fn explicit_gateway_ports_cover_the_full_valid_range() {
     assert_eq!(
-        gateway_port(65_527, GATEWAY_PORT_OFFSET_LDK2_METRICS)
+        gateway_port(65_524, GATEWAY_PORT_OFFSET_V2_METRICS)
             .expect("maximum gateway base port is valid"),
         u16::MAX
     );
     assert_eq!(
         gateway_port(10_000, GATEWAY_PORT_OFFSET_LND).expect("ordinary LND port is valid"),
-        10_003
+        10_004
     );
     assert_eq!(
         gateway_port(10_000, GATEWAY_PORT_OFFSET_LDK).expect("ordinary LDK port is valid"),
-        10_005
+        10_006
     );
 }
 
 #[test]
 fn explicit_gateway_ports_reject_overflowing_ranges() {
-    for base in [65_528, 65_530, u16::MAX] {
-        let error = gateway_port(base, GATEWAY_PORT_OFFSET_LDK2_METRICS)
+    for base in [65_525, 65_530, u16::MAX] {
+        let error = gateway_port(base, GATEWAY_PORT_OFFSET_V2_METRICS)
             .expect_err("overflowing gateway range must be rejected")
             .to_string();
 
         assert!(error.contains(&base.to_string()));
         assert!(error.contains("--gateway-base-port"));
         assert!(error.contains(FM_GATEWAY_BASE_PORT_ENV));
-        assert!(error.contains("offset 8"));
-        assert!(error.contains("maximum base port 65527"));
+        assert!(error.contains("offset 11"));
+        assert!(error.contains("maximum base port 65524"));
     }
 }
 
@@ -61,11 +61,11 @@ fn explicit_gateway_ports_reject_overflowing_ranges() {
 async fn global_new_rejects_overflowing_gateway_base_before_initialization() {
     let test_dir = unique_test_dir("overflow");
 
-    let error = Global::new(&test_dir, 1, 1, 0, None, Some(65_528))
+    let error = Global::new(&test_dir, 1, 1, 0, None, Some(65_525))
         .await
         .expect_err("overflowing gateway range must be rejected");
 
-    assert!(error.to_string().contains("maximum base port 65527"));
+    assert!(error.to_string().contains("maximum base port 65524"));
     assert!(
         !test_dir.exists(),
         "gateway range validation must precede initialization side effects"
@@ -89,7 +89,7 @@ async fn direct_global_init_rejects_overflowing_gateway_base() {
     .await
     .expect_err("direct initialization must reject gateway port overflow");
 
-    assert!(error.to_string().contains("maximum base port 65527"));
+    assert!(error.to_string().contains("maximum base port 65524"));
     std::fs::remove_dir_all(test_dir).expect("remove test directory");
 }
 
@@ -146,7 +146,7 @@ fn env_gateway_base_port_child() {
     let gateway_base_port = args
         .gateway_base_port
         .expect("gateway base port environment value is present");
-    let error = gateway_port(gateway_base_port, GATEWAY_PORT_OFFSET_LDK2_METRICS)
+    let error = gateway_port(gateway_base_port, GATEWAY_PORT_OFFSET_V2_METRICS)
         .expect_err("environment gateway base port must be range validated");
 
     assert!(error.to_string().contains("value 65535"));
@@ -162,7 +162,7 @@ async fn global_init_fits_in_reserved_port_range() {
         1,
         0,
         10_000,
-        3,
+        4,
         None,
         &mut PortRange::from_base(20_000, GLOBAL_PORTS),
     )

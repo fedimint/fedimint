@@ -19,7 +19,6 @@ use fedimint_logging::LOG_DEVIMINT;
 use fedimint_testing_core::node_type::LightningNodeType;
 use futures::StreamExt;
 use hex::ToHex;
-use itertools::Itertools;
 use tokio::fs;
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use tokio::task::spawn_blocking;
@@ -615,6 +614,17 @@ impl Lnd {
             bitcoin::hashes::HashEngine::input(&mut engine, &preimage);
             bitcoin::hashes::sha256::Hash::from_engine(engine)
         };
+        let payment_request = self.create_hold_invoice_for_hash(amount, hash).await?;
+        Ok((preimage, payment_request, hash))
+    }
+
+    /// Adds a hold invoice for a payment hash chosen by the caller, as one
+    /// whose preimage this node does not know.
+    pub async fn create_hold_invoice_for_hash(
+        &self,
+        amount: u64,
+        hash: sha256::Hash,
+    ) -> anyhow::Result<String> {
         let cltv_expiry = 650;
         let hold_request = self
             .invoices_client_lock()
@@ -627,8 +637,7 @@ impl Lnd {
             })
             .await?
             .into_inner();
-        let payment_request = hold_request.payment_request;
-        Ok((preimage, payment_request, hash))
+        Ok(hold_request.payment_request)
     }
 
     pub async fn settle_hold_invoice(
@@ -684,10 +693,24 @@ impl Lnd {
 pub type NamedGateway<'a> = (&'a Gatewayd, &'a str);
 
 #[allow(clippy::similar_names)]
+/// Opens one channel per pair, initiated by the first gateway of the pair.
+///
+/// Callers must not list a gateway as the initiator of two pairs: the second
+/// funding transaction would be built before the first one confirms and
+/// double-spend its inputs.
 pub async fn open_channels_between_gateways(
     bitcoind: &Bitcoind,
-    gateways: &[NamedGateway<'_>],
+    gateway_pairs: &[(NamedGateway<'_>, NamedGateway<'_>)],
 ) -> Result<()> {
+    let mut gateways: Vec<NamedGateway<'_>> = Vec::new();
+    for (gw_a, gw_b) in gateway_pairs {
+        for gw in [gw_a, gw_b] {
+            if !gateways.iter().any(|(_, name)| *name == gw.1) {
+                gateways.push(*gw);
+            }
+        }
+    }
+
     let block_height = bitcoind.get_block_count().await? - 1;
     debug!(target: LOG_DEVIMINT, ?block_height, "Syncing gateway lightning nodes to block height...");
     futures::future::try_join_all(
@@ -698,7 +721,7 @@ pub async fn open_channels_between_gateways(
     .await?;
 
     info!(target: LOG_DEVIMINT, "Funding all gateway lightning nodes...");
-    for (gw, _gw_name) in gateways {
+    for (gw, _gw_name) in &gateways {
         let funding_addr = gw.client().get_ln_onchain_address().await?;
         bitcoind.send_to(funding_addr, 100_000_000).await?;
     }
@@ -716,16 +739,9 @@ pub async fn open_channels_between_gateways(
     )
     .await?;
 
-    // Cyclic pairs of gateways, so every node gets a channel with every other
-    // node for our typical 3-gateway setup. For a list [A, B, C] this produces
-    // [(A, B), (B, C), (C, A)]. The first gateway in each pair initiates the
-    // channel open, so each Lightning node opens exactly one channel.
-    let gateway_pairs: Vec<(&NamedGateway, &NamedGateway)> =
-        gateways.iter().circular_tuple_windows::<(_, _)>().collect();
-
     info!(target: LOG_DEVIMINT, block_height = %block_height, "devimint current block");
     let sats_per_side = 5_000_000;
-    for ((gw_a, gw_a_name), (gw_b, gw_b_name)) in &gateway_pairs {
+    for ((gw_a, gw_a_name), (gw_b, gw_b_name)) in gateway_pairs {
         info!(target: LOG_DEVIMINT, from=%gw_a_name, to=%gw_b_name, "Opening channel with {sats_per_side} sats on each side...");
         let txid = gw_a
             .client()
@@ -746,7 +762,7 @@ pub async fn open_channels_between_gateways(
     )
     .await?;
 
-    for ((gw_a, _gw_a_name), (gw_b, _gw_b_name)) in &gateway_pairs {
+    for ((gw_a, _gw_a_name), (gw_b, _gw_b_name)) in gateway_pairs {
         let gw_a_node_pubkey = gw_a.client().lightning_pubkey().await?;
         let gw_b_node_pubkey = gw_b.client().lightning_pubkey().await?;
 
