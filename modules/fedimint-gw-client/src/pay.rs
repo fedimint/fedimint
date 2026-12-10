@@ -538,7 +538,8 @@ impl GatewayPayInvoice {
 
         // A payment the node already knows resolves through `pay`'s
         // idempotent resume path, which never re-dispatches, so a drifted
-        // timelock or expiry gate only refuses a dispatch that never happened.
+        // fee, timelock, or expiry gate only refuses a dispatch that never
+        // happened.
         if let Err(error) = &buy_preimage.fresh_dispatch
             && !context
                 .lightning_manager
@@ -753,7 +754,11 @@ impl GatewayPayInvoice {
         let necessary_contract_amount = payment_amount
             .checked_add(gateway_fee)
             .ok_or(OutgoingContractError::InvoiceAmountTooLarge)?;
-        if account.amount < necessary_contract_amount {
+
+        // A contract that does not even cover the submitted invoice principal
+        // could never have been accepted under any non-negative routing fee,
+        // so fail validation outright rather than recording a soft refusal.
+        if account.amount < payment_amount {
             return Err(OutgoingContractError::Underfunded(
                 necessary_contract_amount,
                 account.amount,
@@ -769,21 +774,28 @@ impl GatewayPayInvoice {
             .and_then(|delta| delta.checked_sub(TIMELOCK_DELTA))
             .filter(|max_delay| *max_delay > 0);
 
-        // The timelock budget and invoice expiry drift with the chain tip and
-        // the wall clock, and this validation re-runs from scratch whenever
-        // the state machine restarts. Failing validation outright would
-        // cancel a payment that may have been dispatched before a crash and
-        // still be in flight -- one that settles or fails regardless of
-        // either gate -- returning the escrow while the payment can still
-        // claim it. They are therefore recorded as a refusal that each rail
-        // consults only before dispatching fresh; anything already started
-        // resumes unconditionally.
-        let fresh_dispatch = match max_delay {
-            None => Err(OutgoingContractError::TimeoutTooClose),
-            Some(_) if payment_data.is_expired() => Err(OutgoingContractError::InvoiceExpired(
-                payment_data.expiry_timestamp(),
-            )),
-            Some(max_delay) => Ok(max_delay),
+        // Routing fees, timelock budget, and invoice expiry all drift after
+        // intake (when the operator raises fees, blocks advance, or wall-clock
+        // time passes), and this validation re-runs from scratch whenever the
+        // state machine restarts. Failing validation outright would cancel a
+        // payment that may have been dispatched before a crash and still be in
+        // flight -- one that settles or fails regardless of those gates --
+        // returning the escrow while the payment can still settle. They are
+        // therefore recorded as a refusal that each rail consults only before
+        // dispatching fresh; anything already started resumes unconditionally.
+        let fresh_dispatch = if account.amount < necessary_contract_amount {
+            Err(OutgoingContractError::Underfunded(
+                necessary_contract_amount,
+                account.amount,
+            ))
+        } else {
+            match max_delay {
+                None => Err(OutgoingContractError::TimeoutTooClose),
+                Some(_) if payment_data.is_expired() => Err(OutgoingContractError::InvoiceExpired(
+                    payment_data.expiry_timestamp(),
+                )),
+                Some(max_delay) => Ok(max_delay),
+            }
         };
 
         Ok(PaymentParameters {
@@ -797,9 +809,10 @@ impl GatewayPayInvoice {
 #[derive(Debug, Clone, Eq, PartialEq, Decodable, Encodable, Serialize, Deserialize)]
 struct PaymentParameters {
     /// `Ok` carries the CLTV budget a fresh dispatch must respect. `Err` means
-    /// a drifted pre-dispatch gate (timelock budget or invoice expiry) forbids
-    /// starting one. Each rail consults this only before initiating; a
-    /// dispatch that already exists resumes unconditionally.
+    /// a drifted pre-dispatch gate (routing fee coverage, timelock budget, or
+    /// invoice expiry) forbids starting one. Each rail consults this only
+    /// before initiating; a dispatch that already exists resumes
+    /// unconditionally.
     fresh_dispatch: Result<u64, OutgoingContractError>,
     max_send_amount: Amount,
     payment_data: PaymentData,
