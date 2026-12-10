@@ -1,7 +1,7 @@
 use std::cmp;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use bitcoin::ScriptBuf;
 use fedimint_api_client::api::{DynModuleApi, FederationError};
@@ -16,9 +16,10 @@ use fedimint_core::db::{
 use fedimint_core::envs::is_running_in_test_env;
 use fedimint_core::module::Amounts;
 use fedimint_core::task::sleep;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::txoproof::TxOutProof;
 use fedimint_core::util::FmtCompact as _;
-use fedimint_core::{BitcoinHash, TransactionId, secp256k1, time};
+use fedimint_core::{BitcoinHash, TransactionId, secp256k1};
 use fedimint_logging::LOG_CLIENT_MODULE_WALLET;
 use fedimint_wallet_common::WalletInput;
 use fedimint_wallet_common::txoproof::{PegInProof, PegInProofError};
@@ -41,17 +42,17 @@ use crate::{DepositProgress, WalletClientModule, WalletClientModuleData};
 #[derive(Debug, Clone)]
 struct NextActions {
     /// Current time
-    now: SystemTime,
+    now: UnixTimestamp,
     /// Index keys due for a check
     due: Vec<(PegInTweakIndexKey, PegInTweakIndexData)>,
     /// Nearest key that is not due yet
-    next: Option<SystemTime>,
+    next: Option<UnixTimestamp>,
 }
 
 impl NextActions {
     pub fn new() -> Self {
         Self {
-            now: time::now(),
+            now: UnixTimestamp::now(),
             due: vec![],
             next: None,
         }
@@ -140,10 +141,10 @@ pub(crate) async fn run_peg_in_monitor(
         )
         .await;
 
-        let now = time::now();
+        let now = UnixTimestamp::now();
         let next_wakeup = NextActions::from_db_state(&db).await.next.unwrap_or_else(||
             /* for simplicity just wake up every hour, even when there's no need */
-              now + Duration::from_hours(1));
+              now.saturating_add(Duration::from_hours(1)));
         // When this iteration was signal-driven (manual recheck, new
         // address allocation) drop the `min_sleep` floor so the natural
         // retry_delay_vec drives timing — relevant for fresh addresses
@@ -155,9 +156,11 @@ pub(crate) async fn run_peg_in_monitor(
             min_sleep
         };
         next_wakeup_duration = next_wakeup
-            .duration_since(now)
+            .checked_duration_since(now)
             .unwrap_or_default()
-            .max(effective_min_sleep);
+            .max(effective_min_sleep)
+            // Re-read distant deadlines instead of exceeding a browser timer's range.
+            .min(Duration::from_hours(24));
     }
 }
 
@@ -197,11 +200,11 @@ async fn check_and_claim_idx_pegins(
     due_val: PegInTweakIndexData,
     pengin_claimed_sender: &watch::Sender<()>,
 ) {
-    let now = time::now();
+    let now = UnixTimestamp::now();
     match check_idx_pegins(data, due_key.0, btc_rpc, module_api, db, client_ctx).await {
         Ok(outcomes) => {
             let next_check_time = CheckOutcome::retry_delay_vec(&outcomes, due_val.creation_time)
-                .map(|duration| now + duration);
+                .map(|duration| now.saturating_add(duration));
             db
                 .autocommit(
                     |dbtx, _| {
@@ -248,7 +251,7 @@ async fn check_and_claim_idx_pegins(
                             trace!(
                                 target: LOG_CLIENT_MODULE_WALLET,
                                 tweak_idx=%due_key.0,
-                                due_in_secs=?merged_next_check_time.map(|next_check_time| next_check_time.duration_since(now).unwrap_or_default().as_secs()),
+                                due_in_secs=?merged_next_check_time.map(|next_check_time| next_check_time.checked_duration_since(now).unwrap_or_default().as_secs()),
                                 data=?peg_in_tweak_index_data,
                                 "Updating"
                             );
@@ -318,7 +321,10 @@ impl CheckOutcome {
     /// This time is intended to be persisted in the database.
     ///
     /// None means "no need to check anymore".
-    fn retry_delay_vec(outcomes: &[CheckOutcome], creation_time: SystemTime) -> Option<Duration> {
+    fn retry_delay_vec(
+        outcomes: &[CheckOutcome],
+        creation_time: UnixTimestamp,
+    ) -> Option<Duration> {
         // If the address was allocated, but nothing was ever received or even detected
         // on it yet, check again in time proportional to the age of the
         // address.
@@ -327,8 +333,10 @@ impl CheckOutcome {
                 // When testing we usually send deposits right away, so check more aggressively.
                 return Some(Duration::from_millis(100));
             }
-            let now = time::now();
-            let age = now.duration_since(creation_time).unwrap_or_default();
+            let now = UnixTimestamp::now();
+            let age = now
+                .checked_duration_since(creation_time)
+                .unwrap_or_default();
             return Some(age / 10);
         }
 

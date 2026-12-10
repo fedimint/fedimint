@@ -12,7 +12,7 @@ use fedimint_core::{BitcoinHash as _, IdxRange, TransactionId};
 use super::{
     Database, Duration, LegacyP2PConnectionStatus, MAX_BACKUP_FUTURE_TIMESTAMP_SECS,
     MAX_OUTPUTS_OUTCOMES_BATCH, OutPointRange, P2PConnectionState, P2PConnectionStatus, PeerId,
-    ScheduledShutdown, ShutdownRequest, SystemTime, backup_timestamp_is_too_far_in_future,
+    ScheduledShutdown, ShutdownRequest, UnixTimestamp, backup_timestamp_is_too_far_in_future,
     checked_outputs_outcomes_count, legacy_peer_status, schedule_shutdown_after, secp256k1,
     sign_guardian_metadata_preserving_iroh_endpoint, watch,
 };
@@ -218,16 +218,12 @@ fn legacy_peer_status_flags_peers_lagging_the_session_count() {
 
 #[test]
 fn backup_timestamp_future_limit_is_strict() {
-    let now = SystemTime::UNIX_EPOCH;
-    let at_limit = now
-        .checked_add(Duration::from_secs(MAX_BACKUP_FUTURE_TIMESTAMP_SECS))
-        .expect("UNIX epoch plus one hour is representable");
-    let beyond_limit = at_limit
-        .checked_add(Duration::from_nanos(1))
-        .expect("one nanosecond past the limit is representable");
-    let past = now
-        .checked_sub(Duration::from_nanos(1))
-        .expect("one nanosecond before the UNIX epoch is representable");
+    let timestamp = UnixTimestamp::from_duration_since_epoch;
+    let now = timestamp(Duration::from_secs(1));
+    let limit = Duration::from_secs(1 + MAX_BACKUP_FUTURE_TIMESTAMP_SECS);
+    let at_limit = timestamp(limit);
+    let beyond_limit = timestamp(limit + Duration::from_nanos(1));
+    let past = timestamp(Duration::ZERO);
 
     assert!(!backup_timestamp_is_too_far_in_future(now, now));
     assert!(!backup_timestamp_is_too_far_in_future(past, now));

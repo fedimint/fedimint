@@ -1,11 +1,10 @@
 use std::fmt::Debug;
 use std::io::Cursor;
+use std::time::Duration;
 
 use super::{
-    DecodeContext, DecodeError, Duration, MAX_DECODE_SIZE, ModuleDecoderRegistry, UNIX_EPOCH,
-    decode_field_from_finite_reader, decode_legacy_option_system_time_from_finite_reader,
-    decode_legacy_system_time_from_finite_reader, encode_legacy_option_system_time,
-    encode_legacy_system_time, with_decoding_context,
+    DecodeContext, DecodeError, MAX_DECODE_SIZE, ModuleDecoderRegistry,
+    decode_field_from_finite_reader,
 };
 use crate::encoding::{Decodable, Encodable};
 use crate::module::registry::ModuleRegistry;
@@ -164,26 +163,9 @@ fn test_derive_tuple_struct() {
 }
 
 #[test_log::test]
-fn test_legacy_system_time_encoding() {
-    let time = UNIX_EPOCH + Duration::new(42, 100);
-    let expected = [42, 100];
-    let mut bytes = vec![];
-    encode_legacy_system_time(&time, &mut bytes).expect("encoding to a vector cannot fail");
-    assert_eq!(bytes, expected);
-
-    let mut cursor = Cursor::new(expected);
-    let decoded = decode_legacy_system_time_from_finite_reader(
-        &mut cursor,
-        &ModuleDecoderRegistry::default(),
-    )
-    .expect("valid encoding");
-    assert_eq!(decoded, time);
-}
-
-#[test_log::test]
 fn test_client_backup_snapshot_uses_legacy_system_time_encoding() {
     let reference = crate::backup::ClientBackupSnapshot {
-        timestamp: UNIX_EPOCH + Duration::new(42, 100),
+        timestamp: crate::time::UnixTimestamp::from_duration_since_epoch(Duration::new(42, 100)),
         data: vec![1, 2, 3],
     };
     let expected = [42, 100, 3, 1, 2, 3];
@@ -191,99 +173,57 @@ fn test_client_backup_snapshot_uses_legacy_system_time_encoding() {
     test_roundtrip_expected(&reference, &expected);
 }
 
-#[test_log::test]
-fn test_legacy_optional_system_time_encoding() {
-    let time = Some(UNIX_EPOCH + Duration::new(42, 100));
-    let expected = [1, 42, 100];
-    let mut bytes = vec![];
-    encode_legacy_option_system_time(&time, &mut bytes).expect("encoding to a vector cannot fail");
-    assert_eq!(bytes, expected);
+#[test]
+fn timestamp_preserves_full_range_and_rejects_invalid_nanos() {
+    use crate::time::UnixTimestamp;
 
-    let mut cursor = Cursor::new(expected);
-    let decoded = decode_legacy_option_system_time_from_finite_reader(
-        &mut cursor,
-        &ModuleDecoderRegistry::default(),
-    )
-    .expect("valid encoding");
-    assert_eq!(decoded, time);
-}
-
-#[test_log::test]
-fn test_legacy_optional_system_time_encoding_none() {
-    let mut bytes = vec![];
-    encode_legacy_option_system_time(&None, &mut bytes).expect("encoding to a vector cannot fail");
-    assert_eq!(bytes, [0]);
-
-    let mut cursor = Cursor::new(bytes);
-    let decoded = decode_legacy_option_system_time_from_finite_reader(
-        &mut cursor,
-        &ModuleDecoderRegistry::default(),
-    )
-    .expect("valid encoding");
-    assert_eq!(decoded, None);
-}
-
-#[test_log::test]
-fn test_legacy_optional_system_time_encoding_rejects_invalid_flag() {
-    let error = decode_legacy_option_system_time_from_finite_reader(
-        &mut Cursor::new([2]),
-        &ModuleDecoderRegistry::default(),
-    )
-    .expect_err("invalid option flag must fail");
+    let registry = ModuleDecoderRegistry::default();
+    // BigSize u64::MAX followed by BigSize 999,999,999.
+    let bytes = [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x3b, 0x9a, 0xc9, 0xff,
+    ];
+    let timestamp = UnixTimestamp::consensus_decode_whole(&bytes, &registry).unwrap();
+    assert_eq!(timestamp.duration_since_epoch(), Duration::MAX);
+    assert_eq!(timestamp.consensus_encode_to_vec(), bytes);
+    let json = serde_json::json!({"secs_since_epoch": u64::MAX, "nanos_since_epoch": 999_999_999});
+    assert_eq!(serde_json::to_value(timestamp).unwrap(), json);
     assert_eq!(
-        error.to_string(),
-        "Invalid flag for option enum, expected 0 or 1"
+        serde_json::from_value::<UnixTimestamp>(json).unwrap(),
+        timestamp
     );
-}
-
-#[test_log::test]
-fn test_legacy_system_time_field_decode_adds_context() {
-    let error = with_decoding_context(
-        decode_legacy_system_time_from_finite_reader(
-            &mut Cursor::new([42]),
-            &ModuleDecoderRegistry::default(),
-        ),
-        "Decoding named block field: Test{ ... timestamp ... }",
-    )
-    .expect_err("truncated timestamp must fail");
     assert!(
-        error
-            .to_string()
-            .contains("Decoding named block field: Test{ ... timestamp ... }")
+        UnixTimestamp::consensus_decode_whole(&[0, 0xfe, 0x3b, 0x9a, 0xca, 0], &registry).is_err()
+    );
+    assert!(
+        serde_json::from_value::<UnixTimestamp>(serde_json::json!({
+            "secs_since_epoch": 0, "nanos_since_epoch": 1_000_000_000
+        }))
+        .is_err()
     );
 }
 
-#[test_log::test]
-fn test_legacy_system_time_decode_overflow_is_an_error() {
-    // secs = u64::MAX is past what `SystemTime` can represent. No encoder we
-    // ship produces it, but a peer can put any u64 on the wire.
-    let mut bytes = Vec::new();
-    u64::MAX.consensus_encode(&mut bytes).unwrap();
-    0u32.consensus_encode(&mut bytes).unwrap();
-    decode_legacy_system_time_from_finite_reader(
-        &mut Cursor::new(bytes),
-        &ModuleDecoderRegistry::default(),
-    )
-    .expect_err("an unrepresentable timestamp must be a decode error, not a panic");
-}
+#[test]
+fn signed_backup_accepts_legacy_json_and_signing_bytes() {
+    use bitcoin::hashes::{Hash as _, sha256};
+    use secp256k1::{Keypair, Message, SECP256K1};
 
-#[test_log::test]
-fn test_duration_decode_rejects_out_of_range_nsecs() {
-    // secs = u64::MAX with nsecs = 1e9 carries a second and overflows `secs`
-    // inside `Duration::new`; it must be rejected instead.
-    let reg = ModuleDecoderRegistry::default();
-    let mut bad = Vec::new();
-    u64::MAX.consensus_encode(&mut bad).unwrap();
-    1_000_000_000u32.consensus_encode(&mut bad).unwrap();
-    Duration::consensus_decode_partial(&mut Cursor::new(bad), &reg)
-        .expect_err("nsecs of one billion must be rejected");
+    use crate::core::backup::SignedBackupRequest;
 
-    // The largest canonical nsecs must still decode.
-    let mut ok = Vec::new();
-    u64::MAX.consensus_encode(&mut ok).unwrap();
-    999_999_999u32.consensus_encode(&mut ok).unwrap();
-    Duration::consensus_decode_partial(&mut Cursor::new(ok), &reg)
-        .expect("the largest canonical nsecs must decode");
+    let key = Keypair::from_seckey_slice(SECP256K1, &[1; 32]).unwrap();
+    let mut bytes = key.public_key().serialize().to_vec();
+    // Payload length, payload, then BigSize seconds and nanoseconds.
+    bytes.extend_from_slice(&[2, 0xab, 0xcd, 42, 0xfd, 0x01, 0x2d]);
+    let msg = Message::from_digest(sha256::Hash::hash(&bytes).to_byte_array());
+    let signature = SECP256K1.sign_schnorr_no_aux_rand(&msg, &key);
+    let json = serde_json::json!({
+        "id": key.public_key(), "payload": "abcd",
+        "timestamp": {"secs_since_epoch": 42, "nanos_since_epoch": 301},
+        "signature": signature
+    });
+    let signed: SignedBackupRequest = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&signed).unwrap(), json);
+    let request = signed.verify_valid(SECP256K1).unwrap();
+    assert_eq!(request.consensus_encode_to_vec(), bytes);
 }
 
 #[test_log::test]

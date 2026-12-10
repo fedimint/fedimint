@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::str::FromStr;
-use std::time::{Duration, SystemTime};
 
 use axum::Form;
 use axum::extract::{Path, State};
@@ -11,6 +10,7 @@ use bitcoin::address::NetworkUnchecked;
 use fedimint_core::base32::{self, FEDIMINT_PREFIX};
 use fedimint_core::config::FederationId;
 use fedimint_core::invite_code::InviteCode;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::{Amount, BitcoinAmountOrAll, PeerId, TieredCounts};
 use fedimint_gateway_common::{
     DepositAddressPayload, FederationInfo, LeaveFedPayload, ReceiveEcashPayload, SetFeesPayload,
@@ -698,14 +698,11 @@ pub fn render<E: Display>(
     )
 }
 
-fn time_ago(t: SystemTime) -> String {
-    let now = fedimint_core::time::now();
-    let diff = match now.duration_since(t) {
-        Ok(d) => d,
-        Err(_) => Duration::from_secs(0),
-    };
-
-    let secs = diff.as_secs();
+fn time_ago(t: UnixTimestamp) -> String {
+    let secs = UnixTimestamp::now()
+        .checked_duration_since(t)
+        .unwrap_or_default()
+        .as_secs();
 
     match secs {
         0..=59 => format!("{} seconds ago", secs),

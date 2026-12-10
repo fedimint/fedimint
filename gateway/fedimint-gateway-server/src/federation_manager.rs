@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 use bitcoin::secp256k1::Keypair;
 use fedimint_client::ClientHandleArc;
@@ -12,6 +11,7 @@ use fedimint_core::core::Account;
 use fedimint_core::db::{Committable, DatabaseTransaction, NonCommittable};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::AmountUnit;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::{FmtCompact as _, Spanned};
 use fedimint_core::{PeerId, TieredCounts};
 use fedimint_gateway_common::FederationInfo;
@@ -357,7 +357,7 @@ impl FederationManager {
         &self,
         federation_id: &FederationId,
         dbtx: &mut DatabaseTransaction<'_, Committable>,
-        now: SystemTime,
+        now: UnixTimestamp,
     ) {
         if let Some(client) = self.client(federation_id) {
             let metadata: BTreeMap<String, String> = BTreeMap::new();

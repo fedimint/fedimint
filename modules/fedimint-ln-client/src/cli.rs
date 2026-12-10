@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::time::UNIX_EPOCH;
 use std::{ffi, iter};
 
 use clap::{Parser, Subcommand};
@@ -273,11 +272,7 @@ pub(crate) async fn handle_cli_command(
                 .map(|(idx, code)| {
                     let root_public_key = PaymentCodeRootKey(code.root_keypair.public_key());
                     let recurring_payment_code_id = root_public_key.to_payment_code_id();
-                    let creation_timestamp = code
-                        .creation_time
-                        .duration_since(UNIX_EPOCH)
-                        .expect("Time went backwards")
-                        .as_secs();
+                    let creation_timestamp = code.creation_time.duration_since_epoch().as_secs();
                     let code_json = json!({
                         "lnurl": code.code,
                         // TODO: use time_to_iso8601
