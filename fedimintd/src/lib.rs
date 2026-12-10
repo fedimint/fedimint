@@ -63,12 +63,7 @@ use fedimintd_envs::{
     FM_P2P_URL_ENV, FM_PASSWORD_API_ENV, FM_PASSWORD_UI_ENV, FM_SESSION_TIMEOUT_SECS_ENV,
 };
 use futures::FutureExt as _;
-#[cfg(all(
-    not(feature = "jemalloc"),
-    not(any(target_env = "msvc", target_os = "ios", target_os = "android"))
-))]
-use tracing::warn;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::metrics::APP_START_TS;
 
@@ -235,7 +230,10 @@ struct ServerOpts {
     #[arg(long, env = FM_IROH_DNS_ENV, requires = "enable_iroh")]
     iroh_dns: Option<SafeUrl>,
 
-    /// Optional URLs of the Iroh relays to use for registering
+    /// Optional URLs of the Iroh relays the configured client API identity
+    /// registers on. They must serve the Iroh 1.x relay protocol; the default
+    /// relays are used when none are set. The transitional API listener always
+    /// uses the default relays.
     ///
     /// These API relay URLs are public. Do not include credentials, tokens, or
     /// other secrets in any part of a URL.
@@ -307,25 +305,24 @@ struct ServerOpts {
     #[arg(long = "iroh-api-max-requests-per-connection", env = FM_IROH_API_MAX_REQUESTS_PER_CONNECTION_ENV, default_value = "50")]
     iroh_api_max_requests_per_connection: usize,
 
-    /// Enable the transitional Iroh 1.0 API endpoint alongside Iroh 0.35.
-    ///
-    /// For a federation configured with the legacy Iroh API, this is a runtime
-    /// setting independent of the DKG-only `--enable-iroh` option. It is
-    /// enabled by default. Once the endpoint is advertised, it must remain
-    /// enabled.
+    /// Bind address for the transitional Iroh API endpoint, which keeps
+    /// serving the separate Iroh API identity that earlier releases advertised
+    /// to clients until a later release removes it. Defaults to the API bind
+    /// port plus 10.
+    #[arg(long, env = FM_BIND_API_NEXT_ENV)]
+    bind_api_next: Option<SocketAddr>,
+
+    /// Deprecated and ignored: the transitional Iroh API listener always runs.
+    /// Still accepted so that existing configurations keep starting.
     #[arg(
         long,
         env = FM_IROH_NEXT_ENABLE_ENV,
-        default_value_t = true,
+        hide = true,
         action = clap::ArgAction::Set,
         num_args = 0..=1,
         default_missing_value = "true",
     )]
-    enable_iroh_next: bool,
-
-    /// Bind address for the transitional Iroh 1.0 API endpoint
-    #[arg(long, env = FM_BIND_API_NEXT_ENV)]
-    bind_api_next: Option<SocketAddr>,
+    enable_iroh_next: Option<bool>,
 }
 
 impl ServerOpts {
@@ -535,11 +532,20 @@ pub async fn run(
     let enable_iroh = server_opts
         .enable_iroh
         .unwrap_or(!is_running_in_test_env!());
-    let iroh_next_api_settings = if server_opts.enable_iroh_next {
-        Some(IrohNextApiSettings::new(server_opts.bind_api_next))
-    } else {
-        None
-    };
+    // Clients that stored the identity, including ones that stayed offline
+    // through the migration, can only reach us and learn that it is no longer
+    // advertised through this listener, so it always runs for a federation
+    // configured with the Iroh API.
+    let iroh_next_api_settings = IrohNextApiSettings::new(server_opts.bind_api_next);
+
+    if let Some(enable_iroh_next) = server_opts.enable_iroh_next {
+        warn!(
+            target: LOG_SERVER,
+            enable_iroh_next,
+            "Ignoring the deprecated --enable-iroh-next / FM_IROH_NEXT_ENABLE setting: the \
+             transitional Iroh API listener always runs. Remove the setting."
+        );
+    }
 
     let settings = ConfigGenSettings {
         p2p_bind: server_opts.bind_p2p,
