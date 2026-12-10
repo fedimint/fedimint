@@ -22,6 +22,7 @@ use fedimint_core::util::backoff_util::{FibonacciBackoff, api_networking_backoff
 use fedimint_logging::{LOG_CONSENSUS, LOG_NET_PEER};
 use fedimint_server_core::dashboard_ui::P2PConnectionStatus;
 use futures::future::select_all;
+use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -29,7 +30,7 @@ use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::metrics::{PEER_CONNECT_COUNT, PEER_DISCONNECT_COUNT, PEER_MESSAGES_COUNT};
 use crate::net::p2p_connection::{DynConnectionStatusUpdates, DynP2PConnection};
-use crate::net::p2p_connector::DynP2PConnector;
+use crate::net::p2p_connector::{DynP2PConnector, IncomingHandshake};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct P2PConnectionState {
@@ -58,6 +59,9 @@ pub fn p2p_status_channels(peers: Vec<PeerId>) -> (P2PStatusSenders, P2PStatusRe
 
     (senders, receivers)
 }
+
+const MAX_INCOMING_HANDSHAKES: usize = 32;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct ReconnectP2PConnections<M> {
@@ -97,32 +101,55 @@ impl<M: Send + 'static> ReconnectP2PConnections<M> {
             connections.insert(peer_id, connection);
         }
 
-        task_group.spawn_cancellable("handle-incoming-p2p-connections", async move {
-            info!(target: LOG_NET_PEER, "Starting listening task for p2p connections");
-
-            loop {
-                match connector.accept().await {
-                    Ok((peer, connection)) => {
-                        if connection_senders
-                            .get_mut(&peer)
-                            .expect("Authenticating connectors dont return unknown peers")
-                            .send(connection)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    },
-                    Err(err) => {
-                        warn!(target: LOG_NET_PEER, our_id = %identity, err = %err.fmt_compact(), "Error while opening incoming connection");
-                    }
-                }
-            }
-
-            info!(target: LOG_NET_PEER, "Shutting down listening task for p2p connections");
-        });
+        task_group.spawn_cancellable(
+            "handle-incoming-p2p-connections",
+            accept_connections(identity, connector, connection_senders),
+        );
 
         ReconnectP2PConnections { connections }
+    }
+}
+
+/// Drive authentication independently of both the listener and peer queues.
+async fn accept_connections<M: Send + 'static>(
+    identity: PeerId,
+    connector: DynP2PConnector<M>,
+    senders: BTreeMap<PeerId, Sender<DynP2PConnection<M>>>,
+) {
+    let mut handshakes = FuturesUnordered::<tokio::time::Timeout<IncomingHandshake<'_, M>>>::new();
+    let connector = &connector;
+    let next_accept = |backoff| async move {
+        if backoff {
+            sleep(Duration::from_millis(100)).await;
+        }
+        connector.accept().await
+    };
+    // Keep the accept (including any retry delay) alive while completed
+    // handshakes are dispatched. Cancelling the task drops all outstanding work.
+    let accept = next_accept(false);
+    tokio::pin!(accept);
+    loop {
+        tokio::select! {
+            Some(result) = handshakes.next(), if !handshakes.is_empty() => match result {
+                Ok(Ok((peer, connection))) => {
+                    if let Some(sender) = senders.get(&peer) {
+                        // Keep already queued replacements. The next peer need
+                        // not wait for this peer to consume them.
+                        let _ = sender.try_send(connection);
+                    }
+                }
+                Ok(Err(err)) => debug!(target: LOG_NET_PEER, err = %err.fmt_compact(), "Incoming P2P handshake failed"),
+                Err(_) => debug!(target: LOG_NET_PEER, "Incoming P2P handshake timed out"),
+            },
+            result = &mut accept, if handshakes.len() < MAX_INCOMING_HANDSHAKES => {
+                let backoff = result.is_err();
+                match result {
+                    Ok(handshake) => handshakes.push(timeout(HANDSHAKE_TIMEOUT, handshake)),
+                    Err(err) => warn!(target: LOG_NET_PEER, our_id = %identity, err = %err.fmt_compact(), "Error accepting incoming transport"),
+                }
+                accept.set(next_accept(backoff));
+            }
+        }
     }
 }
 
