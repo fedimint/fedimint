@@ -177,6 +177,10 @@ async fn main() -> anyhow::Result<()> {
             })
             .await?;
             poll("concurrent_lnurl_claims", || async {
+                cmd!(client, "dev", "wait", "2")
+                    .run()
+                    .await
+                    .map_err(ControlFlow::Break)?;
                 let balance = client.balance().await.map_err(ControlFlow::Break)?;
                 if balance + 5_000 < client_balance + 60_000 {
                     return Err(ControlFlow::Continue(anyhow::anyhow!(
