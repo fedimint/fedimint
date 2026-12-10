@@ -100,6 +100,7 @@ fn decode_frame<M: Decodable + DeserializeOwned>(bytes: &[u8]) -> anyhow::Result
         return Ok(message);
     }
 
+    // TODO: remove the bincode fallback in 0.15.0
     // Keep the legacy wire format. Use the reader API because bincode 1.3's
     // slice API ignores the configured limit.
     Ok(bincode::options()
@@ -154,9 +155,7 @@ where
     M: Encodable + Decodable + Serialize + DeserializeOwned + Send + 'static,
 {
     async fn send(&self, message: M) -> anyhow::Result<()> {
-        let mut bytes = Vec::new();
-
-        bincode::serialize_into(&mut bytes, &message)?;
+        let bytes = message.consensus_encode_to_vec();
 
         // The locks are never contended by contract — see the trait doc — so
         // a second concurrent caller fails loudly instead of queuing behind
@@ -215,9 +214,7 @@ where
     M: Encodable + Decodable + Serialize + DeserializeOwned + Send + 'static,
 {
     async fn send(&self, message: M) -> anyhow::Result<()> {
-        let mut bytes = Vec::new();
-
-        bincode::serialize_into(&mut bytes, &message)?;
+        let bytes = message.consensus_encode_to_vec();
 
         let mut sink = self.open_uni().await?;
 
@@ -256,9 +253,7 @@ where
     M: Encodable + Decodable + Serialize + DeserializeOwned + Send + 'static,
 {
     async fn send(&self, message: M) -> anyhow::Result<()> {
-        let mut bytes = Vec::new();
-
-        bincode::serialize_into(&mut bytes, &message)?;
+        let bytes = message.consensus_encode_to_vec();
 
         let mut sink = self.open_uni().await?;
 

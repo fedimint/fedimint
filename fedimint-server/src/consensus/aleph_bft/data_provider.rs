@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 use fedimint_core::TransactionId;
 use fedimint_core::config::ALEPH_BFT_UNIT_BYTE_LIMIT;
 use fedimint_core::encoding::Encodable;
-use fedimint_core::secp256k1::schnorr;
 use fedimint_core::session_outcome::ConsensusItem;
-use tokio::sync::watch;
 
 use crate::LOG_CONSENSUS;
 
@@ -26,6 +24,9 @@ const MAX_IDLE_WAIT: Duration = Duration::from_millis(500);
 )]
 pub enum UnitData {
     Batch(Vec<u8>),
+    /// Session signatures are broadcast over p2p now; this variant is only
+    /// still decoded from peers that attach theirs to a unit.
+    // TODO: remove this variant in 0.15.0
     Signature([u8; 64]),
 }
 
@@ -70,7 +71,6 @@ impl UnorderedBatches {
 
 pub struct DataProvider {
     mempool_item_receiver: async_channel::Receiver<ConsensusItem>,
-    signature_receiver: watch::Receiver<Option<schnorr::Signature>>,
     submitted_transactions: BTreeSet<TransactionId>,
     leftover_item: Option<ConsensusItem>,
     timestamp_sender: async_channel::Sender<Instant>,
@@ -81,14 +81,12 @@ pub struct DataProvider {
 impl DataProvider {
     pub fn new(
         mempool_item_receiver: async_channel::Receiver<ConsensusItem>,
-        signature_receiver: watch::Receiver<Option<schnorr::Signature>>,
         timestamp_sender: async_channel::Sender<Instant>,
         is_recovery: bool,
         unordered_batches: UnorderedBatches,
     ) -> Self {
         Self {
             mempool_item_receiver,
-            signature_receiver,
             submitted_transactions: BTreeSet::new(),
             leftover_item: None,
             timestamp_sender,
@@ -104,11 +102,6 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
         let idle_deadline = tokio::time::Instant::now() + MAX_IDLE_WAIT;
 
         loop {
-            // we only attach our signature as no more items can be ordered in this session
-            if let Some(signature) = *self.signature_receiver.borrow() {
-                return Some(UnitData::Signature(signature.serialize()));
-            }
-
             // the length of a vector is encoded in at most 9 bytes
             let mut n_bytes = 9;
             let mut items = Vec::new();
@@ -162,9 +155,8 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
             // We have nothing to order ourselves. As long as a batch of ours still
             // awaits ordering we keep creating units without data such that the
             // broadcast grows the dag and orders it, otherwise there is no work to be
-            // done and we slow down: we wait for an item to be submitted to us or the
-            // session to end, but at most MAX_IDLE_WAIT before creating a unit without
-            // data anyway.
+            // done and we slow down: we wait for an item to be submitted to us, but at
+            // most MAX_IDLE_WAIT before creating a unit without data anyway.
             if !self.unordered_batches.is_empty() {
                 return None;
             }
@@ -176,11 +168,6 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
                         // the sender is dropped as the server shuts down, in which case
                         // we park instead of spinning on the closed channel
                         Err(..) => pending::<()>().await,
-                    }
-                }
-                changed = self.signature_receiver.changed() => {
-                    if changed.is_err() {
-                        pending::<()>().await;
                     }
                 }
                 () = tokio::time::sleep_until(idle_deadline) => return None,
