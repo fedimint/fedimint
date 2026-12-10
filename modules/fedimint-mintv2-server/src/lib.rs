@@ -244,8 +244,12 @@ impl ServerModuleInit for MintInit {
         let mut tbs_agg_pks = BTreeMap::new();
         let mut tbs_pks = BTreeMap::new();
 
-        for denomination in consensus_denominations() {
-            let (poly, sk) = peers.run_dkg_g2().await?;
+        let denominations = consensus_denominations().collect::<Vec<_>>();
+
+        // One batched DKG for all denominations instead of one DKG each
+        let keys = peers.run_dkg_g2_batch(denominations.len()).await?;
+
+        for (denomination, (poly, sk)) in denominations.into_iter().zip(keys) {
 
             tbs_sks.insert(denomination, tbs::SecretKeyShare(sk));
 

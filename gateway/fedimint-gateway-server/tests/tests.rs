@@ -608,6 +608,42 @@ async fn test_gateway_client_intercept_valid_htlc() -> anyhow::Result<()> {
     .await
 }
 
+/// The backup task backs up every federation that has no backup record, and
+/// persists the backup time without holding a gateway database transaction
+/// across the backup (a long-lived transaction hits RocksDB `SnapshotTooOld`).
+/// A federation that was just backed up is not backed up again until the
+/// threshold has passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_gateway_backup_all_federations_records_backup_time() -> anyhow::Result<()> {
+    single_federation_test(|gateway, _, _, _, _| async move {
+        let last_backup_time = || async {
+            Ok::<_, anyhow::Error>(
+                gateway
+                    .handle_get_info()
+                    .await?
+                    .federations
+                    .first()
+                    .expect("Only one federation")
+                    .last_backup_time,
+            )
+        };
+
+        assert_eq!(last_backup_time().await?, None);
+
+        gateway.backup_all_federations().await;
+        let first_backup = last_backup_time()
+            .await?
+            .expect("Backup time must be recorded after a successful backup");
+
+        // Not due again yet, so the record must stay untouched.
+        gateway.backup_all_federations().await;
+        assert_eq!(last_backup_time().await?, Some(first_backup));
+
+        Ok(())
+    })
+    .await
+}
+
 /// `/stop` drains the payments that are still in flight before shutting the
 /// gateway down. It must not hold the state write lock while it does, because
 /// finishing an incoming payment goes through `complete_htlc`, which loops on

@@ -11,7 +11,7 @@ use fedimint_server_core::config::PeerHandleOps;
 use tracing::info;
 
 use super::dkg_g1::run_dkg_g1;
-use super::dkg_g2::run_dkg_g2;
+use super::dkg_g2::run_dkg_g2_batch;
 use super::peer_handle::PeerHandle;
 
 #[async_trait]
@@ -30,12 +30,23 @@ impl PeerHandleOps for PeerHandle<'_> {
     }
 
     async fn run_dkg_g2(&self) -> anyhow::Result<(Vec<G2Projective>, Scalar)> {
+        self.run_dkg_g2_batch(1)
+            .await?
+            .pop()
+            .context("DKG G2 returned no key")
+    }
+
+    async fn run_dkg_g2_batch(
+        &self,
+        count: usize,
+    ) -> anyhow::Result<Vec<(Vec<G2Projective>, Scalar)>> {
         info!(
             target: LOG_NET_PEER_DKG,
+            count,
             "Running distributed key generation for group G2..."
         );
 
-        run_dkg_g2(self.num_peers, self.identity, self.connections).await
+        run_dkg_g2_batch(self.num_peers, self.identity, self.connections, count).await
     }
 
     async fn exchange_bytes(&self, bytes: Vec<u8>) -> anyhow::Result<BTreeMap<PeerId, Vec<u8>>> {
