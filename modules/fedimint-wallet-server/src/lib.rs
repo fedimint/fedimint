@@ -37,8 +37,8 @@ use common::{
     WalletOutput, WalletOutputOutcome, WalletSummary, proprietary_tweak_key,
 };
 use db::{
-    BlockHashByHeightKey, BlockHashByHeightKeyPrefix, BlockHashByHeightValue, RecoveryItemKey,
-    RecoveryItemKeyPrefix,
+    BlockHashByHeightKey, BlockHashByHeightKeyPrefix, BlockHashByHeightValue, ImmatureCoinbaseKey,
+    ImmatureCoinbasePrefix, RecoveryItemKey, RecoveryItemKeyPrefix,
 };
 use envs::get_feerate_multiplier;
 use fedimint_api_client::api::{DynModuleApi, FederationApiExt};
@@ -87,6 +87,7 @@ use fedimint_wallet_common::endpoint_constants::{
     BLOCK_COUNT_ENDPOINT, BLOCK_COUNT_LOCAL_ENDPOINT, MODULE_CONSENSUS_VERSION_ENDPOINT,
     PEG_OUT_FEES_ENDPOINT, RECOVERY_COUNT_ENDPOINT, RECOVERY_SLICE_ENDPOINT, RECOVERY_SLICE_SIZE,
     SUPPORTED_MODULE_CONSENSUS_VERSION_ENDPOINT, UTXO_CONFIRMED_ENDPOINT, WALLET_SUMMARY_ENDPOINT,
+    WALLET_SUMMARY_WITH_MATURITY_ENDPOINT,
 };
 use fedimint_wallet_common::envs::FM_PORT_ESPLORA_ENV;
 use fedimint_wallet_common::keys::CompressedPublicKey;
@@ -272,6 +273,16 @@ impl ModuleInit for WalletInit {
                         (),
                         wallet,
                         "Consensus Version Voting Activation Key"
+                    );
+                }
+                DbKeyPrefix::ImmatureCoinbase => {
+                    push_db_pair_items!(
+                        dbtx,
+                        ImmatureCoinbasePrefix,
+                        ImmatureCoinbaseKey,
+                        Txid,
+                        wallet,
+                        "Immature coinbases"
                     );
                 }
                 DbKeyPrefix::RecoveryItem => {
@@ -1086,7 +1097,7 @@ impl ServerModule for Wallet {
                         // reject a transaction with the wrong network upon attempted peg-out.
                         address.assume_checked().script_pubkey(),
                         vec![],
-                        module.available_utxos(&mut dbtx).await,
+                        eligible_peg_out_utxos(&mut dbtx).await,
                         feerate,
                         &dummy_tweak,
                         None,
@@ -1135,7 +1146,15 @@ impl ServerModule for Wallet {
                 async |module: &Wallet, context, _params: ()| -> WalletSummary {
                     let db = context.db();
                     let mut dbtx = db.begin_transaction_nc().await;
-                    Ok(module.get_wallet_summary(&mut dbtx).await)
+                    // Legacy clients compute custody from spendable UTXOs and change.
+                    Ok(module.wallet_summary_with_exclusions(&mut dbtx, &BTreeSet::new()).await)
+                }
+            },
+            public_api_endpoint! {
+                WALLET_SUMMARY_WITH_MATURITY_ENDPOINT,
+                ApiVersion::new(0, 3),
+                async |module: &Wallet, context, _params: ()| -> WalletSummary {
+                    Ok(module.get_wallet_summary(&mut context.db().begin_transaction_nc().await).await)
                 }
             },
             public_api_endpoint! {
@@ -1578,9 +1597,17 @@ impl Wallet {
                 }
             }
 
-            if self.consensus_module_consensus_version(dbtx).await
-                >= ModuleConsensusVersion::new(2, 2)
-            {
+            let version = self.consensus_module_consensus_version(dbtx).await;
+            update_coinbase_window(
+                dbtx,
+                version,
+                height,
+                self.cfg.consensus.finality_delay,
+                &block,
+            )
+            .await;
+
+            if version >= ModuleConsensusVersion::new(2, 2) {
                 for transaction in &block.txdata {
                     // We maintain the subset of unspent P2WSH transaction outputs created
                     // since the module was running on the new consensus version, which might be
@@ -1773,7 +1800,7 @@ impl Wallet {
                 // is fine here since we validate it in `process_output()`.
                 peg_out.recipient.clone().assume_checked().script_pubkey(),
                 vec![],
-                self.available_utxos(dbtx).await,
+                eligible_peg_out_utxos(dbtx).await,
                 peg_out.fees.fee_rate,
                 change_tweak,
                 None,
@@ -1789,7 +1816,7 @@ impl Wallet {
                     tx.peg_out_amount,
                     tx.destination,
                     tx.selected_utxos,
-                    self.available_utxos(dbtx).await,
+                    eligible_peg_out_utxos(dbtx).await,
                     tx.fees.fee_rate,
                     change_tweak,
                     Some(rbf.clone()),
@@ -1820,6 +1847,15 @@ impl Wallet {
     }
 
     async fn get_wallet_summary(&self, dbtx: &mut DatabaseTransaction<'_>) -> WalletSummary {
+        let immature = immature_coinbase_txids(dbtx).await;
+        self.wallet_summary_with_exclusions(dbtx, &immature).await
+    }
+
+    async fn wallet_summary_with_exclusions(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        immature: &BTreeSet<Txid>,
+    ) -> WalletSummary {
         fn partition_peg_out_and_change(
             transactions: Vec<Transaction>,
         ) -> (Vec<TxOutputSummary>, Vec<TxOutputSummary>) {
@@ -1852,7 +1888,7 @@ impl Wallet {
             (peg_out_txos, change_utxos)
         }
 
-        let spendable_utxos = self
+        let (spendable_utxos, immature_coinbase_utxos) = self
             .available_utxos(dbtx)
             .await
             .iter()
@@ -1860,7 +1896,7 @@ impl Wallet {
                 outpoint: utxo_key.0,
                 amount: spendable_utxo.amount,
             })
-            .collect::<Vec<_>>();
+            .partition(|output| !immature.contains(&output.outpoint.txid));
 
         // constructed peg-outs without threshold signatures
         let unsigned_transactions = dbtx
@@ -1886,6 +1922,7 @@ impl Wallet {
 
         WalletSummary {
             spendable_utxos,
+            immature_coinbase_utxos,
             unsigned_peg_out_txos,
             unsigned_change_utxos,
             unconfirmed_peg_out_txos,
@@ -2599,3 +2636,51 @@ impl Serialize for UnsignedTransaction {
 
 #[cfg(test)]
 mod tests;
+
+/// Advance the maturity window by one scanned block. Scanning height `h`
+/// requires a tip of at least `h + finality_delay`; the withdrawal can be
+/// mined in the following block. No additional Bitcoin RPCs are needed.
+async fn update_coinbase_window(
+    dbtx: &mut DatabaseTransaction<'_>,
+    version: ModuleConsensusVersion,
+    height: u32,
+    finality_delay: u32,
+    block: &bitcoin::Block,
+) {
+    let wait =
+        bitcoin::constants::COINBASE_MATURITY.saturating_sub(finality_delay.saturating_add(1));
+    // Leave pre-activation blocks and existing claims untouched.
+    if version < common::COINBASE_MATURITY_MODULE_CONSENSUS_VERSION || wait == 0 {
+        return;
+    }
+    if let Some(mature) = height.checked_sub(wait) {
+        dbtx.remove_entry(&ImmatureCoinbaseKey(mature)).await;
+    }
+    // Legacy proofs use the configured descriptor, which need not match the
+    // script filter used by the newer deposit index. Track all script types.
+    if let Some(coinbase) = block.coinbase().filter(|tx| tx.is_coinbase()) {
+        dbtx.insert_new_entry(&ImmatureCoinbaseKey(height), &coinbase.compute_txid())
+            .await;
+    }
+}
+
+/// Keep the claims and their accounting intact; only coin selection needs to
+/// wait.
+async fn eligible_peg_out_utxos(
+    dbtx: &mut DatabaseTransaction<'_>,
+) -> Vec<(UTXOKey, SpendableUTXO)> {
+    let immature = immature_coinbase_txids(dbtx).await;
+    dbtx.find_by_prefix(&UTXOPrefixKey)
+        .await
+        .filter(|(key, _)| std::future::ready(!immature.contains(&key.0.txid)))
+        .collect()
+        .await
+}
+
+async fn immature_coinbase_txids(dbtx: &mut DatabaseTransaction<'_>) -> BTreeSet<Txid> {
+    dbtx.find_by_prefix(&ImmatureCoinbasePrefix)
+        .await
+        .map(|(_, txid)| txid)
+        .collect()
+        .await
+}

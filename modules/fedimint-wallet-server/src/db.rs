@@ -38,6 +38,7 @@ pub enum DbKeyPrefix {
     // was started with fedimint 0.8 or later
     BlockHashByHeight = 0x43,
     RecoveryItem = 0x44,
+    ImmatureCoinbase = 0x45,
 }
 
 impl std::fmt::Display for DbKeyPrefix {
@@ -372,3 +373,21 @@ pub async fn migrate_to_v3(
 
     Ok(())
 }
+
+/// Height of a scanned block whose coinbase is still immature.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct ImmatureCoinbaseKey(pub u32);
+
+/// Selects the bounded set of coinbase transactions still waiting to mature.
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct ImmatureCoinbasePrefix;
+
+impl_db_record!(
+    key = ImmatureCoinbaseKey,
+    value = Txid,
+    db_prefix = DbKeyPrefix::ImmatureCoinbase
+);
+impl_db_lookup!(
+    key = ImmatureCoinbaseKey,
+    query_prefix = ImmatureCoinbasePrefix
+);
