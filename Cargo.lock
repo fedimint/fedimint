@@ -4604,6 +4604,7 @@ dependencies = [
  "anyhow",
  "devimint",
  "fedimint-lnurl",
+ "futures",
  "lightning-invoice",
  "reqwest 0.12.28",
  "serde_json",

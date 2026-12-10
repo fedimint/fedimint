@@ -34,7 +34,7 @@ use fedimint_mint_client::MintClientInit;
 use futures::StreamExt;
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Sha256};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, RwLock, watch};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tracing::{debug, info, warn};
 
 use crate::db::{
@@ -52,6 +52,10 @@ pub struct RecurringInvoiceServer {
     clients: Arc<RwLock<HashMap<FederationId, ClientHandleArc>>>,
     gateway_cache: Arc<RwLock<HashMap<FederationId, watch::Receiver<Vec<CachedGateway>>>>>,
     invoice_generated: Arc<Notify>,
+    /// One lock per payment code, held while an invoice index is picked and its
+    /// operation created, so concurrent requests to one code use different
+    /// indices
+    invoice_creation_locks: Arc<std::sync::Mutex<HashMap<PaymentCodeId, Arc<Mutex<()>>>>>,
     base_url: SafeUrl,
 }
 
@@ -103,6 +107,7 @@ impl RecurringInvoiceServer {
             clients: Arc::new(RwLock::new(clients)),
             gateway_cache: Arc::new(RwLock::new(gateway_cache)),
             invoice_generated: Arc::new(Default::default()),
+            invoice_creation_locks: Arc::new(Default::default()),
             base_url,
             connectors,
         };
@@ -309,6 +314,18 @@ impl RecurringInvoiceServer {
             .get_cached_gateway(payment_code.federation_id, amount)
             .await?;
 
+        // The operation id derives from the invoice index, and the client keeps
+        // the operation outside this transaction. Two requests that read the same
+        // index would create the same operation, and the second one fails.
+        let invoice_creation_lock = self
+            .invoice_creation_locks
+            .lock()
+            .expect("locking failed")
+            .entry(payment_code_id)
+            .or_default()
+            .clone();
+        let invoice_creation_guard = invoice_creation_lock.lock().await;
+
         let (operation_id, invoice) = self
             .db
             .autocommit(
@@ -398,6 +415,7 @@ impl RecurringInvoiceServer {
             )
             .await
             .unwrap_autocommit()?;
+        drop(invoice_creation_guard);
 
         await_invoice_confirmed(&federation_client.get_ln_module()?, operation_id).await?;
 
