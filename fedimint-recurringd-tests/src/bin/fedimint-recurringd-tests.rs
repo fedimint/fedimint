@@ -176,6 +176,16 @@ async fn main() -> anyhow::Result<()> {
                 Ok(())
             })
             .await?;
+            poll("concurrent_lnurl_claims", || async {
+                let balance = client.balance().await.map_err(ControlFlow::Break)?;
+                if balance + 5_000 < client_balance + 60_000 {
+                    return Err(ControlFlow::Continue(anyhow::anyhow!(
+                        "balance {balance} not yet credited"
+                    )));
+                }
+                Ok(())
+            })
+            .await?;
             let balance_after_concurrent = client.balance().await?;
             almost_equal(balance_after_concurrent, client_balance + 60_000, 5_000).unwrap();
 
