@@ -61,6 +61,13 @@ pub enum PublicGatewayError {
     ReceiveDisabled {
         federation_id_prefix: FederationIdPrefix,
     },
+    #[error(
+        "Invoice amount {amount_msat} msat exceeds the gateway's current inbound capacity of {capacity_msat} msat"
+    )]
+    InboundCapacityExceeded {
+        amount_msat: u64,
+        capacity_msat: u64,
+    },
     #[error("Unexpected Error: {}", OptStacktrace(.0))]
     Unexpected(#[from] anyhow::Error),
 }
@@ -71,10 +78,12 @@ impl IntoResponse for PublicGatewayError {
         // the request back to the client to prevent malicious clients from
         // deducing state about the gateway/lightning node.
         //
-        // Rate limit rejections are the one error a flood of requests emits at
-        // volume, so they are logged at debug level to keep them from spamming
-        // the log.
-        if matches!(self, PublicGatewayError::RateLimited) {
+        // Rate limit and capacity rejections are expected public responses, so
+        // keep them at debug level to avoid spamming the log.
+        if matches!(
+            self,
+            PublicGatewayError::RateLimited | PublicGatewayError::InboundCapacityExceeded { .. }
+        ) {
             debug!(target: LOG_GATEWAY, "{self}");
         } else {
             crit!(target: LOG_GATEWAY, "{self}");
@@ -110,6 +119,11 @@ impl IntoResponse for PublicGatewayError {
             // The policy is public: LNv2 clients learn it from `routing_info`
             // anyway, so naming the federation here reveals nothing new.
             PublicGatewayError::ReceiveDisabled { .. } => {
+                (self.to_string(), StatusCode::BAD_REQUEST)
+            }
+            // Capacity is already public in routing info, so clients can be
+            // told why an invoice request was rejected.
+            PublicGatewayError::InboundCapacityExceeded { .. } => {
                 (self.to_string(), StatusCode::BAD_REQUEST)
             }
             PublicGatewayError::Unexpected(e) => (e.to_string(), StatusCode::BAD_REQUEST),
