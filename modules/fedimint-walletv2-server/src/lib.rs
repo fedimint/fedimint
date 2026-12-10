@@ -12,6 +12,7 @@
 
 pub mod db;
 pub mod envs;
+mod feerate;
 mod metrics;
 mod pending;
 #[cfg(test)]
@@ -100,6 +101,7 @@ use crate::db::{
     BlockCountVoteKey, BlockCountVotePrefix, FeeRateVoteKey, FeeRateVotePrefix, TxInfoKey,
     TxInfoPrefix, UnconfirmedTxKey, UnconfirmedTxPrefix, UnsignedTxKey, UnsignedTxPrefix,
 };
+use crate::feerate::FeeRates;
 use crate::metrics::{
     WALLET_BLOCK_COUNT, WALLET_INOUT_FEES_SATS, WALLET_INOUT_SATS, WALLET_PEGIN_FEES_SATS,
     WALLET_PEGIN_SATS, WALLET_PEGOUT_FEES_SATS, WALLET_PEGOUT_SATS,
@@ -893,7 +895,8 @@ impl ServerModule for Wallet {
                 async |module: &Wallet, context, _params: ()| -> Option<Amount> {
                     let db = context.db();
                     let mut dbtx = db.begin_transaction_nc().await;
-                    Ok(module.send_fee(&mut dbtx).await)
+                    Ok(module.fee(&mut dbtx, module.cfg.consensus.send_tx_vbytes).await
+                        .and_then(|fee| fee.enough_votes.then_some(fee.amount)))
                 }
             },
             public_api_endpoint! {
@@ -902,7 +905,8 @@ impl ServerModule for Wallet {
                 async |module: &Wallet, context, _params: ()| -> Option<Amount> {
                     let db = context.db();
                     let mut dbtx = db.begin_transaction_nc().await;
-                    Ok(module.receive_fee(&mut dbtx).await)
+                    Ok(module.fee(&mut dbtx, module.cfg.consensus.receive_tx_vbytes).await
+                        .and_then(|fee| fee.enough_votes.then_some(fee.amount)))
                 }
             },
             public_api_endpoint! {
@@ -978,6 +982,12 @@ pub struct Wallet {
     /// database, and it is cheap to rebuild from a handful of blocks on
     /// restart.
     pending_outputs: watch::Receiver<PendingOutputs>,
+}
+
+struct Fee {
+    amount: Amount,
+    /// Whether at least one honest vote supports quoting the effective rate.
+    enough_votes: bool,
 }
 
 impl Wallet {
@@ -1279,8 +1289,10 @@ impl Wallet {
     }
 
     pub async fn consensus_feerate(&self, dbtx: &mut DatabaseTransaction<'_>) -> Option<u64> {
-        let num_peers = self.cfg.consensus.bitcoin_pks.to_num_peers();
+        self.fee_rates(dbtx).await.map(|rates| rates.consensus)
+    }
 
+    async fn fee_rates(&self, dbtx: &mut DatabaseTransaction<'_>) -> Option<FeeRates> {
         let mut rates = dbtx
             .find_by_prefix(&FeeRateVotePrefix)
             .await
@@ -1288,13 +1300,7 @@ impl Wallet {
             .collect::<Vec<u64>>()
             .await;
 
-        assert!(rates.len() <= num_peers.total());
-
-        rates.sort_unstable();
-
-        assert!(rates.first() <= rates.last());
-
-        rates.get(num_peers.threshold() - 1).copied()
+        FeeRates::from_votes(self.cfg.consensus.bitcoin_pks.to_num_peers(), &mut rates)
     }
 
     pub async fn consensus_fee(
@@ -1302,6 +1308,10 @@ impl Wallet {
         dbtx: &mut DatabaseTransaction<'_>,
         tx_vbytes: u64,
     ) -> Option<Amount> {
+        self.fee(dbtx, tx_vbytes).await.map(|fee| fee.amount)
+    }
+
+    async fn fee(&self, dbtx: &mut DatabaseTransaction<'_>, tx_vbytes: u64) -> Option<Fee> {
         // The minimum feerate is a protection against a catastrophic error in the
         // feerate estimation and limits the length of the pending transaction stack.
 
@@ -1322,10 +1332,9 @@ impl Wallet {
         // the `stack_vbytes` fold the `expect` below relies on.
         assert!(pending_txs.len() <= 32);
 
-        let feerate = self
-            .consensus_feerate(dbtx)
-            .await?
-            .max(self.cfg.consensus.feerate_base << pending_txs.len());
+        let rates = self.fee_rates(dbtx).await?;
+        let floor = self.cfg.consensus.feerate_base << pending_txs.len();
+        let feerate = rates.consensus.max(floor);
 
         let tx_fee = tx_vbytes.saturating_mul(feerate).saturating_div(1000);
 
@@ -1343,7 +1352,10 @@ impl Wallet {
             .map(|t| t.fee.to_sat())
             .fold(stack_fee, u64::saturating_sub);
 
-        Some(Amount::from_sat(tx_fee.max(stack_fee)))
+        Some(Fee {
+            amount: Amount::from_sat(tx_fee.max(stack_fee)),
+            enough_votes: rates.enough_votes(floor),
+        })
     }
 
     pub async fn send_fee(&self, dbtx: &mut DatabaseTransaction<'_>) -> Option<Amount> {
