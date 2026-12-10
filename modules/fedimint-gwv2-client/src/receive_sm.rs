@@ -303,12 +303,39 @@ impl ReceiveStateMachine {
             return old_state.update(ReceiveSMState::Success(preimage));
         }
 
+        let contract_amount = old_state.common.contract.commitment.amount;
+        // Never submit a refund transaction for a contract whose amount does
+        // not exceed the federation's LNv2 input fee: otherwise `claim_inputs`
+        // would either pull extra ecash from the gateway's wallet to cover the
+        // fee deficit or burn the entire contract on fees for zero change.
+        if contract_amount <= client_ctx.module.cfg.fee_consensus.fee(contract_amount) {
+            warn!(
+                target: LOG_CLIENT_MODULE_GW,
+                amount = %contract_amount,
+                "Not refunding incoming contract, its amount does not exceed the federation refund fee"
+            );
+
+            client_ctx
+                .module
+                .client_ctx
+                .log_event(
+                    &mut dbtx.module_tx(),
+                    IncomingPaymentFailed {
+                        payment_image,
+                        error: "Contract does not exceed the federation refund fee".to_string(),
+                    },
+                )
+                .await;
+
+            return old_state.update(ReceiveSMState::Failure);
+        }
+
         let client_input = ClientInput::<LightningInput> {
             input: LightningInput::V0(LightningInputV0::Incoming(
                 old_state.common.outpoint,
                 agg_decryption_key,
             )),
-            amounts: Amounts::new_bitcoin(old_state.common.contract.commitment.amount),
+            amounts: Amounts::new_bitcoin(contract_amount),
             keys: vec![old_state.common.refund_keypair],
         };
 
@@ -320,18 +347,29 @@ impl ReceiveStateMachine {
             .await
         {
             Ok(outpoints) => outpoints.into_iter().collect(),
-            // The contract is the refund transaction's only input, so this fails
-            // exactly when the federation's fees exceed the contract, leaving nothing
-            // to refund. The gateway keeps the lightning payment it already received
-            // for it, so the loss is bounded by the contract; a panic here would not
-            // be, because it runs in the executor and would take down every payment
-            // this gateway handles for the federation, on every restart.
+            // The contract covers its own LNv2 input fee (checked above), so
+            // reaching this arm means the primary module could not balance the
+            // refund transaction (e.g., consolidation fees exceeded wallet
+            // balance) or building the refund transaction failed locally.
+            // Because refunding means the gateway has no valid preimage and
+            // fails the incoming HTLC / direct swap back, abandoning the
+            // contract loses the unrefunded principal (on top of already-sunk
+            // funding fees). Even so, a panic here would be worse: it runs in
+            // the executor and would take down every payment this gateway
+            // handles for the federation, on every restart.
             Err(err) => {
+                let error_message = if err.is_insufficient_funds() {
+                    format!(
+                        "Primary module could not fund refund transaction: {}",
+                        err.fmt_compact()
+                    )
+                } else {
+                    format!("Failed to build refund transaction: {}", err.fmt_compact())
+                };
                 warn!(
                     target: LOG_CLIENT_MODULE_GW,
-                    err = %err.fmt_compact(),
-                    amount = %old_state.common.contract.commitment.amount,
-                    "Not refunding incoming contract, its amount does not cover the refund fee"
+                    amount = %contract_amount,
+                    "Not refunding incoming contract: {error_message}"
                 );
 
                 client_ctx
@@ -340,13 +378,8 @@ impl ReceiveStateMachine {
                     .log_event(
                         &mut dbtx.module_tx(),
                         IncomingPaymentFailed {
-                            payment_image: old_state
-                                .common
-                                .contract
-                                .commitment
-                                .payment_image
-                                .clone(),
-                            error: "Contract does not cover the refund fee".to_string(),
+                            payment_image,
+                            error: error_message,
                         },
                     )
                     .await;
@@ -361,7 +394,7 @@ impl ReceiveStateMachine {
             .log_event(
                 &mut dbtx.module_tx(),
                 IncomingPaymentFailed {
-                    payment_image: old_state.common.contract.commitment.payment_image.clone(),
+                    payment_image,
                     error: "Failed to decrypt preimage".to_string(),
                 },
             )

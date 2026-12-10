@@ -3654,6 +3654,36 @@ impl Gateway {
             })
     }
 
+    /// Reads the federation's LNv2 `FeeConsensus` and primary Bitcoin module's
+    /// minimum refund change-note cost, dropping the `federation_manager` read
+    /// guard before awaiting `client.config()`.
+    async fn lnv2_refund_floor(
+        &self,
+        federation_id: &FederationId,
+    ) -> Result<Option<(fedimint_lnv2_common::config::FeeConsensus, Amount)>> {
+        let maybe_module = self
+            .federation_manager
+            .read()
+            .await
+            .client(federation_id)
+            .and_then(|client| {
+                let client = client.value().clone();
+                let module = client.get_first_module::<GatewayClientModuleV2>().ok()?;
+                Some((module.cfg.fee_consensus.clone(), client))
+            });
+
+        let Some((lnv2_fee_consensus, client)) = maybe_module else {
+            return Ok(None);
+        };
+
+        let min_change_note_cost = min_refund_change_cost(&client)
+            .await
+            .map_err(|err| PublicGatewayError::LNv2(LNv2Error::IncomingPayment(err)))?;
+        drop(client);
+
+        Ok(Some((lnv2_fee_consensus, min_change_note_cost)))
+    }
+
     /// Whether the gateway currently accepts incoming payments on behalf of
     /// the clients of `federation_id`, as set with `set_payment_policy`. A
     /// federation without a stored config is treated as accepting them, so the
@@ -3803,6 +3833,29 @@ impl Gateway {
         if contract_amount != payload.contract.commitment.amount {
             return Err(PublicGatewayError::LNv2(LNv2Error::IncomingPayment(
                 "The contract amount does not pay the correct amount of fees".to_string(),
+            )));
+        }
+
+        // An incoming contract whose net value after the federation's LNv2
+        // input fee cannot mint even a single change note cannot be refunded
+        // cleanly if the receiver encrypted an invalid preimage: the incoming
+        // HTLC / swap is failed back, and claiming the refund either pulls
+        // extra ecash from the gateway's wallet to cover a fee deficit or
+        // recovers zero ecash.
+        let (lnv2_fee_consensus, min_change_note_cost) = self
+            .lnv2_refund_floor(&payload.federation_id)
+            .await?
+            .ok_or(LNv2Error::IncomingPayment(format!(
+                "Federation {} does not exist",
+                payload.federation_id
+            )))?;
+        if !incoming_contract_covers_refund_fee(
+            contract_amount,
+            &lnv2_fee_consensus,
+            min_change_note_cost,
+        ) {
+            return Err(PublicGatewayError::LNv2(LNv2Error::IncomingPayment(
+                "The contract amount is too small to refund after federation fees".to_string(),
             )));
         }
 
@@ -4436,5 +4489,232 @@ impl IGatewayClientV1 for Gateway {
             .await
             .map_err(GatewayClientV1Error::new)?;
         Ok(Some((contract, client)))
+    }
+}
+
+/// Pure config-based minimum net surplus (after the LNv2 input fee) required
+/// for an incoming-contract refund to issue at least one change note in the
+/// federation's active primary Bitcoin module.
+///
+/// Selects the exact same primary instance as `Client::finalize_transaction`
+/// (`primary_module_for_unit(BITCOIN)`) so dual-mint federations enforce the
+/// floor of the module that will actually issue refund change, and fails closed
+/// if a mint primary module's config cannot be decoded.
+async fn min_refund_change_cost(client: &ClientHandleArc) -> std::result::Result<Amount, String> {
+    let (primary_id, _) = client
+        .primary_module_for_unit(fedimint_core::module::AmountUnit::BITCOIN)
+        .ok_or_else(|| "No primary Bitcoin module configured".to_string())?;
+
+    let config = client.config().await;
+    let module_cfg = config
+        .modules
+        .get(&primary_id)
+        .ok_or_else(|| format!("Missing config for primary Bitcoin module {primary_id}"))?;
+
+    min_refund_change_cost_for_module(module_cfg)
+}
+
+fn min_refund_change_cost_for_module(
+    module_cfg: &fedimint_core::config::ClientModuleConfig,
+) -> std::result::Result<Amount, String> {
+    if module_cfg.kind == fedimint_mintv2_client::common::KIND {
+        let mint_cfg = module_cfg
+            .cast::<fedimint_mintv2_client::common::config::MintClientConfig>()
+            .map_err(|e| format!("Invalid MintV2 client config: {e}"))?;
+        let min_denom = fedimint_mintv2_client::common::config::client_denominations()
+            .next()
+            .expect("client_denominations is non-empty");
+        if !mint_cfg.tbs_agg_pks.contains_key(&min_denom) {
+            return Err(format!(
+                "MintV2 client config is missing issuance key for minimum denomination {}",
+                min_denom.amount()
+            ));
+        }
+        let min_denom = min_denom.amount();
+        return Ok(Amount::from_msats(
+            min_denom
+                .msats
+                .saturating_add(mint_cfg.fee_consensus.fee(min_denom).msats),
+        ));
+    }
+
+    if module_cfg.kind == fedimint_mint_client::common::KIND {
+        let mint_cfg = module_cfg
+            .cast::<fedimint_mint_client::common::config::MintClientConfig>()
+            .map_err(|e| format!("Invalid Mint client config: {e}"))?;
+        let min_denom = mint_cfg
+            .tbs_pks
+            .tiers()
+            .find(|&&tier| tier > Amount::ZERO)
+            .copied()
+            .ok_or_else(|| "Mint client config has no positive denomination tiers".to_string())?;
+        return Ok(Amount::from_msats(
+            min_denom
+                .msats
+                .saturating_add(mint_cfg.fee_consensus.fee(min_denom).msats),
+        ));
+    }
+
+    // Non-mint primary module (e.g. Dummy in unit tests): require strictly
+    // positive net value after the LNv2 input fee.
+    Ok(Amount::from_msats(1))
+}
+
+/// Returns whether an incoming contract of `contract_amount` leaves at least
+/// `min_change_note_cost` after paying the federation's LNv2 input fee.
+fn incoming_contract_covers_refund_fee(
+    contract_amount: Amount,
+    lnv2_fee_consensus: &fedimint_lnv2_common::config::FeeConsensus,
+    min_change_note_cost: Amount,
+) -> bool {
+    contract_amount
+        .checked_sub(lnv2_fee_consensus.fee(contract_amount))
+        .is_some_and(|net| net >= min_change_note_cost)
+}
+
+#[cfg(test)]
+mod refund_floor_tests {
+    use std::collections::BTreeMap;
+
+    use fedimint_core::config::ClientModuleConfig;
+    use fedimint_core::core::ModuleKind;
+    use fedimint_core::encoding::Decodable;
+    use fedimint_core::module::registry::ModuleDecoderRegistry;
+    use fedimint_core::module::{AmountUnit, ModuleConsensusVersion};
+    use fedimint_core::{Amount, Tiered};
+    use fedimint_lnv2_common::config::FeeConsensus as Lnv2FeeConsensus;
+
+    use super::{incoming_contract_covers_refund_fee, min_refund_change_cost_for_module};
+
+    fn test_g2_pk<T: Decodable>() -> T {
+        let mut compressed_identity = [0_u8; 96];
+        compressed_identity[0] = 0xc0;
+        T::consensus_decode_whole(&compressed_identity, &ModuleDecoderRegistry::default())
+            .expect("valid BLS12-381 G2 identity point")
+    }
+
+    fn mint_v1_cfg(
+        kind: ModuleKind,
+        tiers_msat: &[u64],
+        fee_consensus: fedimint_mint_client::common::config::FeeConsensus,
+    ) -> ClientModuleConfig {
+        ClientModuleConfig::from_typed(
+            0,
+            kind,
+            ModuleConsensusVersion::new(0, 0),
+            fedimint_mint_client::common::config::MintClientConfig {
+                tbs_pks: Tiered::from_iter(
+                    tiers_msat
+                        .iter()
+                        .map(|&msat| (Amount::from_msats(msat), test_g2_pk())),
+                ),
+                fee_consensus,
+                peer_tbs_pks: BTreeMap::new(),
+                max_notes_per_denomination: 1,
+            },
+        )
+    }
+
+    fn mint_v2_cfg(
+        with_min_key: bool,
+        fee_consensus: fedimint_mintv2_client::common::config::FeeConsensus,
+    ) -> ClientModuleConfig {
+        let min_denom = fedimint_mintv2_client::common::config::client_denominations()
+            .next()
+            .expect("non-empty");
+        let tbs_agg_pks = if with_min_key {
+            BTreeMap::from([(min_denom, test_g2_pk())])
+        } else {
+            BTreeMap::new()
+        };
+        ClientModuleConfig::from_typed(
+            0,
+            fedimint_mintv2_client::common::KIND,
+            ModuleConsensusVersion::new(0, 0),
+            fedimint_mintv2_client::common::config::MintClientConfig {
+                tbs_agg_pks,
+                tbs_pks: BTreeMap::new(),
+                fee_consensus,
+                amount_unit: AmountUnit::BITCOIN,
+            },
+        )
+    }
+
+    #[test]
+    fn min_refund_change_cost_for_module_reads_mintv1_mintv2_and_dummy_configs() {
+        let v1_kind = fedimint_mint_client::common::KIND;
+        let v1_default_fee =
+            fedimint_mint_client::common::config::FeeConsensus::new(0).expect("valid");
+        let v1_zero_fee = fedimint_mint_client::common::config::FeeConsensus::zero();
+        let v2_default_fee =
+            fedimint_mintv2_client::common::config::FeeConsensus::new(0).expect("valid");
+        let v2_zero_fee = fedimint_mintv2_client::common::config::FeeConsensus::zero();
+
+        for (cfg, expected) in [
+            (
+                mint_v1_cfg(v1_kind.clone(), &[1], v1_default_fee.clone()),
+                101,
+            ),
+            (mint_v1_cfg(v1_kind.clone(), &[4, 8], v1_default_fee), 104),
+            (mint_v1_cfg(v1_kind.clone(), &[1], v1_zero_fee.clone()), 1),
+            (mint_v2_cfg(true, v2_default_fee), 612),
+            (mint_v2_cfg(true, v2_zero_fee.clone()), 512),
+            (
+                mint_v1_cfg(
+                    ModuleKind::from_static_str("dummy"),
+                    &[],
+                    v1_zero_fee.clone(),
+                ),
+                1,
+            ),
+        ] {
+            assert_eq!(
+                min_refund_change_cost_for_module(&cfg).expect("valid config"),
+                Amount::from_msats(expected),
+            );
+        }
+
+        // Missing denomination keys or undecodable mint configs fail closed.
+        for invalid in [
+            mint_v1_cfg(v1_kind, &[], v1_zero_fee.clone()),
+            mint_v2_cfg(false, v2_zero_fee),
+            mint_v1_cfg(fedimint_mintv2_client::common::KIND, &[], v1_zero_fee),
+        ] {
+            assert!(min_refund_change_cost_for_module(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn refund_floor_handles_zero_fee_nonzero_ppm_and_mint_change_costs() {
+        let zero = Lnv2FeeConsensus::zero();
+        let max_ppm = Lnv2FeeConsensus::new(1_000).expect("within range");
+        let base_only = Lnv2FeeConsensus::new(0).expect("within range");
+
+        for (contract_msat, fee, min_change_msat, expected) in [
+            // Zero-fee federation with Dummy primary (1 msat min change).
+            (0, &zero, 1, false),
+            (1, &zero, 1, true),
+            // Base (1_000 msat) + max ppm (1_000 = 0.1%): fee(1_001) == 1_001, fee(1_002) ==
+            // 1_001.
+            (1_000, &max_ppm, 1, false),
+            (1_001, &max_ppm, 1, false),
+            (1_002, &max_ppm, 1, true),
+            // Mint v1 default min change note cost (1 msat + 100 msat fee = 101 msat).
+            (1_100, &base_only, 101, false),
+            (1_101, &base_only, 101, true),
+            // Mint v2 default min change note cost (512 msat + 100 msat fee = 612 msat).
+            (1_611, &base_only, 612, false),
+            (1_612, &base_only, 612, true),
+        ] {
+            assert_eq!(
+                incoming_contract_covers_refund_fee(
+                    Amount::from_msats(contract_msat),
+                    fee,
+                    Amount::from_msats(min_change_msat),
+                ),
+                expected,
+                "contract={contract_msat}, min_change={min_change_msat}",
+            );
+        }
     }
 }
