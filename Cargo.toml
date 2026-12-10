@@ -264,6 +264,7 @@ itertools = "0.14.0"
 jaq-core = "2.1.1"
 jaq-json = { version = "1.1.1", features = ["serde_json"] }
 js-sys = "0.3.83"
+jsonrpc = { version = "0.18.0", features = ["minreq_http"] }
 jsonrpsee = "0.24.9"
 jsonrpsee-core = "0.24.9"
 jsonrpsee-types = "0.26.1"
