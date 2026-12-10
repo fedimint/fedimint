@@ -57,7 +57,7 @@ use fedimint_client::{Client, ClientHandleArc};
 use fedimint_core::base32::{self, FEDIMINT_PREFIX};
 use fedimint_core::config::FederationId;
 use fedimint_core::core::{Account, OperationId};
-use fedimint_core::db::{Committable, Database, DatabaseTransaction, apply_migrations};
+use fedimint_core::db::{Database, DatabaseTransaction, apply_migrations};
 use fedimint_core::envs::is_env_var_set;
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::CommonModuleInit;
@@ -960,12 +960,8 @@ impl Gateway {
                 let mut interval = tokio::time::interval(BACKUP_UPDATE_INTERVAL);
                 interval.tick().await;
                 loop {
-                    {
-                        let mut dbtx = self_copy.gateway_db.begin_transaction().await;
-                        self_copy.backup_all_federations(&mut dbtx).await;
-                        dbtx.commit_tx().await;
-                        interval.tick().await;
-                    }
+                    self_copy.backup_all_federations().await;
+                    interval.tick().await;
                 }
             });
     }
@@ -1020,7 +1016,11 @@ impl Gateway {
     /// Loops through all federations and checks their last save backup time. If
     /// the last saved backup time is past the threshold time, backup the
     /// federation.
-    pub async fn backup_all_federations(&self, dbtx: &mut DatabaseTransaction<'_, Committable>) {
+    ///
+    /// No database transaction is held open while a federation is backed up,
+    /// since that is a network round trip of unbounded duration and the
+    /// transaction's snapshot would become too old to commit against.
+    pub async fn backup_all_federations(&self) {
         /// How long the federation manager should wait to backup the ecash for
         /// each federation
         const BACKUP_THRESHOLD_DURATION: Duration = Duration::from_hours(24);
@@ -1029,17 +1029,40 @@ impl Gateway {
         let threshold = now
             .checked_sub(BACKUP_THRESHOLD_DURATION)
             .expect("Cannot be negative");
-        for (id, last_backup) in dbtx.load_backup_records().await {
-            match last_backup {
-                Some(backup_time) if backup_time < threshold => {
-                    let fed_manager = self.federation_manager.read().await;
-                    fed_manager.backup_federation(&id, dbtx, now).await;
-                }
-                None => {
-                    let fed_manager = self.federation_manager.read().await;
-                    fed_manager.backup_federation(&id, dbtx, now).await;
-                }
-                _ => {}
+
+        let backup_records = self
+            .gateway_db
+            .begin_transaction_nc()
+            .await
+            .load_backup_records()
+            .await;
+
+        for (id, last_backup) in backup_records {
+            if last_backup.is_some_and(|backup_time| threshold <= backup_time) {
+                continue;
+            }
+
+            let backed_up = self
+                .federation_manager
+                .read()
+                .await
+                .backup_federation(&id)
+                .await;
+            if !backed_up {
+                continue;
+            }
+
+            let mut dbtx = self.gateway_db.begin_transaction().await;
+            dbtx.save_federation_backup_record(id, Some(now)).await;
+            // If the record is lost the federation is just backed up again on the next
+            // run, so this is not worth shutting down the gateway for.
+            if let Err(err) = dbtx.commit_tx_result().await {
+                warn!(
+                    target: LOG_GATEWAY,
+                    federation_id = %id,
+                    err = %err.fmt_compact(),
+                    "Failed to save the backup time of a federation"
+                );
             }
         }
     }
