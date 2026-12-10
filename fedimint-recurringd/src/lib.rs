@@ -54,7 +54,7 @@ pub struct RecurringInvoiceServer {
     invoice_generated: Arc<Notify>,
     /// One lock per payment code, held while an invoice index is picked and its
     /// operation created, so concurrent requests to one code use different
-    /// indices
+    /// indices. An entry is removed once no request holds or waits for it.
     invoice_creation_locks: Arc<std::sync::Mutex<HashMap<PaymentCodeId, Arc<Mutex<()>>>>>,
     base_url: SafeUrl,
 }
@@ -326,7 +326,7 @@ impl RecurringInvoiceServer {
             .clone();
         let invoice_creation_guard = invoice_creation_lock.lock().await;
 
-        let (operation_id, invoice) = self
+        let created = self
             .db
             .autocommit(
                 |dbtx, _| {
@@ -414,8 +414,16 @@ impl RecurringInvoiceServer {
                 None,
             )
             .await
-            .unwrap_autocommit()?;
+            .unwrap_autocommit();
         drop(invoice_creation_guard);
+        {
+            let mut locks = self.invoice_creation_locks.lock().expect("locking failed");
+            // Only the map and this request hold it, so no request waits on it
+            if Arc::strong_count(&invoice_creation_lock) == 2 {
+                locks.remove(&payment_code_id);
+            }
+        }
+        let (operation_id, invoice) = created?;
 
         await_invoice_confirmed(&federation_client.get_ln_module()?, operation_id).await?;
 

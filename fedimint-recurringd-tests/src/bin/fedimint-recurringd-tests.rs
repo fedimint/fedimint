@@ -153,6 +153,31 @@ async fn main() -> anyhow::Result<()> {
                 .map(|invoice| *invoice.pr.payment_hash())
                 .collect::<std::collections::HashSet<_>>();
             assert_eq!(concurrent_payment_hashes.len(), 3);
+            for invoice in &concurrent_invoices {
+                gw_ldk_second.client().pay_invoice(invoice.pr.clone()).await?;
+            }
+            poll("concurrent_lnurl_receives", || async {
+                cmd!(client, "dev", "wait", "2")
+                    .run()
+                    .await
+                    .map_err(ControlFlow::Break)?;
+                let invoice_count = cmd!(client, "module", "ln", "lnurl", "invoices", "0")
+                    .out_json()
+                    .await
+                    .map_err(ControlFlow::Break)?["invoices"]
+                    .as_object()
+                    .unwrap()
+                    .len();
+                if invoice_count < 4 {
+                    return Err(ControlFlow::Continue(anyhow::anyhow!(
+                        "{invoice_count} of 4 invoices recognized"
+                    )));
+                }
+                Ok(())
+            })
+            .await?;
+            let balance_after_concurrent = client.balance().await?;
+            almost_equal(balance_after_concurrent, client_balance + 60_000, 5_000).unwrap();
 
             // Exercise LNv1 `module ln pay <lnurl> --all`: a single payment that
             // drains (nearly) the client's whole balance to a second client's
