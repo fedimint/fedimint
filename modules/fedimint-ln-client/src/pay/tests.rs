@@ -19,7 +19,7 @@ use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret, RoutingFees};
 
 use super::{
     Duration, GatewayPayError, LightningPayCommon, LightningPayFunded, PayInvoicePayload,
-    PaymentData,
+    PaymentData, RefundOutcome,
 };
 use crate::{GatewayConnection, LightningClientContext};
 
@@ -260,4 +260,78 @@ async fn outgoing_contract_error_is_not_retried() {
 
     assert_eq!(result, Err(GatewayPayError::OutgoingContractError));
     assert_eq!(gateway.requests(), 1);
+}
+
+/// Decides how a `Funded` state ends once `refund_allowed` resolves, as the
+/// timeout and cancellation transitions do. `gateway_claimed` stands in for the
+/// federation's answer to whether the gateway claimed the contract.
+async fn refund_outcome(
+    gateway_conn: Arc<ScriptedGatewayConnection>,
+    refund_allowed: impl Future<Output = ()>,
+    gateway_claimed: bool,
+) -> RefundOutcome {
+    let (state, _common, context) = funded_state(gateway_conn, Duration::from_hours(1));
+    LightningPayFunded::await_refund_outcome(
+        state.gateway,
+        state.payload,
+        context,
+        refund_allowed,
+        std::future::ready(gateway_claimed),
+    )
+    .await
+}
+
+/// After the timelock or a cancellation, a contract the gateway claimed is not
+/// refunded. The client asks the gateway for the preimage until it answers,
+/// and the payment finishes with it.
+#[tokio::test]
+async fn claimed_contract_finishes_with_the_gateway_preimage() {
+    let unreachable = GatewayPayError::GatewayInternalError {
+        error_code: None,
+        error_message: "connection refused".to_string(),
+    };
+    let gateway = ScriptedGatewayConnection::new(vec![unreachable]);
+
+    let outcome = timeout(
+        Duration::from_secs(10),
+        refund_outcome(gateway.clone(), std::future::ready(()), true),
+    )
+    .await
+    .expect("the claimed contract should resolve once the gateway answers");
+
+    assert_eq!(
+        outcome,
+        RefundOutcome::ClaimedByGateway(Ok(fedimint_core::hex::encode(PREIMAGE)))
+    );
+    assert_eq!(gateway.requests(), 2);
+}
+
+/// A contract the gateway did not claim is refunded without asking the gateway.
+#[tokio::test]
+async fn unclaimed_contract_is_refunded_without_asking_the_gateway() {
+    let gateway = ScriptedGatewayConnection::new(vec![]);
+
+    let outcome = refund_outcome(gateway.clone(), std::future::ready(()), false).await;
+
+    assert_eq!(outcome, RefundOutcome::Refundable);
+    assert_eq!(gateway.requests(), 0);
+}
+
+/// Nothing happens before the timelock passes or the gateway cancels the
+/// contract, even if the gateway has claimed it.
+#[tokio::test]
+async fn refund_outcome_waits_for_timeout_or_cancellation() {
+    let gateway = ScriptedGatewayConnection::new(vec![]);
+
+    let outcome = timeout(
+        Duration::from_millis(200),
+        refund_outcome(gateway.clone(), std::future::pending(), true),
+    )
+    .await;
+
+    assert!(
+        outcome.is_err(),
+        "the outcome should wait for refund_allowed"
+    );
+    assert_eq!(gateway.requests(), 0);
 }

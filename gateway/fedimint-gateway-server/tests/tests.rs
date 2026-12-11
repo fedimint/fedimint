@@ -4370,11 +4370,135 @@ async fn lnv1_payment_claimed_while_gateway_unreachable_succeeds_after_timelock(
     )
     .await?;
 
-    // Let the federation pass the timelock, after which only the client can
-    // spend the contract.
+    // A client that refunds reports it right away after the restart, while
+    // the gateway is still unreachable.
+    drop(pay_sub);
+    let user_client = pass_timelock_and_restart(&fixtures, user_client, timelock).await?;
+    let user_ln = user_client.get_first_module::<LightningClientModule>()?;
+    let mut pay_sub = user_ln.subscribe_ln_pay(pay_op).await?.into_stream();
+    assert_eq!(pay_sub.ok().await?, LnPayState::Created);
+    assert_matches!(pay_sub.ok().await?, LnPayState::Funded { .. });
+    assert!(
+        timeout(Duration::from_secs(10), pay_sub.next())
+            .await
+            .is_err(),
+        "The client must not refund a contract the gateway claimed"
+    );
+
+    // Both the gateway transition and the timeout transition ask this gateway
+    // for the preimage now, so the success below can come from either. The
+    // unit tests in `fedimint-ln-client` cover the timeout transition on its
+    // own.
+    gateway_conn.reachable.store(true, Ordering::SeqCst);
+    let preimage = timeout(Duration::from_secs(60), async {
+        loop {
+            match pay_sub.ok().await? {
+                LnPayState::AwaitingChange => {}
+                LnPayState::Success { preimage } => break anyhow::Ok(preimage),
+                state => panic!("Expected the payment to succeed, got {state:?}"),
+            }
+        }
+    })
+    .await
+    .context("The payment did not succeed once the gateway was reachable")??;
+    assert_eq!(preimage, fedimint_core::hex::encode(MOCK_INVOICE_PREIMAGE));
+
+    Ok(())
+}
+
+/// A client that restarts after the timelock of a contract the gateway never
+/// claimed refunds it, even though it cannot reach the gateway.
+#[tokio::test(flavor = "multi_thread")]
+async fn lnv1_unclaimed_payment_is_refunded_after_timelock_restart() -> anyhow::Result<()> {
+    if Fixtures::is_real_test() {
+        info!(
+            target: LOG_TEST,
+            "Skipping test as mining past the timelock is too slow in real bitcoind setup"
+        );
+        return Ok(());
+    }
+
+    let gateway_conn = Arc::new(UnreachableLnV1GatewayConnection::default());
+    let fixtures = Fixtures::new_primary(DummyClientInit, DummyInit)
+        .with_server_only_module(UnknownInit)
+        .with_module(
+            LightningClientInit {
+                gateway_conn: Some(gateway_conn.clone()),
+            },
+            LightningInit,
+        )
+        .with_module(
+            fedimint_lnv2_client::LightningClientInit::default(),
+            fedimint_lnv2_server::LightningInit,
+        );
+    let fed = fixtures.new_fed_degraded().await;
+    let gateway = fixtures.new_gateway().await;
+    fed.connect_gateway(&gateway).await;
+    let user_client = fed.new_client().await;
+    user_client
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(1000), AmountUnit::BITCOIN)
+        .await;
+
+    let user_ln = user_client.get_first_module::<LightningClientModule>()?;
+    let gateway_id = gateway.http_gateway_id().await;
+    let invoice = FakeLightningTest::new().invoice(sats(250), None)?;
+    let OutgoingLightningPayment { payment_type, .. } =
+        user_pay_invoice(&user_ln, invoice, &gateway_id).await?;
+    let PayType::Lightning(pay_op) = payment_type else {
+        panic!("Expected a Lightning payment");
+    };
+    let mut pay_sub = user_ln.subscribe_ln_pay(pay_op).await?.into_stream();
+    assert_eq!(pay_sub.ok().await?, LnPayState::Created);
+    let LnPayState::Funded {
+        block_height: timelock,
+    } = pay_sub.ok().await?
+    else {
+        panic!("Expected the outgoing contract to be funded");
+    };
+    assert!(user_client.get_balance_for_btc(Account::Primary).await? < sats(1000));
+
+    drop(pay_sub);
+    let user_client = pass_timelock_and_restart(&fixtures, user_client, timelock).await?;
+    let user_ln = user_client.get_first_module::<LightningClientModule>()?;
+    let mut pay_sub = user_ln.subscribe_ln_pay(pay_op).await?.into_stream();
+    assert_eq!(pay_sub.ok().await?, LnPayState::Created);
+    assert_matches!(pay_sub.ok().await?, LnPayState::Funded { .. });
+    timeout(Duration::from_secs(60), async {
+        assert_matches!(pay_sub.ok().await?, LnPayState::WaitingForRefund { .. });
+        assert_matches!(pay_sub.ok().await?, LnPayState::Refunded { .. });
+        anyhow::Ok(())
+    })
+    .await
+    .context("The unclaimed contract was not refunded")??;
+
+    retry(
+        "waiting for the refund to reach the wallet",
+        backoff_util::aggressive_backoff_long(),
+        || async {
+            let balance = user_client.get_balance_for_btc(Account::Primary).await?;
+            anyhow::ensure!(balance == sats(1000), "The balance is still {balance}");
+            Ok(())
+        },
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Mines past `timelock` and waits until the federation's block count passes
+/// it, after which only the client can spend the outgoing contract. Then
+/// restarts `user_client`, so its state machine asks for the block count again
+/// instead of waiting on a request made before the timelock passed.
+async fn pass_timelock_and_restart(
+    fixtures: &Fixtures,
+    user_client: ClientHandleArc,
+    timelock: u32,
+) -> anyhow::Result<ClientHandleArc> {
     let bitcoin = fixtures.bitcoin();
     let blocks_to_timelock = u64::from(timelock).saturating_sub(bitcoin.get_block_count().await);
     bitcoin.mine_blocks(blocks_to_timelock + 12).await;
+    let user_ln = user_client.get_first_module::<LightningClientModule>()?;
     retry(
         "waiting for the federation to pass the timelock",
         backoff_util::aggressive_backoff_long(),
@@ -4393,37 +4517,10 @@ async fn lnv1_payment_claimed_while_gateway_unreachable_succeeds_after_timelock(
     )
     .await?;
 
-    // Restart the client, so its state machine asks for the block count again
-    // instead of waiting on a request made before the timelock passed. A
-    // client that refunds then reports it right away, while the gateway is
-    // still unreachable.
-    drop(pay_sub);
-    let user_client = Arc::new(
+    Ok(Arc::new(
         Arc::try_unwrap(user_client)
             .map_err(|_| anyhow::anyhow!("The test holds the only client handle"))?
             .restart()
             .await?,
-    );
-    let user_ln = user_client.get_first_module::<LightningClientModule>()?;
-    let mut pay_sub = user_ln.subscribe_ln_pay(pay_op).await?.into_stream();
-    assert_eq!(pay_sub.ok().await?, LnPayState::Created);
-    assert_matches!(pay_sub.ok().await?, LnPayState::Funded { .. });
-    assert!(
-        timeout(Duration::from_secs(10), pay_sub.next())
-            .await
-            .is_err(),
-        "The client must not refund a contract the gateway claimed"
-    );
-
-    gateway_conn.reachable.store(true, Ordering::SeqCst);
-    let preimage = loop {
-        match pay_sub.ok().await? {
-            LnPayState::AwaitingChange => {}
-            LnPayState::Success { preimage } => break preimage,
-            state => panic!("Expected the payment to succeed, got {state:?}"),
-        }
-    };
-    assert_eq!(preimage, fedimint_core::hex::encode(MOCK_INVOICE_PREIMAGE));
-
-    Ok(())
+    ))
 }

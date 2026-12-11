@@ -272,16 +272,25 @@ impl LightningPayFunded {
         let payment_hash = *common.invoice.payment_hash();
         let success_common = common.clone();
         let success_context = context.clone();
-        let timeout_common = common.clone();
-        let timeout_global_context = global_context.clone();
+        let cancel_common = common.clone();
+        let cancel_global_context = global_context.clone();
         let cancel_context = context.clone();
+        let timeout_common = common;
+        let timeout_global_context = global_context.clone();
         let timeout_context = context.clone();
-        let timelock_outcome = Self::await_timelock_outcome(
+        let cancel_outcome = Self::await_refund_outcome(
             gateway.clone(),
             payload.clone(),
             context.clone(),
-            global_context.clone(),
-            timelock,
+            await_contract_cancelled(contract_id, global_context.clone()),
+            await_contract_claimed_check(global_context.clone(), contract_id),
+        );
+        let timelock_outcome = Self::await_refund_outcome(
+            gateway.clone(),
+            payload.clone(),
+            context.clone(),
+            await_contract_timeout(global_context.clone(), timelock),
+            await_contract_claimed_check(global_context.clone(), contract_id),
         );
         vec![
             StateTransition::new(
@@ -290,7 +299,7 @@ impl LightningPayFunded {
                     payload,
                     context,
                     self.funding_time,
-                    await_gateway_claim(global_context.clone(), contract_id),
+                    await_gateway_claim(global_context, contract_id),
                 ),
                 move |dbtx, result, old_state| {
                     let success_context = success_context.clone();
@@ -305,86 +314,108 @@ impl LightningPayFunded {
                     ))
                 },
             ),
-            StateTransition::new(
-                await_contract_cancelled(contract_id, global_context.clone()),
-                move |dbtx, (), old_state| {
-                    let cancel_context = cancel_context.clone();
-                    Box::pin(try_refund_outgoing_contract(
-                        old_state,
-                        common.clone(),
-                        dbtx,
-                        global_context.clone(),
-                        format!("Gateway cancelled contract: {contract_id}"),
-                        cancel_context,
-                    ))
-                },
-            ),
+            StateTransition::new(cancel_outcome, move |dbtx, outcome, old_state| {
+                Box::pin(Self::transition_refund_outcome(
+                    outcome,
+                    old_state,
+                    contract_id,
+                    dbtx,
+                    payment_hash,
+                    cancel_common.clone(),
+                    cancel_global_context.clone(),
+                    cancel_context.clone(),
+                    format!("Gateway cancelled contract: {contract_id}"),
+                ))
+            }),
             StateTransition::new(timelock_outcome, move |dbtx, outcome, old_state| {
-                let timeout_context = timeout_context.clone();
-                let timeout_common = timeout_common.clone();
-                let timeout_global_context = timeout_global_context.clone();
-                Box::pin(async move {
-                    match outcome {
-                        TimelockOutcome::Refundable => {
-                            try_refund_outgoing_contract(
-                                old_state,
-                                timeout_common,
-                                dbtx,
-                                timeout_global_context,
-                                format!("Outgoing contract timed out, BlockHeight: {timelock}"),
-                                timeout_context,
-                            )
-                            .await
-                        }
-                        TimelockOutcome::ClaimedByGateway(result) => {
-                            Self::transition_outgoing_contract_execution(
-                                result,
-                                old_state,
-                                contract_id,
-                                dbtx,
-                                payment_hash,
-                                timeout_common,
-                                timeout_context,
-                            )
-                            .await
-                        }
-                    }
-                })
+                Box::pin(Self::transition_refund_outcome(
+                    outcome,
+                    old_state,
+                    contract_id,
+                    dbtx,
+                    payment_hash,
+                    timeout_common.clone(),
+                    timeout_global_context.clone(),
+                    timeout_context.clone(),
+                    format!("Outgoing contract timed out, BlockHeight: {timelock}"),
+                ))
             }),
         ]
     }
 
-    /// Waits for the timelock of the outgoing contract to pass, then finds out
-    /// whether the client can still refund it.
+    /// Waits until the client may refund the outgoing contract, which happens
+    /// when `refund_allowed` resolves: the timelock passes or the gateway
+    /// cancels the contract. Then finds out whether a refund can still work.
     ///
-    /// After the timelock only the client can spend the contract, so its
-    /// balance shows for good whether the gateway claimed it before then. The
+    /// After either event the gateway can no longer claim the contract, so
+    /// `gateway_claimed` shows for good whether it claimed it before. The
     /// gateway can only claim it with the preimage, so a claimed contract means
-    /// the invoice was paid and a refund would be rejected. The client then
-    /// asks the gateway for the preimage, as the gateway transition does,
-    /// instead of refunding.
-    async fn await_timelock_outcome(
+    /// the invoice was paid and the federation would reject a refund. The
+    /// client then asks the gateway for the preimage, as the gateway transition
+    /// does, instead of refunding.
+    async fn await_refund_outcome(
         gateway: LightningGateway,
         payload: PayInvoicePayload,
         context: LightningClientContext,
-        global_context: DynGlobalClientContext,
-        timelock: u32,
-    ) -> TimelockOutcome {
-        await_contract_timeout(global_context.clone(), timelock).await;
+        refund_allowed: impl Future<Output = ()>,
+        gateway_claimed: impl Future<Output = bool>,
+    ) -> RefundOutcome {
+        refund_allowed.await;
 
-        if !outgoing_contract_claimed(&global_context, payload.contract_id).await {
-            return TimelockOutcome::Refundable;
+        if !gateway_claimed.await {
+            return RefundOutcome::Refundable;
         }
 
         info!(
             target: LOG_CLIENT_MODULE_LN,
             contract_id = %payload.contract_id,
-            "Gateway claimed the outgoing contract before its timelock, asking it for the preimage"
+            "Gateway claimed the outgoing contract, asking it for the preimage instead of refunding"
         );
         let result = Self::ask_gateway(&gateway, &payload, &context, || true)
             .await
             .expect("Asking the gateway only stops when told to");
-        TimelockOutcome::ClaimedByGateway(result)
+        RefundOutcome::ClaimedByGateway(result)
+    }
+
+    /// Refunds the outgoing contract, or finishes the payment if the gateway
+    /// claimed it, depending on `outcome`.
+    #[allow(clippy::too_many_arguments)]
+    async fn transition_refund_outcome(
+        outcome: RefundOutcome,
+        old_state: LightningPayStateMachine,
+        contract_id: ContractId,
+        dbtx: &mut ClientSMDatabaseTransaction<'_, '_>,
+        payment_hash: sha256::Hash,
+        common: LightningPayCommon,
+        global_context: DynGlobalClientContext,
+        context: LightningClientContext,
+        refund_reason: String,
+    ) -> LightningPayStateMachine {
+        match outcome {
+            RefundOutcome::Refundable => {
+                try_refund_outgoing_contract(
+                    old_state,
+                    common,
+                    dbtx,
+                    global_context,
+                    refund_reason,
+                    context,
+                )
+                .await
+            }
+            RefundOutcome::ClaimedByGateway(result) => {
+                Self::transition_outgoing_contract_execution(
+                    result,
+                    old_state,
+                    contract_id,
+                    dbtx,
+                    payment_hash,
+                    common,
+                    context,
+                )
+                .await
+            }
+        }
     }
 
     async fn gateway_pay_invoice(
@@ -608,9 +639,10 @@ async fn await_contract_cancelled(contract_id: ContractId, global_context: DynGl
     }
 }
 
-/// What the client finds once the timelock of its outgoing contract has passed.
-#[derive(Debug, Serialize, Deserialize)]
-enum TimelockOutcome {
+/// What the client finds once it may refund its outgoing contract, after the
+/// timelock passed or the gateway cancelled the contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum RefundOutcome {
     /// The contract still holds the funds, so the client refunds them.
     Refundable,
     /// The gateway claimed the contract, so it paid the invoice. Holds the
@@ -634,6 +666,15 @@ async fn await_gateway_claim(global_context: DynGlobalClientContext, contract_id
         )
         .await;
     }
+}
+
+/// Owned version of [`outgoing_contract_claimed`], for use as the
+/// `gateway_claimed` check of [`LightningPayFunded::await_refund_outcome`].
+async fn await_contract_claimed_check(
+    global_context: DynGlobalClientContext,
+    contract_id: ContractId,
+) -> bool {
+    outgoing_contract_claimed(&global_context, contract_id).await
 }
 
 /// Returns whether the gateway claimed the outgoing contract `contract_id`,
