@@ -174,7 +174,6 @@ pub async fn start_iroh_endpoint(
                         incoming,
                         gw_clone.clone(),
                         handlers_clone.clone(),
-                        tg_clone.clone(),
                     ),
                 );
             }
@@ -192,7 +191,6 @@ async fn handle_incoming_iroh_request(
     incoming: Incoming,
     gateway: Arc<Gateway>,
     handlers: Arc<Handlers>,
-    task_group: TaskGroup,
 ) -> anyhow::Result<()> {
     let connection = incoming.accept()?.await?;
     let remote_node_id = &connection.remote_node_id()?;
@@ -203,12 +201,7 @@ async fn handle_incoming_iroh_request(
 
         let (status, body) = run_handler(
             &request.route,
-            handle_request(
-                &request,
-                gateway.clone(),
-                handlers.clone(),
-                task_group.clone(),
-            ),
+            handle_request(&request, gateway.clone(), handlers.clone()),
         )
         .await;
 
@@ -269,15 +262,13 @@ async fn run_handler(
     })
 }
 
-/// Checks if the requested route is authenticated and will reject the request
-/// if the authentication is incorrect. Then it will lookup the specific handler
-/// in `Handlers`, execute it, and return the function's JSON along with an HTTP
-/// status code.
+/// Checks if the requested route is an admin route and rejects it outright if
+/// so. Otherwise looks up the specific handler in `Handlers`, executes it, and
+/// returns the function's JSON along with an HTTP status code.
 pub(crate) async fn handle_request(
     request: &IrohGatewayRequest,
     gateway: Arc<Gateway>,
     handlers: Arc<Handlers>,
-    task_group: TaskGroup,
 ) -> anyhow::Result<(StatusCode, Json<serde_json::Value>)> {
     if matches!(
         gateway.get_state().await,
@@ -289,16 +280,14 @@ pub(crate) async fn handle_request(
         return Ok(unknown_route(&request.route));
     }
 
-    if handlers.is_authenticated(&request.route) && iroh_verify_password(&gateway, request).is_err()
-    {
+    // Admin routes, including `/stop`, are never served over Iroh: unlike the
+    // HTTP admin API, the Iroh endpoint is reachable directly from the public
+    // internet and is not behind the reverse proxy that restricts who can reach
+    // administration. This is rejected before looking at the supplied password
+    // at all, so a correct admin password does not grant access here either.
+    // Local HTTP administration is unaffected.
+    if handlers.is_authenticated(&request.route) {
         return Ok((StatusCode::UNAUTHORIZED, Json(json!(()))));
-    }
-
-    // The STOP endpoint is handled outside of the `Handlers` struct since it has a
-    // different function signature (it needs a `TaskGroup`).
-    if request.route == STOP_ENDPOINT {
-        let body = crate::rpc_server::stop(Extension(task_group), Extension(gateway)).await?;
-        return Ok((StatusCode::OK, body));
     }
 
     // The handlers struct also currently does not support query parameters. The
@@ -397,21 +386,6 @@ fn parse_verify_route(
     let query_map: HashMap<String, String> = url.query_pairs().into_owned().collect();
 
     Some(Ok((payment_hash, query_map)))
-}
-
-/// Verifies if the supplied password in the Iroh request matches the gateway's
-/// password
-fn iroh_verify_password(
-    gateway: &Arc<Gateway>,
-    request: &IrohGatewayRequest,
-) -> anyhow::Result<()> {
-    if let Some(password) = request.password.as_ref()
-        && bcrypt::verify(password, &gateway.bcrypt_password_hash)?
-    {
-        return Ok(());
-    }
-
-    Err(anyhow!("Invalid password"))
 }
 
 #[cfg(test)]
