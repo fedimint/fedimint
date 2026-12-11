@@ -31,7 +31,7 @@ mod types;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Display;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -136,7 +136,7 @@ use tracing::{debug, info, info_span, warn};
 use crate::envs::FM_GATEWAY_MNEMONIC_ENV;
 use crate::error::{AdminGatewayError, LNv1Error, LNv2Error, PublicGatewayError};
 use crate::events::get_events_for_duration;
-use crate::rate_limit::TokenBucketRateLimiter;
+use crate::rate_limit::{PerIpRateLimiter, TokenBucketRateLimiter};
 use crate::registration_health::RegistrationHealthTracker;
 use crate::rpc_server::run_webserver;
 use crate::types::PrettyInterceptPaymentRequest;
@@ -154,6 +154,12 @@ const DEFAULT_INVOICE_RATE_LIMIT_BURST: u32 = 50;
 /// Default sustained number of requests per second to the public invoice
 /// creation endpoint.
 const DEFAULT_INVOICE_RATE_LIMIT_PER_SECOND: u32 = 5;
+
+/// Default maximum burst of login attempts from a single IP.
+const DEFAULT_LOGIN_RATE_LIMIT_BURST: u32 = 5;
+
+/// Default sustained number of login attempts per minute from a single IP.
+const DEFAULT_LOGIN_RATE_LIMIT_PER_MINUTE: u32 = 2;
 
 /// Default Bitcoin network for testing purposes.
 pub const DEFAULT_NETWORK: Network = Network::Regtest;
@@ -313,6 +319,8 @@ impl Gateway {
                 metrics_listen,
                 invoice_rate_limit_burst: DEFAULT_INVOICE_RATE_LIMIT_BURST,
                 invoice_rate_limit_per_second: DEFAULT_INVOICE_RATE_LIMIT_PER_SECOND,
+                login_rate_limit_burst: DEFAULT_LOGIN_RATE_LIMIT_BURST,
+                login_rate_limit_per_minute: DEFAULT_LOGIN_RATE_LIMIT_PER_MINUTE,
             },
             gateway_db,
             client_builder,
@@ -401,6 +409,9 @@ pub struct Gateway {
 
     /// Rate limiter for the public invoice creation endpoint.
     invoice_rate_limiter: Arc<TokenBucketRateLimiter>,
+
+    /// Per-IP rate limiter for admin UI login attempts.
+    login_rate_limiter: Arc<PerIpRateLimiter>,
 
     /// Locks the payment hash of each HOLD invoice whose delivery is being
     /// handled, so that a duplicate delivery is dropped; see
@@ -881,6 +892,10 @@ impl Gateway {
             invoice_rate_limiter: Arc::new(TokenBucketRateLimiter::new(
                 gateway_parameters.invoice_rate_limit_burst,
                 gateway_parameters.invoice_rate_limit_per_second,
+            )),
+            login_rate_limiter: Arc::new(PerIpRateLimiter::new(
+                gateway_parameters.login_rate_limit_burst,
+                gateway_parameters.login_rate_limit_per_minute,
             )),
             lnv2_hold_invoice_lock_pool: Arc::new(lockable::LockPool::new()),
             payment_policy_lock: Arc::new(RwLock::new(())),
@@ -3613,6 +3628,10 @@ impl IAdminGateway for Gateway {
 
     fn get_password_hash(&self) -> String {
         self.bcrypt_password_hash.clone()
+    }
+
+    fn try_acquire_login_rate_limit(&self, ip: IpAddr) -> bool {
+        self.login_rate_limiter.try_acquire(ip)
     }
 
     fn gatewayd_version(&self) -> String {
