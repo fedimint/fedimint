@@ -18,6 +18,7 @@ use crate::envs::{
     FM_API_SECRET_ENV, FM_CLIENT_DIR_ENV, FM_DB_BACKEND_ENV, FM_FEDERATION_SECRET_HEX_ENV,
     FM_IROH_ENABLE_DHT_ENV, FM_OUR_ID_ENV, FM_PASSWORD_API_ENV,
 };
+use crate::iroh_probe::IrohProbeStack;
 use crate::utils::parse_peer_id;
 
 fn parse_wait_duration(seconds: &str) -> anyhow::Result<Duration> {
@@ -371,6 +372,14 @@ Examples:
         require_direct: bool,
     },
 
+    /// Time each phase of reaching guardians over iroh: address lookup,
+    /// relay HTTPS reachability, QUIC handshake, API requests and idle hold
+    ///
+    /// Every probe binds fresh iroh endpoints, so results reflect what a newly
+    /// started client experiences. Probes Iroh 0.35 and Iroh 1.x separately.
+    #[command(name = "iroh-probe")]
+    IrohProbe(IrohProbeArgs),
+
     /// Returns the client config
     Config,
 
@@ -495,4 +504,56 @@ pub(crate) enum VisualizeCmd {
         #[arg(long)]
         limit: Option<usize>,
     },
+}
+
+/// Arguments of `dev iroh-probe`
+#[derive(Debug, Clone, Args)]
+pub(crate) struct IrohProbeArgs {
+    /// Probe the guardians of this federation
+    pub invite_code: Option<String>,
+    /// Read an invite code from a file (`-` for stdin).
+    #[arg(long)]
+    pub invite_code_file: Option<PathBuf>,
+    /// Probe this `iroh://<node-id>` endpoint (repeatable)
+    #[arg(long = "url")]
+    pub urls: Vec<SafeUrl>,
+    /// Probe only the guardians contained in the invite code, without
+    /// downloading the federation config to learn about the others
+    #[arg(long)]
+    pub no_config_download: bool,
+    /// Time limit for downloading the federation config
+    #[arg(long, default_value = "60")]
+    pub config_timeout_seconds: u64,
+    #[arg(long, value_enum, default_value = "both")]
+    pub stack: IrohProbeStack,
+    /// Number of times to probe every endpoint
+    #[arg(long, default_value = "1")]
+    pub rounds: usize,
+    #[arg(long, default_value = "0")]
+    pub round_interval_seconds: u64,
+    /// How long to collect address records for
+    #[arg(long, default_value = "3")]
+    pub lookup_timeout_seconds: u64,
+    #[arg(long, default_value = "30")]
+    pub connect_timeout_seconds: u64,
+    /// API requests to send over each established connection
+    #[arg(long, default_value = "5")]
+    pub requests: usize,
+    #[arg(long, default_value = "200")]
+    pub request_interval_ms: u64,
+    #[arg(long, default_value = "15")]
+    pub request_timeout_seconds: u64,
+    /// Core API method to request
+    #[arg(long, default_value = "session_count")]
+    pub method: String,
+    /// JSON parameters of the API method
+    #[arg(long, default_value = "null")]
+    pub params: String,
+    /// Keep each connection open and idle for this long after the
+    /// requests, reporting whether it got closed
+    #[arg(long, default_value = "0")]
+    pub hold_seconds: u64,
+    /// Exit with an error unless every probe was healthy
+    #[arg(long)]
+    pub require_healthy: bool,
 }

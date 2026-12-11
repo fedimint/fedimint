@@ -102,6 +102,12 @@ impl Opts {
                         },
                 },
             ) => sources.push(Source::credential(invite_code, invite_code_file, true)),
+            // The invite code is optional: endpoints can be given as urls instead.
+            Command::Dev(DevCmd::IrohProbe(args)) => sources.push(Source::credential(
+                &mut args.invite_code,
+                &args.invite_code_file,
+                false,
+            )),
             Command::Client(ClientCmd::Restore {
                 mnemonic,
                 mnemonic_file,

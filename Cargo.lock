@@ -3297,6 +3297,7 @@ dependencies = [
 name = "fedimint-connectors"
 version = "0.14.0-alpha"
 dependencies = [
+ "anyhow",
  "arti-client",
  "async-trait",
  "aws-lc-sys 0.41.0",
@@ -3315,6 +3316,7 @@ dependencies = [
  "jsonrpsee-ws-client",
  "reqwest 0.12.28",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "strum 0.27.1",
  "thiserror 2.0.21",
