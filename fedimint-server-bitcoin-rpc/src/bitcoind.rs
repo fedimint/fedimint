@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use bitcoin::{BlockHash, Transaction, Txid};
 use bitcoincore_rpc::Error::JsonRpc;
 use bitcoincore_rpc::bitcoincore_rpc_json::EstimateMode;
@@ -28,6 +28,12 @@ impl BitcoindClient {
         let url = url
             .without_auth()
             .map_err(|()| anyhow!("Failed to strip auth from Bitcoin Rpc Url"))?;
+
+        // The client has no TLS and would send the credentials in plain text
+        ensure!(
+            url.scheme() != "https",
+            "Invalid Bitcoin rpc url {url}: https is not supported, use http over a trusted connection"
+        );
 
         info!(
             target: LOG_SERVER,
