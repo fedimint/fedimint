@@ -255,9 +255,9 @@ function gatewayv2_two_clients_pay_one_invoice() {
 export -f gatewayv2_two_clients_pay_one_invoice
 
 # Deliberately absent from the test list below: this scenario turns on the client
-# holding the ecash afterwards, and an LNURL receive is never credited to the
-# client when mintv2 is the mint module, which gatewayv2-test.sh has to force
-# because gatewaydv2 speaks no other mint. See the comment at the end of
+# holding the ecash afterwards, which the devimint harness does not observe when
+# mintv2 is the mint module, which gatewayv2-test.sh has to force because
+# gatewaydv2 speaks no other mint. See the comment at the end of
 # `test_lnurl_pay` in modules/fedimint-lnv2-tests/bin/gatewayv2-tests.rs. Kept
 # here so restoring the coverage is a matter of putting the name back.
 function gatewayv2_lnurl_recovery() {
