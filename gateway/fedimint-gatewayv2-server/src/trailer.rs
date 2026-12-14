@@ -15,8 +15,8 @@
 //!   refunded.
 //!
 //! This mirrors picomint's daemon-wide trailer but is scoped to one client
-//! (fedimint event logs are per-client): one trailer is spawned per federation
-//! when its client is first built (see [`AppState::select_client`]). The
+//! (fedimint event logs are per-client): one trailer is spawned into each
+//! federation client's task group when the client is built. The
 //! cursor is persisted per federation in [`TrailerCursorKey`] and advanced
 //! past each dispatched event. Dispatches are idempotent, so a crashed
 //! trailer just re-runs the last events from the cursor on restart.

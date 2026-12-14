@@ -17,24 +17,23 @@ use clap::{Parser, Subcommand};
 use fedimint_core::error::ErrorCode;
 use fedimint_gatewayv2_cli_core::{
     ANALYTICS_SCHEMA_SQL, CLI_SOCKET_FILENAME, FederationBalanceRequest, FederationBalanceResponse,
-    FederationConfigRequest, FederationConfigResponse, FederationDisableRequest,
-    FederationEnableRequest, FederationJoinError, FederationJoinRequest, FederationListResponse,
-    FederationMintCountRequest, FederationMintCountResponse, FederationMintReceiveRequest,
-    FederationMintReceiveResponse, FederationMintSendRequest, FederationMintSendResponse,
-    FederationWalletReceiveRequest, FederationWalletReceiveResponse,
-    FederationWalletSendFeeRequest, FederationWalletSendFeeResponse, FederationWalletSendRequest,
-    FederationWalletSendResponse, InfoResponse, LdkBalancesResponse, LdkChannelCloseRequest,
-    LdkChannelListResponse, LdkChannelOpenRequest, LdkChannelSpliceInRequest,
-    LdkChannelSpliceOutRequest, LdkError, LdkLnProbeRequest, LdkLnReceiveRequest,
-    LdkLnReceiveResponse, LdkLnSendRequest, LdkLnSendResponse, LdkOnchainReceiveResponse,
-    LdkOnchainSendRequest, LdkOnchainSendResponse, LdkPeerConnectRequest, LdkPeerDisconnectRequest,
-    LdkPeerListResponse, LdkReceiveError, LdkSendError, MintReceiveError, MintSendError,
-    MnemonicResponse, NotJoinedError, QueryError, QueryRequest, QueryResponse,
-    ROUTE_FEDERATION_BALANCE, ROUTE_FEDERATION_CONFIG, ROUTE_FEDERATION_DISABLE,
-    ROUTE_FEDERATION_ENABLE, ROUTE_FEDERATION_JOIN, ROUTE_FEDERATION_LIST,
-    ROUTE_FEDERATION_MODULE_MINT_COUNT, ROUTE_FEDERATION_MODULE_MINT_RECEIVE,
-    ROUTE_FEDERATION_MODULE_MINT_SEND, ROUTE_FEDERATION_MODULE_WALLET_RECEIVE,
-    ROUTE_FEDERATION_MODULE_WALLET_SEND, ROUTE_FEDERATION_MODULE_WALLET_SEND_FEE, ROUTE_INFO,
+    FederationConfigRequest, FederationConfigResponse, FederationJoinError, FederationJoinRequest,
+    FederationListResponse, FederationMintCountRequest, FederationMintCountResponse,
+    FederationMintReceiveRequest, FederationMintReceiveResponse, FederationMintSendRequest,
+    FederationMintSendResponse, FederationRemoveRequest, FederationWalletReceiveRequest,
+    FederationWalletReceiveResponse, FederationWalletSendFeeRequest,
+    FederationWalletSendFeeResponse, FederationWalletSendRequest, FederationWalletSendResponse,
+    InfoResponse, LdkBalancesResponse, LdkChannelCloseRequest, LdkChannelListResponse,
+    LdkChannelOpenRequest, LdkChannelSpliceInRequest, LdkChannelSpliceOutRequest, LdkError,
+    LdkLnProbeRequest, LdkLnReceiveRequest, LdkLnReceiveResponse, LdkLnSendRequest,
+    LdkLnSendResponse, LdkOnchainReceiveResponse, LdkOnchainSendRequest, LdkOnchainSendResponse,
+    LdkPeerConnectRequest, LdkPeerDisconnectRequest, LdkPeerListResponse, LdkReceiveError,
+    LdkSendError, MintReceiveError, MintSendError, MnemonicResponse, NotJoinedError, QueryError,
+    QueryRequest, QueryResponse, ROUTE_FEDERATION_BALANCE, ROUTE_FEDERATION_CONFIG,
+    ROUTE_FEDERATION_JOIN, ROUTE_FEDERATION_LIST, ROUTE_FEDERATION_MODULE_MINT_COUNT,
+    ROUTE_FEDERATION_MODULE_MINT_RECEIVE, ROUTE_FEDERATION_MODULE_MINT_SEND,
+    ROUTE_FEDERATION_MODULE_WALLET_RECEIVE, ROUTE_FEDERATION_MODULE_WALLET_SEND,
+    ROUTE_FEDERATION_MODULE_WALLET_SEND_FEE, ROUTE_FEDERATION_REMOVE, ROUTE_INFO,
     ROUTE_LDK_BALANCES, ROUTE_LDK_CHANNEL_CLOSE, ROUTE_LDK_CHANNEL_LIST, ROUTE_LDK_CHANNEL_OPEN,
     ROUTE_LDK_CHANNEL_SPLICE_IN, ROUTE_LDK_CHANNEL_SPLICE_OUT, ROUTE_LDK_LN_PROBE,
     ROUTE_LDK_LN_RECEIVE, ROUTE_LDK_LN_SEND, ROUTE_LDK_ONCHAIN_RECEIVE, ROUTE_LDK_ONCHAIN_SEND,
@@ -187,13 +186,10 @@ enum FederationCommands {
     /// Join a federation
     #[command(after_long_help = schema_fallible::<(), FederationJoinError>())]
     Join(FederationJoinRequest),
-    /// Disable a federation's public client API. In-flight contracts continue
-    /// to settle and it can be re-enabled
+    /// Remove a federation and delete all of its data; destructive, so check
+    /// for in-flight payments via `query` first
     #[command(after_long_help = schema_fallible::<(), NotJoinedError>())]
-    Disable(FederationDisableRequest),
-    /// Re-enable a previously disabled federation
-    #[command(after_long_help = schema::<()>())]
-    Enable(FederationEnableRequest),
+    Remove(FederationRemoveRequest),
     /// List joined federations
     #[command(after_long_help = schema::<FederationListResponse>())]
     List,
@@ -440,8 +436,7 @@ async fn main() {
 
         Commands::Federation(cmd) => match cmd {
             FederationCommands::Join(req) => request(d, ROUTE_FEDERATION_JOIN, req).await,
-            FederationCommands::Disable(req) => request(d, ROUTE_FEDERATION_DISABLE, req).await,
-            FederationCommands::Enable(req) => request(d, ROUTE_FEDERATION_ENABLE, req).await,
+            FederationCommands::Remove(req) => request(d, ROUTE_FEDERATION_REMOVE, req).await,
             FederationCommands::List => request(d, ROUTE_FEDERATION_LIST, ()).await,
             FederationCommands::Config(req) => request(d, ROUTE_FEDERATION_CONFIG, req).await,
             FederationCommands::Balance(req) => request(d, ROUTE_FEDERATION_BALANCE, req).await,

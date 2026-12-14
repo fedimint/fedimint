@@ -60,8 +60,7 @@ pub const ROUTE_LDK_PEER_LIST: &str = "/ldk/peer/list";
 
 // Federation management
 pub const ROUTE_FEDERATION_JOIN: &str = "/federation/join";
-pub const ROUTE_FEDERATION_DISABLE: &str = "/federation/disable";
-pub const ROUTE_FEDERATION_ENABLE: &str = "/federation/enable";
+pub const ROUTE_FEDERATION_REMOVE: &str = "/federation/remove";
 pub const ROUTE_FEDERATION_LIST: &str = "/federation/list";
 pub const ROUTE_FEDERATION_CONFIG: &str = "/federation/config";
 pub const ROUTE_FEDERATION_BALANCE: &str = "/federation/balance";
@@ -542,16 +541,10 @@ pub struct FederationJoinRequest {
     pub invite: InviteCode,
 }
 
-// --- /federation/disable + /federation/enable ---
+// --- /federation/remove ---
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
-pub struct FederationDisableRequest {
-    /// The federation id, as printed by `federation list`
-    pub federation_id: FederationId,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Args)]
-pub struct FederationEnableRequest {
+pub struct FederationRemoveRequest {
     /// The federation id, as printed by `federation list`
     pub federation_id: FederationId,
 }
@@ -773,6 +766,10 @@ pub enum FederationJoinError {
     ConfigUnavailable(String),
     #[error("The federation is missing the required {0} module")]
     MissingModule(String),
+    #[error("The federation is already joined")]
+    AlreadyJoined,
+    #[error("The federation's client could not be joined: {0}")]
+    JoinFailed(String),
 }
 
 /// Why a per-federation command did nothing: the federation is not joined,

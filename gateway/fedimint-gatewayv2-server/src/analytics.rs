@@ -11,7 +11,7 @@
 //! The file is **wiped on every gateway startup** — analytics state is
 //! derived, not authoritative. The event logs in the client databases are the
 //! source of truth; each trailer replays from position 0 when its federation's
-//! client is (lazily) first built after boot.
+//! client is built at boot.
 //!
 //! The schema is [`ANALYTICS_SCHEMA_SQL`], shared with the CLI so `query
 //! --help` prints it; [`query`] serves the CLI's read-only SQL.
@@ -139,10 +139,8 @@ pub fn query(data_dir: &Path, sql: &str) -> Result<Vec<Map<String, Value>>, Quer
 
 /// Drain one federation client's event log forward in chunks and mirror each
 /// gwv2 payment event into the SQLite analytics DB. Blocks on the client's
-/// event-log notifier only when caught up with the head. Spawned once per
-/// federation when its client is first built (see [`AppState::select_client`]).
-///
-/// [`AppState::select_client`]: crate::AppState::select_client
+/// event-log notifier only when caught up with the head. Spawned into each
+/// federation client's task group when the client is built.
 pub async fn trailer(analytics: Analytics, federation_id: FederationId, client: ClientHandleArc) {
     let mut cursor = None;
     let mut log_event_added = client.log_event_added_rx();

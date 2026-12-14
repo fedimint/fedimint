@@ -27,6 +27,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail, ensure};
 use axum::response::{IntoResponse, Response};
@@ -36,15 +37,16 @@ use fedimint_client::ClientHandleArc;
 use fedimint_core::config::{ClientConfig, FederationId};
 use fedimint_core::core::{ModuleKind, OperationId};
 use fedimint_core::db::{
-    Committable, Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped as _,
+    Committable, Database, DatabaseTransaction, IDatabaseTransactionOpsCore as _,
+    IDatabaseTransactionOpsCoreTyped as _,
 };
 use fedimint_core::encoding::Encodable as _;
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::secp256k1::schnorr::Signature;
 use fedimint_core::time::{duration_since_epoch, now};
 use fedimint_core::util::FmtCompact;
-use fedimint_core::{Amount, crit, runtime};
-use fedimint_gatewayv2_cli_core::FederationJoinError;
+use fedimint_core::{Amount, crit};
+use fedimint_gatewayv2_cli_core::{FederationJoinError, NotJoinedError};
 use fedimint_gwv2_client::api::GatewayFederationApi as _;
 use fedimint_gwv2_client::events::{
     IncomingPaymentFailed, IncomingPaymentSucceeded, OutgoingPaymentFailed, OutgoingPaymentStarted,
@@ -69,9 +71,9 @@ use tracing::{info, warn};
 
 use crate::client::GatewayClientFactory;
 use crate::db::{
-    ClientConfigKey, ClientConfigKeyPrefix, DisabledFederationKey, IncomingContractKey,
-    IncomingContractRow, OutgoingContractKey, OutgoingContractRow, PaymentHashKey,
-    ProcessedLdkEventKey, client_db_prefix, outgoing_contract,
+    ClientConfigKey, ClientConfigKeyPrefix, IncomingContractKey, IncomingContractKeyPrefix,
+    IncomingContractRow, OutgoingContractKey, OutgoingContractKeyPrefix, OutgoingContractRow,
+    PaymentHashKey, ProcessedLdkEventKey, TrailerCursorKey, client_db_prefix, outgoing_contract,
 };
 
 /// Name of the gateway's database that is used for metadata and configuration
@@ -139,8 +141,10 @@ pub(crate) fn as_gw_event<E: fedimint_eventlog::Event>(
 /// `AppState`.
 #[derive(Clone)]
 pub struct AppState {
-    /// Federation clients by id, lazily loaded on first use (see
-    /// [`AppState::select_client`]).
+    /// Federation clients by id. Every joined federation's client is built at
+    /// startup (see [`AppState::load_clients`]) or when it is joined, and taken
+    /// out when it is removed, so a federation is joined exactly when its
+    /// client is here.
     pub clients: Arc<RwLock<BTreeMap<FederationId, ClientHandleArc>>>,
 
     /// The gateway's LDK lightning node, built in `main` before any task is
@@ -185,95 +189,88 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Retrieves the client for a federation, building it on demand if it is
-    /// not yet loaded. Clients are loaded lazily — nothing is built at boot;
-    /// each federation's client is constructed the first time it is needed and
-    /// cached thereafter (double-checked locking).
-    ///
-    /// Returns a concrete boxed future (rather than being an `async fn`) to
-    /// break the async type cycle: building a client spawns its receive
-    /// trailer, which itself lazily loads clients via `select_client`.
-    pub fn select_client(
-        &self,
-        federation_id: FederationId,
-    ) -> futures::future::BoxFuture<'_, anyhow::Result<ClientHandleArc>> {
-        Box::pin(self.select_client_inner(federation_id))
-    }
-
-    async fn select_client_inner(
-        &self,
-        federation_id: FederationId,
-    ) -> anyhow::Result<ClientHandleArc> {
-        let not_connected = || {
-            anyhow!(
-                "No federation available for prefix {}",
-                federation_id.to_prefix()
-            )
-        };
-
-        // Fast path: the client is already loaded.
-        if let Some(client) = self.clients.read().await.get(&federation_id).cloned() {
-            return Ok(client);
-        }
-
-        // Slow path: build the client under the write lock.
-        let mut clients = self.clients.write().await;
-
-        // Re-check in case another task built it while we waited for the lock.
-        if let Some(client) = clients.get(&federation_id).cloned() {
-            return Ok(client);
-        }
-
-        // Only federations whose config is persisted can be built. The stored
-        // `ClientConfig` is what lets the client be (lazily) joined without an
-        // invite code.
-        let Some(config) = self
+    /// Builds the client of every joined federation, picomint-style, before
+    /// the gateway serves anything: each client's state machines and trailers
+    /// resume right away, so a payment in flight at shutdown settles without
+    /// waiting for fresh traffic to load its client.
+    pub async fn load_clients(&self) -> anyhow::Result<()> {
+        let configs = self
             .gateway_db
             .begin_transaction_nc()
             .await
-            .get_value(&ClientConfigKey(federation_id))
+            .find_by_prefix(&ClientConfigKeyPrefix)
             .await
-        else {
-            return Err(not_connected());
-        };
+            .collect::<Vec<_>>()
+            .await;
 
+        let mut clients = BTreeMap::new();
+
+        for (key, config) in configs {
+            clients.insert(key.0, self.build_client(key.0, config).await?);
+        }
+
+        self.clients.write().await.extend(clients.clone());
+
+        // Only once every client is in the map: a trailer finalizing a direct
+        // swap looks up the client of the swap's other federation.
+        for (federation_id, client) in clients {
+            self.spawn_trailers(federation_id, &client);
+        }
+
+        Ok(())
+    }
+
+    /// Opens a federation's client, joining it on first use of its database.
+    async fn build_client(
+        &self,
+        federation_id: FederationId,
+        config: ClientConfig,
+    ) -> anyhow::Result<ClientHandleArc> {
         let mnemonic = client::load_mnemonic(&self.gateway_db)
             .await
             .expect("mnemonic should be set");
 
-        let client = Box::pin(self.client_factory.open(federation_id, config, &mnemonic))
-            .await
-            .map_err(|err| {
-                warn!(
-                    target: LOG_GATEWAY,
-                    federation_id = %federation_id,
-                    err = %err.fmt_compact(),
-                    "Failed to lazily load federation client"
-                );
-                not_connected()
-            })?;
+        Box::pin(self.client_factory.open(federation_id, config, &mnemonic)).await
+    }
 
-        clients.insert(federation_id, client.clone());
-
-        // Spawn this federation's trailers exactly once, when the client is
-        // first built. The receive trailer tails the client's event log and
-        // settles inbound Lightning HTLCs as receives reach a terminal state;
-        // the analytics trailer mirrors the payment events into SQLite.
-        runtime::spawn(
+    /// Spawns a federation's trailers into its client's task group, so they
+    /// shut down with the client when the federation is removed. The receive
+    /// trailer tails the client's event log and settles inbound Lightning
+    /// HTLCs as receives reach a terminal state; the analytics trailer mirrors
+    /// the payment events into SQLite.
+    fn spawn_trailers(&self, federation_id: FederationId, client: &ClientHandleArc) {
+        client.task_group().spawn_cancellable(
             "gatewayv2 receive trailer",
             trailer::run(self.clone(), federation_id, client.clone()),
         );
-        runtime::spawn(
+
+        client.task_group().spawn_cancellable(
             "gatewayv2 analytics trailer",
             analytics::trailer(self.analytics.clone(), federation_id, client.clone()),
         );
+    }
 
-        Ok(client)
+    /// The client of a joined federation.
+    pub async fn select_client(
+        &self,
+        federation_id: FederationId,
+    ) -> anyhow::Result<ClientHandleArc> {
+        self.clients
+            .read()
+            .await
+            .get(&federation_id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "No federation available for prefix {}",
+                    federation_id.to_prefix()
+                )
+            })
     }
 
     /// Lists every joined federation by reading its `ClientConfig` from the
-    /// database. Never builds a client (picomint-style, balance-free): each
-    /// entry is just the federation id and name read straight from the config.
+    /// database (picomint-style, balance-free): each entry is just the
+    /// federation id and name read straight from the config.
     pub async fn federation_list(&self) -> Vec<fedimint_gatewayv2_cli_core::FederationInfo> {
         self.gateway_db
             .begin_transaction_nc()
@@ -307,27 +304,18 @@ impl AppState {
         Ok(())
     }
 
-    /// Handles a connection request to join a new federation. The gateway will
-    /// download the federation's client configuration and persist it so the
-    /// client can be reconstructed (lazily, on first use) when restarting the
-    /// gateway.
+    /// Joins the federation behind `invite`: downloads its config, joins and
+    /// starts its client, and persists the config so the client is rebuilt on
+    /// every restart. The join's recovery of any ecash the seed held there
+    /// runs on in the background, as in Conduit: mintv2 stays usable while it
+    /// recovers and resumes the recovery whenever the client is opened.
     pub async fn connect_federation(&self, invite: InviteCode) -> Result<(), FederationJoinError> {
-        // If the config is already persisted, connecting simply re-enables the
-        // federation; no need to re-download or build (the client loads lazily
-        // on first use).
-        if self
-            .gateway_db
-            .begin_transaction_nc()
-            .await
-            .get_value(&ClientConfigKey(invite.federation_id()))
-            .await
-            .is_some()
-        {
-            return Ok(());
+        let federation_id = invite.federation_id();
+
+        if self.clients.read().await.contains_key(&federation_id) {
+            return Err(FederationJoinError::AlreadyJoined);
         }
 
-        // Fresh connection: download and persist the config WITHOUT building a
-        // client. The client (and its first join) happens lazily on first use.
         let config = self
             .client_factory
             .download_config(&invite)
@@ -336,12 +324,106 @@ impl AppState {
 
         Self::ensure_v2_modules(&config)?;
 
+        let client = self
+            .build_client(federation_id, config.clone())
+            .await
+            .map_err(|e| FederationJoinError::JoinFailed(e.fmt_compact().to_string()))?;
+
         let mut dbtx = self.gateway_db.begin_transaction().await;
 
-        dbtx.insert_entry(&ClientConfigKey(invite.federation_id()), &config)
+        dbtx.insert_entry(&ClientConfigKey(federation_id), &config)
             .await;
 
         dbtx.commit_tx().await;
+
+        self.clients
+            .write()
+            .await
+            .insert(federation_id, client.clone());
+
+        self.spawn_trailers(federation_id, &client);
+
+        Ok(())
+    }
+
+    /// Removes a federation, picomint-style: shuts its client down, then
+    /// deletes its config, its client database and the gateway's contract rows
+    /// for it in one transaction, so a crash mid-remove loses nothing halfway
+    /// and re-joining later starts from clean state.
+    ///
+    /// Destructive: in-flight contracts are dropped with their rows, so the
+    /// operator checks for in-flight payments via the query route before
+    /// removing; failing to check might result in loss of funds.
+    pub async fn remove_federation(
+        &self,
+        federation_id: FederationId,
+    ) -> Result<(), NotJoinedError> {
+        let client = self
+            .clients
+            .write()
+            .await
+            .remove(&federation_id)
+            .ok_or(NotJoinedError::NotJoined)?;
+
+        // Wait for every task to observe cancellation before the wipe, so no
+        // state machine or trailer is mid-write while its rows disappear.
+        client.executor().stop_executor();
+
+        if let Err(err) = client
+            .task_group()
+            .clone()
+            .shutdown_join_all(Some(Duration::from_secs(30)))
+            .await
+        {
+            warn!(
+                target: LOG_GATEWAY,
+                %federation_id,
+                err = %err.fmt_compact(),
+                "Failed to wait for the federation client to shut down"
+            );
+        }
+
+        let mut dbtx = self.gateway_db.begin_transaction().await;
+
+        dbtx.remove_entry(&ClientConfigKey(federation_id)).await;
+
+        dbtx.remove_entry(&TrailerCursorKey(federation_id)).await;
+
+        dbtx.raw_remove_by_prefix(&client_db_prefix(&federation_id))
+            .await
+            .expect("Failed to remove the federation's client database");
+
+        let outgoing = dbtx
+            .find_by_prefix(&OutgoingContractKeyPrefix)
+            .await
+            .filter(|entry| std::future::ready(entry.1.federation_id == federation_id))
+            .collect::<Vec<_>>()
+            .await;
+
+        for (key, row) in outgoing {
+            dbtx.remove_entry(&key).await;
+
+            let LightningInvoice::Bolt11(invoice) = row.invoice;
+
+            dbtx.remove_entry(&PaymentHashKey(*invoice.payment_hash()))
+                .await;
+        }
+
+        let incoming = dbtx
+            .find_by_prefix(&IncomingContractKeyPrefix)
+            .await
+            .filter(|entry| std::future::ready(entry.1.federation_id == federation_id))
+            .map(|entry| entry.0)
+            .collect::<Vec<_>>()
+            .await;
+
+        for key in incoming {
+            dbtx.remove_entry(&key).await;
+        }
+
+        dbtx.commit_tx().await;
+
+        info!(target: LOG_GATEWAY, %federation_id, "Removed federation");
 
         Ok(())
     }
@@ -351,29 +433,15 @@ impl AppState {
 impl AppState {
     /// Returns payment information that LNv2 clients can use to instruct this
     /// Gateway to pay an invoice or receive a payment. Returns `None` if the
-    /// federation is disabled or not joined; the client is lazily built to read
-    /// its module public key.
+    /// federation is not joined.
     pub async fn gateway_info(
         &self,
         federation_id: &FederationId,
     ) -> anyhow::Result<Option<RoutingInfo>> {
-        // Disabled federations advertise no routing info.
-        if self
-            .gateway_db
-            .begin_transaction_nc()
-            .await
-            .get_value(&DisabledFederationKey(*federation_id))
-            .await
-            .is_some()
-        {
-            return Ok(None);
-        }
-
-        // Lazily load the client to read its module public key. A federation
-        // that isn't joined (or fails to load) yields `None`.
         let Ok(client) = self.select_client(*federation_id).await else {
             return Ok(None);
         };
+
         let module_public_key = client
             .get_first_module::<GatewayClientModuleV2>()
             .expect("Must have client module")
@@ -402,8 +470,9 @@ impl AppState {
             send_fee_minimum: self.send_fee,
             expiration_delta_default: 1440,
             expiration_delta_minimum: EXPIRATION_DELTA_MINIMUM_V2,
-            // A disabled federation advertises no routing info at all, so
-            // whenever this is served the gateway accepts incoming payments.
+            // A federation that is not joined advertises no routing info at
+            // all, so whenever this is served the gateway accepts incoming
+            // payments.
             receive_enabled: true,
             // The base fee ensures that the gateway does not loose sats receiving the payment
             // due to fees paid on the transaction funding the incoming contract
@@ -1114,11 +1183,17 @@ impl AppState {
 
         // LDK only fires PaymentClaimable for hashes we registered via
         // `receive_for_hash` in `AppState::receive`, which commits the
-        // IncomingContract row before returning the invoice.
-        let registered = dbtx
-            .get_value(&IncomingContractKey(operation_id))
-            .await
-            .expect("PaymentClaimable for an unregistered payment_hash");
+        // IncomingContract row before returning the invoice; the row is gone
+        // only if its federation was removed since.
+        let Some(registered) = dbtx.get_value(&IncomingContractKey(operation_id)).await else {
+            warn!(
+                target: LOG_GATEWAY,
+                %payment_hash,
+                "Claimable payment's federation was removed; failing HTLC"
+            );
+            self.fail_for_hash(payment_hash);
+            return;
+        };
 
         // The HTLC pays the invoice amount, which is the contract amount plus
         // the gateway's receive fee — not `contract.commitment.amount`.

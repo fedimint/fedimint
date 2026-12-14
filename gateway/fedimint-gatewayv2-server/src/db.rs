@@ -31,10 +31,8 @@ enum DbKeyPrefix {
     ClientDatabase = 0x01,
     /// `FederationId -> ClientConfig` for every joined federation.
     ClientConfig = 0x02,
-    /// Set of `FederationId`s whose public-facing endpoints are gated off.
-    /// "Leaving" a federation only disables it; the config and client state
-    /// are retained so in-flight payments settle and it can be re-enabled.
-    DisabledFederation = 0x03,
+    // 0x03 held the set of disabled federations, before removing a federation
+    // replaced disabling it; it stays reserved so no old row is misread.
     /// `OperationId -> OutgoingContractRow` for outgoing (send) contracts the
     /// gateway is paying. Keyed by the operation derived from the contract
     /// id, so every contract a sender submits is its own row with its own
@@ -104,15 +102,6 @@ impl_db_record!(
 
 impl_db_lookup!(key = ClientConfigKey, query_prefix = ClientConfigKeyPrefix);
 
-#[derive(Clone, Debug, Encodable, Decodable)]
-pub struct DisabledFederationKey(pub FederationId);
-
-impl_db_record!(
-    key = DisabledFederationKey,
-    value = (),
-    db_prefix = DbKeyPrefix::DisabledFederation,
-);
-
 /// Row describing an outgoing (send) contract the gateway is paying.
 #[derive(Debug, Clone, Eq, PartialEq, Encodable, Decodable)]
 pub struct OutgoingContractRow {
@@ -125,10 +114,18 @@ pub struct OutgoingContractRow {
 #[derive(Debug, Encodable, Decodable)]
 pub struct OutgoingContractKey(pub OperationId);
 
+#[derive(Debug, Encodable, Decodable)]
+pub struct OutgoingContractKeyPrefix;
+
 impl_db_record!(
     key = OutgoingContractKey,
     value = OutgoingContractRow,
     db_prefix = DbKeyPrefix::OutgoingContract,
+);
+
+impl_db_lookup!(
+    key = OutgoingContractKey,
+    query_prefix = OutgoingContractKeyPrefix
 );
 
 #[derive(Debug, Encodable, Decodable)]
@@ -170,10 +167,18 @@ pub struct IncomingContractRow {
 #[derive(Debug, Encodable, Decodable)]
 pub struct IncomingContractKey(pub OperationId);
 
+#[derive(Debug, Encodable, Decodable)]
+pub struct IncomingContractKeyPrefix;
+
 impl_db_record!(
     key = IncomingContractKey,
     value = IncomingContractRow,
     db_prefix = DbKeyPrefix::IncomingContract,
+);
+
+impl_db_lookup!(
+    key = IncomingContractKey,
+    query_prefix = IncomingContractKeyPrefix
 );
 
 #[derive(Debug, Encodable, Decodable)]
