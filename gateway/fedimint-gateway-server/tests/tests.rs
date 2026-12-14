@@ -3233,6 +3233,8 @@ impl CapturingGatewayConnection {
             expiration_delta_minimum: 144,
             receive_fee: PaymentFee::TRANSACTION_FEE_DEFAULT,
             receive_enabled: true,
+            max_receivable: None,
+            max_sendable: None,
         });
     }
 

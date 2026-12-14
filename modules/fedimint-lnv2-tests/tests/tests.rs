@@ -712,6 +712,71 @@ async fn receive_refuses_a_gateway_with_receives_turned_off() -> anyhow::Result<
     Ok(())
 }
 
+/// A gateway that reports how much it can route lets the client fail fast,
+/// before any invoice is requested or any ecash is spent, while amounts within
+/// the report still go through.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_capacity_fails_fast_in_both_directions() -> anyhow::Result<()> {
+    let gateway_conn =
+        MockGatewayConnection::with_capacity(Amount::from_sats(1_000), Amount::from_sats(999));
+    let fixtures = fixtures_with_gateway(gateway_conn.clone());
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let lightning = client.get_first_module::<LightningClientModule>()?;
+
+    client
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(10_000), AmountUnit::BITCOIN)
+        .await;
+
+    let receive = |amount: Amount, gateway: Option<_>| {
+        lightning.receive(
+            Account::Primary,
+            amount,
+            60,
+            Bolt11InvoiceDescription::Direct(String::new()),
+            gateway,
+            Value::Null,
+        )
+    };
+
+    // Over the reported capacity, with an explicit gateway and with automatic
+    // selection, which has no better gateway to offer.
+    for gateway in [Some(mock::gateway()), None] {
+        assert_eq!(
+            receive(Amount::from_sats(1_001), gateway).await.err(),
+            Some(ReceiveError::AmountExceedsGatewayCapacity {
+                max_receivable: Amount::from_sats(1_000)
+            })
+        );
+    }
+    assert!(
+        gateway_conn.invoice_payment_hashes().is_empty(),
+        "no invoice is requested for an amount over the capacity"
+    );
+
+    // The invoice of the mock is for 1000 sats, over the 999 sat send capacity.
+    assert_eq!(
+        lightning
+            .send(
+                Account::Primary,
+                mock::payable_invoice(),
+                Some(mock::gateway()),
+                Value::Null,
+            )
+            .await
+            .err(),
+        Some(SendPaymentError::AmountExceedsGatewayCapacity {
+            max_sendable: Amount::from_sats(999)
+        })
+    );
+
+    // The limit is inclusive.
+    receive(Amount::from_sats(1_000), Some(mock::gateway())).await?;
+
+    Ok(())
+}
+
 /// A dropped gateway request is retried, so one blip does not fail a
 /// receive. The invoice request is retried with a new contract, because the
 /// gateway registers each payment hash only once.

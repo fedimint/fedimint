@@ -753,6 +753,13 @@ impl LightningClientModule {
             .expect("32 bytes, within curve order")
             .keypair(secp256k1::SECP256K1);
 
+        // The gateway forwards the invoice amount, not the fee on top of it.
+        if let Some(max_sendable) = routing_info.max_sendable
+            && routing_info.exceeds_send_capacity(&invoice, Amount::from_msats(amount))
+        {
+            return Err(SendPaymentError::AmountExceedsGatewayCapacity { max_sendable });
+        }
+
         let (send_fee, expiration_delta) = routing_info.send_parameters(&invoice);
 
         if !send_fee.is_within(&PaymentFee::SEND_FEE_LIMIT) {
@@ -1017,7 +1024,7 @@ impl LightningClientModule {
             return Err(ReceiveError::InvoiceExpiryTooLong);
         }
 
-        let (gateway, routing_info) = self.resolve_receive_gateway(gateway).await?;
+        let (gateway, routing_info) = self.resolve_receive_gateway(gateway, amount).await?;
 
         self.receive_with_routing_info(
             account,
@@ -1065,7 +1072,7 @@ impl LightningClientModule {
             return Err(ReceiveError::InvoiceExpiryTooLong.into());
         }
 
-        let (gateway, routing_info) = self.resolve_receive_gateway(Some(gateway)).await?;
+        let (gateway, routing_info) = self.resolve_receive_gateway(Some(gateway), amount).await?;
 
         if routing_info.receive_fee != receive_fee {
             return Err(ReceiveWithTermsError::TermsChanged {
@@ -1094,6 +1101,7 @@ impl LightningClientModule {
     async fn resolve_receive_gateway(
         &self,
         gateway: Option<SafeUrl>,
+        amount: Amount,
     ) -> Result<(SafeUrl, RoutingInfo), ReceiveError> {
         match gateway {
             Some(gateway) => {
@@ -1110,7 +1118,7 @@ impl LightningClientModule {
                 Ok((gateway, routing_info))
             }
             None => self
-                .select_receive_gateway()
+                .select_receive_gateway(amount)
                 .await
                 .map_err(ReceiveError::SelectGateway),
         }
@@ -1119,8 +1127,13 @@ impl LightningClientModule {
     /// Selects the first registered gateway that is online and currently
     /// accepts incoming payments for this federation. A gateway that answers
     /// but has turned receives off is skipped rather than handed an invoice
-    /// request it would refuse.
-    async fn select_receive_gateway(&self) -> Result<(SafeUrl, RoutingInfo), SelectGatewayError> {
+    /// request it would refuse. A gateway that reports enough capacity for
+    /// `amount` is preferred; if none does, the first one that accepts
+    /// receives is returned so the caller reports the capacity error.
+    async fn select_receive_gateway(
+        &self,
+        amount: Amount,
+    ) -> Result<(SafeUrl, RoutingInfo), SelectGatewayError> {
         let gateways = self
             .module_api
             .gateways()
@@ -1132,18 +1145,25 @@ impl LightningClientModule {
         }
 
         let mut any_responded = false;
+        let mut fallback = None;
 
         for gateway in gateways {
             if let Ok(Some(routing_info)) = self.routing_info(&gateway).await {
                 any_responded = true;
 
                 if routing_info.receive_enabled {
-                    return Ok((gateway, routing_info));
+                    if !routing_info.exceeds_receive_capacity(amount) {
+                        return Ok((gateway, routing_info));
+                    }
+
+                    fallback.get_or_insert((gateway, routing_info));
                 }
             }
         }
 
-        if any_responded {
+        if let Some(fallback) = fallback {
+            Ok(fallback)
+        } else if any_responded {
             Err(SelectGatewayError::NoGatewayAcceptsReceives)
         } else {
             Err(SelectGatewayError::GatewaysUnresponsive)
@@ -1169,6 +1189,12 @@ impl LightningClientModule {
             .is_within(&PaymentFee::RECEIVE_FEE_LIMIT)
         {
             return Err(ReceiveError::GatewayFeeExceedsLimit);
+        }
+
+        if let Some(max_receivable) = routing_info.max_receivable
+            && routing_info.exceeds_receive_capacity(amount)
+        {
+            return Err(ReceiveError::AmountExceedsGatewayCapacity { max_receivable });
         }
 
         let contract_amount = routing_info.receive_fee.subtract_from(amount.msats);
@@ -1790,6 +1816,11 @@ pub enum SendPaymentError {
     FederationNotSupported,
     #[error("Gateway fee exceeds the allowed limit")]
     GatewayFeeExceedsLimit,
+    /// The gateway reports that it cannot currently forward this amount over
+    /// Lightning. The report is a snapshot, so a smaller amount or another
+    /// gateway may work.
+    #[error("The amount exceeds the gateway's routable capacity of {max_sendable}")]
+    AmountExceedsGatewayCapacity { max_sendable: Amount },
     #[error("Gateway expiration time exceeds the allowed limit")]
     GatewayExpirationExceedsLimit,
     #[error("Failed to request block count")]
@@ -1840,6 +1871,11 @@ pub enum ReceiveError {
     GatewayFeeExceedsLimit,
     #[error("Amount is too small to cover fees")]
     AmountTooSmall,
+    /// The gateway reports that it cannot currently receive this amount over
+    /// Lightning. The report is a snapshot, so a smaller amount or another
+    /// gateway may work.
+    #[error("The amount exceeds the gateway's routable capacity of {max_receivable}")]
+    AmountExceedsGatewayCapacity { max_receivable: Amount },
     #[error("Gateway returned an invalid invoice")]
     InvalidInvoice,
     #[error("Gateway returned an invoice with incorrect amount")]
