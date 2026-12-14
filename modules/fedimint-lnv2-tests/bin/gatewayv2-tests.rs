@@ -117,15 +117,13 @@ async fn main() -> anyhow::Result<()> {
 
                     // `test_lnurl_recovery` is left out, here and from the
                     // CI job list, because it turns on the client holding the
-                    // ecash afterwards, and an LNURL receive is never credited
-                    // to the client under mintv2. `test_lnurl_pay` does run:
-                    // everything it asserts still holds, and it now stops
-                    // short of the balance check. The comment at the end of it
-                    // describes the defect and how to reproduce it without
-                    // this gateway.
+                    // ecash afterwards, which this harness does not observe
+                    // under mintv2. `test_lnurl_pay` does run: everything it
+                    // asserts still holds, and it stops short of the balance
+                    // check. The comment at the end of it explains the gap.
                     //
                     // The subcommand is kept, so the scenario can be run by
-                    // hand to check whether an upstream release has fixed it:
+                    // hand once the harness observes the credit:
                     //
                     //   ./scripts/tests/gatewayv2-test.sh lnurl-recovery
                     //
@@ -925,19 +923,17 @@ async fn test_lnurl_pay(dev_fed: &DevJitFed) -> anyhow::Result<()> {
     // Everything above is asserted: both clients' LNURLs are paid through each
     // gateway in turn, every payment settles, and each preimage verifies against
     // its invoice. What is not asserted is that the clients end up holding the
-    // ecash, because an LNURL receive is never credited to the client when
-    // mintv2 is the mint module -- the gateway funds and settles the incoming
-    // contract, the payment verifies with a valid preimage, and the balance
-    // stays at zero. It reproduces on upstream's own `lnv2-module-test.sh
-    // lnurl-pay` with the v2 modules forced and none of this gateway in the
-    // path, and it is invisible to upstream CI because that matrix runs LNURL
-    // only against the v1 mint and mintv2 only against the payment scenarios.
-    // `gatewayv2-test.sh` has to force the v2 modules, since gatewaydv2 speaks
-    // no other mint, which is why this is the one place the combination is
-    // exercised at all.
+    // ecash: under mintv2 the balance these devimint clients report stays at
+    // zero, while a long-running mintv2 wallet is credited for the same kind
+    // of LNURL receive. A client claims an LNURL receive from a background task
+    // that only runs while one of its CLI commands does, so this is a gap in
+    // the harness, not a lost payment. It reproduces on upstream's own
+    // `lnv2-module-test.sh lnurl-pay` with the v2 modules forced, which
+    // upstream CI does not run, since its matrix runs LNURL only against the
+    // v1 mint.
     //
-    // Restore once that is fixed upstream, together with the two calls the
-    // scenario used to end on:
+    // Restore once the harness observes the credit, together with the two
+    // calls the scenario used to end on:
     //
     //   wait_for_lnurl_balance(&client_a, "client A", 950 * 1000).await?;
     //   wait_for_lnurl_balance(&client_b, "client B", 950 * 1000).await?;
