@@ -2,18 +2,22 @@ use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::ensure;
 use fedimint_bip39::{Bip39RootSecretStrategy, Mnemonic};
 use fedimint_client::module_init::ClientModuleInitRegistry;
 use fedimint_client::{Client, ClientBuilder, RootSecret};
 use fedimint_client_module::secret::RootSecretStrategy;
 use fedimint_connectors::ConnectorRegistry;
 use fedimint_core::config::{ClientConfig, FederationId};
-use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
+use fedimint_core::db::{
+    Database, IDatabaseTransactionOpsCore as _, IDatabaseTransactionOpsCoreTyped,
+};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_gwv2_client::GatewayClientInitV2;
 use fedimint_logging::LOG_GATEWAY;
 use fedimint_mintv2_client::MintClientInit as MintV2ClientInit;
+use futures::StreamExt as _;
 use rand::rngs::OsRng;
 use tracing::debug;
 
@@ -60,6 +64,25 @@ impl GatewayClientFactory {
         );
 
         if load_mnemonic(&gateway_db).await.is_none() {
+            // The v1 gateway keeps its database under the same name but stores
+            // its seed differently, so a database without the root entropy
+            // that holds anything at all is not ours: refuse it before writing
+            // a fresh seed into it.
+            let is_empty = gateway_db
+                .begin_transaction_nc()
+                .await
+                .raw_find_by_prefix(&[])
+                .await?
+                .next()
+                .await
+                .is_none();
+
+            ensure!(
+                is_empty,
+                "The data directory {} holds another gateway's database; gatewaydv2 needs a dedicated data directory",
+                data_dir.display()
+            );
+
             debug!(target: LOG_GATEWAY, "Generating mnemonic and writing root entropy to storage");
             let mnemonic = Bip39RootSecretStrategy::<12>::random(&mut OsRng);
             let mut dbtx = gateway_db.begin_transaction().await;

@@ -178,8 +178,10 @@ fn main() -> anyhow::Result<()> {
 
     // 5. Bring every joined federation's client up, each spawning its own trailers,
     //    so payments in flight at the last shutdown resume before anything is
-    //    served.
+    //    served, and refund the sends a crash kept from reaching LDK.
     runtime.block_on(state.load_clients())?;
+
+    runtime.block_on(state.forfeit_undispatched_sends());
 
     // 6. Fire-and-forget every long-running task. All work is persisted
     //    incrementally and idempotent on retry, so the runtime drop on process exit
