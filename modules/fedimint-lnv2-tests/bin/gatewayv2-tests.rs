@@ -564,12 +564,19 @@ async fn test_two_clients_pay_one_invoice(dev_fed: &DevJitFed) -> anyhow::Result
         common::send(&client_b, &gw_v2.addr, &invoice),
     )?;
 
-    let paid_a = matches!(state_a, FinalSendOperationState::Success(_));
-    let paid_b = matches!(state_b, FinalSendOperationState::Success(_));
-
+    // The invoice is paid once: one send succeeds and the other is refunded.
     ensure!(
-        paid_a != paid_b,
-        "exactly one of the two sends must succeed: a {state_a:?}, b {state_b:?}"
+        matches!(
+            (&state_a, &state_b),
+            (
+                FinalSendOperationState::Success(_),
+                FinalSendOperationState::Refunded
+            ) | (
+                FinalSendOperationState::Refunded,
+                FinalSendOperationState::Success(_)
+            )
+        ),
+        "exactly one of the two sends must succeed and the other be refunded: a {state_a:?}, b {state_b:?}"
     );
 
     Ok(())

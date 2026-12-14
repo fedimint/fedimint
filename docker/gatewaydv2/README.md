@@ -37,11 +37,20 @@ read the file, and open it for the operator if asked. Write the words down
 from that file yourself and delete it. The same rules end the CLI's
 `--help`. The shell creates that file with its umask, world-readable on most
 systems, so create it in a subshell with `umask 077` and it is readable by
-you alone from the first byte:
+you alone from the first byte. The umask only applies to a file the shell
+creates, so `set -C` refuses to write into one that already exists:
 
 ```bash
-(umask 077; gatewaydv2-cli mnemonic > mnemonic.json)
+(umask 077; set -C; gatewaydv2-cli mnemonic > mnemonic.json)
 ```
+
+Export it right after the first start, while the gateway is healthy: the
+export reads the gateway database, so it cannot rescue a database that can no
+longer be read. The mnemonic restores the LDK node's onchain funds in any
+BIP 39 wallet that derives native segwit (BIP 84) addresses and the ecash in
+every federation in a Fedimint wallet that derives its secrets like Conduit.
+It does not restore the Lightning node's channel state, so the balance in
+open channels is lost without the data directory.
 
 A first call to confirm everything is wired up:
 
