@@ -169,12 +169,16 @@ fn main() -> anyhow::Result<()> {
         contract_lock: Arc::new(Mutex::new(())),
     };
 
-    // 5. Fire-and-forget every long-running task. Federation clients are
-    //    lazy-loaded on first use, each spawning its own receive trailer when
-    //    built; all work is persisted incrementally and idempotent on retry, so the
-    //    runtime drop on process exit aborts cleanly. The admin socket is bound
-    //    here, on the main path, so a bind failure ends the daemon instead of
-    //    leaving it running with no admin surface.
+    // 5. Bring every joined federation's client up, each spawning its own trailers,
+    //    so payments in flight at the last shutdown resume before anything is
+    //    served.
+    runtime.block_on(state.load_clients())?;
+
+    // 6. Fire-and-forget every long-running task. All work is persisted
+    //    incrementally and idempotent on retry, so the runtime drop on process exit
+    //    aborts cleanly. The admin socket is bound here, on the main path, so a
+    //    bind failure ends the daemon instead of leaving it running with no admin
+    //    surface.
     let admin = cli::run(state.clone())?;
     let node = state.node.clone();
 
@@ -182,7 +186,7 @@ fn main() -> anyhow::Result<()> {
     runtime.spawn(admin);
     runtime.spawn(run_public(state));
 
-    // 6. Block main on SIGTERM so the runtime stays alive. On signal, stop the node
+    // 7. Block main on SIGTERM so the runtime stays alive. On signal, stop the node
     //    while its background tasks still run: dropping it later, during runtime
     //    teardown, would find them gone and trip ldk-node's shutdown assertion. The
     //    runtime drop then aborts the remaining tasks.

@@ -27,7 +27,6 @@ use axum::{Json, Router};
 use bitcoin::FeeRate;
 use fedimint_core::base32::{self, FEDIMINT_PREFIX};
 use fedimint_core::core::Account;
-use fedimint_core::db::IDatabaseTransactionOpsCoreTyped as _;
 use fedimint_core::error::ErrorCode;
 use fedimint_gatewayv2_cli_core as cli_core;
 use fedimint_gatewayv2_cli_core::{
@@ -46,7 +45,6 @@ use serde::Serialize;
 use tokio::net::UnixListener;
 use tracing::{info, instrument};
 
-use crate::db::{ClientConfigKey, DisabledFederationKey};
 use crate::{AppState, analytics, client};
 
 /// What an admin handler fails with, and what the CLI prints: a status, a
@@ -185,8 +183,7 @@ fn router() -> Router<AppState> {
         )
         .route(cli_core::ROUTE_LDK_PEER_LIST, post(ldk_peer_list))
         .route(cli_core::ROUTE_FEDERATION_JOIN, post(federation_join))
-        .route(cli_core::ROUTE_FEDERATION_DISABLE, post(federation_disable))
-        .route(cli_core::ROUTE_FEDERATION_ENABLE, post(federation_enable))
+        .route(cli_core::ROUTE_FEDERATION_REMOVE, post(federation_remove))
         .route(cli_core::ROUTE_FEDERATION_LIST, post(federation_list))
         .route(cli_core::ROUTE_FEDERATION_CONFIG, post(federation_config))
         .route(cli_core::ROUTE_FEDERATION_BALANCE, post(federation_balance))
@@ -214,8 +211,7 @@ fn router() -> Router<AppState> {
 }
 
 /// The federation's client, or the one reason there is none: the
-/// federation is not joined, or its client failed to load, which
-/// [`AppState::select_client`] logs.
+/// federation is not joined.
 async fn select_client(
     state: &AppState,
     federation_id: fedimint_core::config::FederationId,
@@ -683,8 +679,7 @@ async fn ldk_peer_list(
 
 // --- federation management ---
 
-/// Join a new federation: download and persist its config; the client itself
-/// is built lazily on first use.
+/// Join a new federation: download its config, then join and start its client.
 #[instrument(target = LOG_GATEWAY, skip_all, err)]
 async fn federation_join(
     State(state): State<AppState>,
@@ -698,38 +693,17 @@ async fn federation_join(
     Ok(Json(()))
 }
 
-/// Disable a federation's public client API. Its config and client state are
-/// retained so in-flight payments settle and it can be re-enabled.
+/// Remove a federation and delete all of its data; see
+/// [`AppState::remove_federation`].
 #[instrument(target = LOG_GATEWAY, skip_all, err)]
-async fn federation_disable(
+async fn federation_remove(
     State(state): State<AppState>,
-    Json(req): Json<cli_core::FederationDisableRequest>,
+    Json(req): Json<cli_core::FederationRemoveRequest>,
 ) -> Result<Json<()>, CliError> {
-    let mut dbtx = state.gateway_db.begin_transaction().await;
-
-    dbtx.get_value(&ClientConfigKey(req.federation_id))
+    state
+        .remove_federation(req.federation_id)
         .await
-        .ok_or_else(|| CliError::rejected(NotJoinedError::NotJoined))?;
-
-    dbtx.insert_entry(&DisabledFederationKey(req.federation_id), &())
-        .await;
-
-    dbtx.commit_tx().await;
-
-    Ok(Json(()))
-}
-
-/// Re-enable a previously disabled federation. Blind remove — no-op if the
-/// row isn't there.
-#[instrument(target = LOG_GATEWAY, skip_all, err)]
-async fn federation_enable(
-    State(state): State<AppState>,
-    Json(req): Json<cli_core::FederationEnableRequest>,
-) -> Result<Json<()>, CliError> {
-    let mut dbtx = state.gateway_db.begin_transaction().await;
-    dbtx.remove_entry(&DisabledFederationKey(req.federation_id))
-        .await;
-    dbtx.commit_tx().await;
+        .map_err(CliError::rejected)?;
 
     Ok(Json(()))
 }

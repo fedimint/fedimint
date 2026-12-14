@@ -97,8 +97,7 @@ impl GatewayClientFactory {
     }
 
     /// Downloads a federation's `ClientConfig` from its invite without building
-    /// or joining a client. Used at connect time to persist the config; the
-    /// client itself is built lazily on first use.
+    /// or joining a client, so its modules can be checked before joining.
     pub async fn download_config(&self, invite_code: &InviteCode) -> anyhow::Result<ClientConfig> {
         let preview = self
             .create_client_builder()
@@ -108,9 +107,11 @@ impl GatewayClientFactory {
         Ok(preview.config().clone())
     }
 
-    /// Opens an existing federation client, or joins it from the stored
-    /// `ClientConfig` if its database has not been initialized yet. Clients are
-    /// built lazily on first use; connecting only persists the config.
+    /// Opens an existing federation client, or joins it from the given
+    /// `ClientConfig` if its database has not been initialized yet. A join
+    /// always recovers, picomint-style: the seed may have held ecash in the
+    /// federation before, e.g. if it was removed and is joined again, and a
+    /// recovery of a seed that never did finds nothing.
     pub async fn open(
         &self,
         federation_id: FederationId,
@@ -132,12 +133,12 @@ impl GatewayClientFactory {
                 .open(self.connectors.clone(), db, root_secret)
                 .await
         } else {
-            // The api secret is intentionally not stored or handled; lazy joins
-            // use `None`.
+            // The api secret is intentionally not stored or handled; joins use
+            // `None`.
             client_builder
                 .preview_with_existing_config(self.connectors.clone(), config, None)
                 .await
-                .join(db, root_secret)
+                .recover(db, root_secret, None)
                 .await
         }
         .map(Arc::new)
