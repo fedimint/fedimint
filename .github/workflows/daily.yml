@@ -79,7 +79,6 @@ jobs:
             CARGO_PROFILE=ci \
             FM_ENABLE_IROH=${{ matrix.enable-iroh }} \
             FM_IROH_DHT_ENABLE=false \
-            FM_IROH_NEXT_ENABLE=false \
             FM_IROH_RELAYS_ENABLE=false \
             FM_IROH_N0_DISCOVERY_ENABLE=false \
             FM_IROH_PKARR_RESOLVER_ENABLE=false \

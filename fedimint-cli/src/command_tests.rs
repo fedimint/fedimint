@@ -8,7 +8,10 @@ use fedimint_core::config::FederationId;
 use fedimint_core::util::SafeUrl;
 
 use super::cli::{Command, DecodeType, DevCmd, EncodeType, Opts};
-use super::{CliOutput, FedimintCli, SALT_FILE, decrypt_config, encrypt_config};
+use super::{
+    CliOutput, FedimintCli, GuardianPrivacyReport, IrohConnectionReport, SALT_FILE,
+    all_iroh_guardians_direct, decrypt_config, encrypt_config,
+};
 
 #[test]
 fn dev_wait_rejects_invalid_durations_during_argument_parsing() {
@@ -156,4 +159,41 @@ fn config_crypto_uses_output_salt_for_encrypt_and_input_salt_for_decrypt() {
     assert!(encrypt_config(plaintext, encrypted.clone(), None, "password").is_ok());
     assert!(decrypt_config(encrypted, restored.clone(), None, "password").is_ok());
     assert_eq!(std::fs::read(restored).expect("restored"), b"configuration");
+}
+
+fn iroh_guardian_report(connectivity: &'static str) -> GuardianPrivacyReport {
+    GuardianPrivacyReport {
+        name: "guardian".to_owned(),
+        api_url: SafeUrl::parse(
+            "iroh://3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        )
+        .expect("valid Iroh URL"),
+        addresses: std::collections::BTreeMap::new(),
+        iroh: Some(IrohConnectionReport {
+            node_id: "node".to_owned(),
+            connectivity,
+            direct_addr: None,
+            relay_url: None,
+        }),
+        error: None,
+    }
+}
+
+#[test]
+fn require_direct_accepts_direct_paths_and_rejects_relay_only() {
+    use fedimint_core::PeerId;
+
+    for (connectivity, direct) in [
+        ("direct", true),
+        ("mixed", true),
+        ("relay", false),
+        ("unknown", false),
+    ] {
+        let reports = [(PeerId::from(0), iroh_guardian_report(connectivity))];
+        assert_eq!(
+            all_iroh_guardians_direct(&reports),
+            direct,
+            "{connectivity}"
+        );
+    }
 }

@@ -214,7 +214,7 @@ pub const FM_GW_IROH_CONNECT_OVERRIDES_PLAIN_ENV: &str = "FM_GW_IROH_CONNECT_OVE
 /// Env var to override iroh DNS server
 pub const FM_IROH_DNS_ENV: &str = "FM_IROH_DNS";
 
-/// Env var to override Iroh 0.35 API relay servers.
+/// Env var to override the Iroh 1.x relays of the configured API identity.
 ///
 /// Relay URLs are public information. Do not include credentials, tokens, or
 /// other secrets in any part of a URL.
@@ -237,9 +237,9 @@ pub const FM_IROH_RELAYS_ENABLE_ENV: &str = "FM_IROH_RELAYS_ENABLE";
 
 /// Enable direct IP transports on guardian Iroh 1.x endpoints (default: true).
 ///
-/// Set to `false` or `0` for relay-only guardian P2P, transitional API
-/// listeners, and guardian-origin API connections on Iroh 1.x. Does not affect
-/// legacy Iroh 0.35 connections or TLS transports.
+/// Set to `false` or `0` for relay-only guardian P2P, API listeners, and
+/// guardian-origin API connections on Iroh 1.x. Does not affect TLS
+/// transports.
 pub const FM_IROH_P2P_ENABLE_ENV: &str = "FM_IROH_P2P_ENABLE";
 
 /// Env var to disable all pkarr publishing (enabled by default)

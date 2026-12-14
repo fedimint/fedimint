@@ -45,7 +45,7 @@ use crate::{poll_almost_equal, poll_eq, vars};
 
 // TODO: Are we still using the 3rd port for anything?
 /// Number of ports we allocate for every `fedimintd` instance
-pub const PORTS_PER_FEDIMINTD: u16 = 4;
+pub const PORTS_PER_FEDIMINTD: u16 = 5;
 /// Which port is for p2p inside the range from [`PORTS_PER_FEDIMINTD`]
 pub const FEDIMINTD_P2P_PORT_OFFSET: u16 = 0;
 /// Which port is for api inside the range from [`PORTS_PER_FEDIMINTD`]
@@ -54,6 +54,9 @@ pub const FEDIMINTD_API_PORT_OFFSET: u16 = 1;
 pub const FEDIMINTD_UI_PORT_OFFSET: u16 = 2;
 /// Which port is for prometheus inside the range from [`PORTS_PER_FEDIMINTD`]
 pub const FEDIMINTD_METRICS_PORT_OFFSET: u16 = 3;
+/// Which port is for the transitional Iroh API inside the range from
+/// [`PORTS_PER_FEDIMINTD`]
+pub const FEDIMINTD_API_NEXT_PORT_OFFSET: u16 = 4;
 
 /// Runs one readiness query for every peer expected to be running.
 async fn query_running_peers<T, Q, F>(members: &BTreeMap<usize, T>, mut query: Q) -> Result<()>

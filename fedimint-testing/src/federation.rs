@@ -28,7 +28,7 @@ use fedimint_server::core::ServerModuleInitRegistry;
 use fedimint_server::net::api::ApiSecrets;
 use fedimint_server::net::p2p::{ReconnectP2PConnections, p2p_status_channels};
 use fedimint_server::net::p2p_connector::{IP2PConnector, TlsTcpConnector};
-use fedimint_server::{ConnectionLimits, consensus};
+use fedimint_server::{ConnectionLimits, IrohNextApiSettings, consensus};
 use fedimint_server_core::bitcoin_rpc::DynServerBitcoinRpc;
 use fedimint_testing_core::config::local_config_gen_params;
 use tracing::info;
@@ -404,7 +404,7 @@ impl FederationTestBuilder {
                         max_connections: 1000,
                         max_requests_per_connection: 100,
                     },
-                    None,
+                    &IrohNextApiSettings::default(),
                 ))
                 .await
                 .expect("Could not initialise consensus");
