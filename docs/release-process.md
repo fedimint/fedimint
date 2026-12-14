@@ -47,6 +47,15 @@
     - Open a PR against each repo, following its `UPDATING.md`
       - [Start9-Community/fedimint-guardian-startos](https://github.com/Start9-Community/fedimint-guardian-startos)
       - [Start9-Community/fedimint-gateway-startos](https://github.com/Start9-Community/fedimint-gateway-startos)
+  - Bump the Umbrel apps to the new release
+    - Wait until CI has published the `fedimint/fedimintd:<tag>` and `fedimint/gatewayd:<tag>` images to Docker Hub, the apps pin them by digest
+    - Open one PR per app against [getumbrel/umbrel-apps](https://github.com/getumbrel/umbrel-apps), titled `Update <app-id> to <tag>`
+      - [`fedimintd`](https://github.com/getumbrel/umbrel-apps/tree/master/fedimintd)
+      - [`fedimint-gateway`](https://github.com/getumbrel/umbrel-apps/tree/master/fedimint-gateway)
+    - In each app directory
+      - `docker-compose.yml`: update the image to `<tag>@sha256:<digest>`, using the digest of the multi-arch image index (`docker buildx imagetools inspect fedimint/fedimintd:<tag>`)
+      - `umbrel-app.yml`: update `version` and rewrite `releaseNotes` for node operators, calling out anything that needs coordination between guardians
+      - Check whether the release added ports or environment variables that the app's `docker-compose.yml` needs
 - When a tag is pushed, the GH workflow will automatically publish a new release with this tag
 
 ### Back-Compat and Upgrade Tests
