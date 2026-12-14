@@ -1,8 +1,8 @@
 # gatewaydv2
 
-The gateway is a single container image, built by CI on every push to the
-`gatewayv2` branch: `ghcr.io/joschisan/gatewaydv2:latest`, or `:<sha>` for a
-reproducible deploy. `docker-compose.yml` in this directory runs it beside a
+The gateway is a single container image, published with every Fedimint
+release: `fedimint/gatewaydv2:latest`, or a release tag for a reproducible
+deploy. `docker-compose.yml` in this directory runs it beside a
 pruned bitcoind and a Caddy reverse proxy for the public client API: persist
 `/data` in a volume, publish the LDK Lightning P2P port `9735` so peers can
 connect, and configure it through the environment variables the compose file

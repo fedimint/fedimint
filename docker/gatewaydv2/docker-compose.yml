@@ -1,20 +1,19 @@
 # Reference deployment for `gatewaydv2`, mirroring the mainnet host that serves
 # the Good Hope federation.
 #
-# The image is published by `.github/workflows/gatewaydv2-image.yml` on every
-# push to `gatewayv2`. It pushes `ghcr.io/joschisan/gatewaydv2:latest` and
-# `ghcr.io/joschisan/gatewaydv2:<sha>`. The deployment host pulls and restarts:
+# The image is the official `fedimint/gatewaydv2` image, published with every
+# Fedimint release. The deployment host pulls and restarts:
 #
 #   docker compose pull && docker compose up -d
 #
-# Pin to a `<sha>` tag instead of `latest` if you want reproducible deploys.
+# Pin to a release tag instead of `latest` if you want reproducible deploys.
 #
 # Before first use, replace both REPLACE_ME credentials below — see the
 # bitcoind service for how to generate a matching pair.
 
 services:
   gatewaydv2:
-    image: ghcr.io/joschisan/gatewaydv2:latest
+    image: fedimint/gatewaydv2:latest
     container_name: gatewaydv2
     restart: unless-stopped
     ports:
