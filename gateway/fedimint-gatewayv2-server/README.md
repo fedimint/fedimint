@@ -6,17 +6,32 @@ module. This crate builds the `gatewaydv2` daemon; its admin CLI
 
 ## Deploy
 
-Pick a stable directory for the deployment:
+Pick a new, empty directory for the deployment. `gatewaydv2` is not an
+in-place upgrade of the v1 gateway and stores its seed differently, so never
+point it at an existing gateway's data directory or mount an existing
+gateway's volume:
 
 ```bash
 mkdir -p ~/gatewaydv2 && cd ~/gatewaydv2
 ```
 
-Download the compose file:
+Download the compose file and the Caddyfile it mounts:
 
 ```bash
 curl -O https://raw.githubusercontent.com/fedimint/fedimint/master/docker/gatewaydv2/docker-compose.yml
+curl -O https://raw.githubusercontent.com/fedimint/fedimint/master/docker/gatewaydv2/Caddyfile
 ```
+
+Before the first start, edit both files:
+
+- `docker-compose.yml` runs a pruned Bitcoin Core node as the chain-data
+  source. Replace the `REPLACE_ME` credentials in `FM_BITCOIND_URL` and in
+  bitcoind's `-rpcauth`; the comment above the `bitcoind` service shows how to
+  generate a matching pair. To use a public Esplora instance instead, delete
+  `FM_BITCOIND_URL` and the `bitcoind` service, and keep `FM_ESPLORA_URL`.
+- `Caddyfile` serves the public API over TLS for one hostname. Replace
+  `gatewayv2.fedimint.org` with a hostname that already resolves to this
+  machine, so Caddy can obtain its certificate on port 80.
 
 And then run:
 
@@ -24,9 +39,8 @@ And then run:
 sudo docker compose up -d
 ```
 
-The bundled compose uses a public Esplora instance as the chain-data source;
-to run against your own Bitcoin Core node instead, see
-[Configuration](#configuration) below.
+The gateway restarts a few times while bitcoind loads; the note at the end of
+the compose file explains why.
 
 ## Accessing the CLI
 
@@ -180,18 +194,29 @@ gateway or any other client) into your balance:
 gatewaydv2-cli federation module mint receive <federation-id> <ecash>
 ```
 
-## Recovery
+## Backup and recovery
 
-If your gateway deployment is ever corrupted you can recover your onchain
-funds and ecash from your twelve word mnemonic:
+Back up the twelve word mnemonic right after the first start, while the
+gateway is healthy: exporting it reads the gateway database, so it is no
+recovery procedure for a database that can no longer be read. Export it from
+the host into a new file that only you can read; `umask` only applies to
+files it creates and `set -C` refuses to overwrite an existing one:
 
 ```bash
-gatewaydv2-cli mnemonic
+(umask 077; set -C; sudo docker exec gatewaydv2 gatewaydv2-cli mnemonic > mnemonic.json)
 ```
 
-The mnemonic can be used with any BIP 39 compatible wallet to recover the
-onchain funds and with any Fedimint wallet to recover the funds in the
-federations. **The balance in your open lightning channels is lost.**
+Write the words down from that file and delete it.
+
+The mnemonic restores the funds the gateway holds outside its channels:
+
+- the onchain funds of the LDK node, with any BIP 39 wallet that derives
+  native segwit (BIP 84) addresses, and
+- the ecash in every federation, with a Fedimint wallet that derives its
+  secrets like Conduit, by recovering each federation from the mnemonic.
+
+It does not restore the Lightning node's channel state, which only lives in
+the data directory. **The balance in your open lightning channels is lost.**
 
 ## Analytics
 

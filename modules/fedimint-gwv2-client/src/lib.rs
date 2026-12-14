@@ -1117,6 +1117,13 @@ impl GatewayClientModuleV2 {
         outpoint: OutPoint,
         outcome: Result<([u8; 32], Amount), Cancelled>,
     ) {
+        // Only a claim creates the operation, so an existing one means this
+        // send was already claimed and a replay, as of the v2 gateway's
+        // receive trailer after a crash, has nothing left to do.
+        if self.client_ctx.operation_exists(operation_id).await {
+            return;
+        }
+
         self.client_ctx
             .module_db()
             .autocommit(

@@ -19,6 +19,7 @@ pub mod cli;
 pub mod client;
 pub mod db;
 pub mod public;
+pub mod rate_limit;
 pub mod trailer;
 
 use std::collections::BTreeMap;
@@ -43,9 +44,10 @@ use fedimint_core::db::{
 use fedimint_core::encoding::Encodable as _;
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::secp256k1::schnorr::Signature;
+use fedimint_core::task::timeout;
 use fedimint_core::time::{duration_since_epoch, now};
 use fedimint_core::util::FmtCompact;
-use fedimint_core::{Amount, crit};
+use fedimint_core::{Amount, crit, runtime};
 use fedimint_gatewayv2_cli_core::{FederationJoinError, NotJoinedError};
 use fedimint_gwv2_client::api::GatewayFederationApi as _;
 use fedimint_gwv2_client::events::{
@@ -75,6 +77,7 @@ use crate::db::{
     IncomingContractRow, OutgoingContractKey, OutgoingContractKeyPrefix, OutgoingContractRow,
     PaymentHashKey, ProcessedLdkEventKey, TrailerCursorKey, client_db_prefix, outgoing_contract,
 };
+use crate::rate_limit::TokenBucketRateLimiter;
 
 /// Name of the gateway's database that is used for metadata and configuration
 /// storage.
@@ -88,6 +91,18 @@ pub const LDK_NODE_DB_FOLDER: &str = "ldk_node";
 /// the gateway to fund the incoming contract and the federation to decrypt
 /// its preimage.
 const CLAIM_DEADLINE_MINIMUM_BLOCKS: u32 = 42;
+
+/// Maximum burst of requests to the public invoice creation endpoint, as in
+/// the v1 gateway.
+pub const INVOICE_RATE_LIMIT_BURST: u32 = 50;
+
+/// Sustained number of requests per second to the public invoice creation
+/// endpoint, as in the v1 gateway.
+pub const INVOICE_RATE_LIMIT_PER_SECOND: u32 = 5;
+
+/// How long a verify request with `wait` blocks on an unpaid invoice before
+/// it reports the payment as pending, as in the v1 gateway.
+const VERIFY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Error type for the gateway's public HTTP handlers; the admin socket's
 /// handlers fail with [`cli::CliError`] instead. Wraps `anyhow::Error` and
@@ -186,6 +201,10 @@ pub struct AppState {
     /// database transaction until it commits, so the contract rows for a
     /// payment hash are only ever registered by one request at a time.
     pub contract_lock: Arc<Mutex<()>>,
+
+    /// Limits unauthenticated invoice creation, which burns CPU on contract
+    /// verification and creates state on the Lightning node.
+    pub invoice_rate_limiter: Arc<TokenBucketRateLimiter>,
 }
 
 impl AppState {
@@ -878,7 +897,18 @@ impl AppState {
         &self,
         payload: CreateBolt11InvoicePayload,
     ) -> anyhow::Result<Bolt11Invoice> {
-        if !payload.contract.verify() {
+        // Unauthenticated invoice creation consumes resources on the Lightning
+        // node and burns CPU on contract verification, so the request rate is
+        // limited before any other work is done.
+        ensure!(
+            self.invoice_rate_limiter.try_acquire(),
+            "Too many invoice requests, try again later"
+        );
+
+        // Verifying the contract is two pairings; keep them off the async workers.
+        let contract = payload.contract.clone();
+
+        if !runtime::spawn_blocking(move || contract.verify()).await {
             bail!("The contract is invalid");
         }
 
@@ -1020,24 +1050,37 @@ impl AppState {
             });
         }
 
-        // Slow path: tail the operation's event log until it reaches a terminal.
-        let mut stream = client.subscribe_operation_events(operation_id);
+        // Slow path: tail the operation's event log until it reaches a terminal,
+        // reporting the payment as pending if it is not paid in time.
+        let wait_for_terminal = async {
+            let mut stream = client.subscribe_operation_events(operation_id);
 
-        while let Some(entry) = stream.next().await {
-            if let Some(ev) = as_gw_event::<IncomingPaymentSucceeded>(&entry) {
-                return Ok(VerifyResponse {
+            while let Some(entry) = stream.next().await {
+                if let Some(ev) = as_gw_event::<IncomingPaymentSucceeded>(&entry) {
+                    return Ok(VerifyResponse {
+                        status: "OK".to_string(),
+                        settled: true,
+                        preimage: Some(ev.preimage.expect("preimage is always recorded")),
+                    });
+                }
+
+                if as_gw_event::<IncomingPaymentFailed>(&entry).is_some() {
+                    return Err("Payment has failed".to_string());
+                }
+            }
+
+            Err("Event stream ended before the receive reached a terminal state".to_string())
+        };
+
+        timeout(VERIFY_WAIT_TIMEOUT, wait_for_terminal)
+            .await
+            .unwrap_or_else(|_| {
+                Ok(VerifyResponse {
                     status: "OK".to_string(),
-                    settled: true,
-                    preimage: Some(ev.preimage.expect("preimage is always recorded")),
-                });
-            }
-
-            if as_gw_event::<IncomingPaymentFailed>(&entry).is_some() {
-                return Err("Payment has failed".to_string());
-            }
-        }
-
-        Err("Event stream ended before the receive reached a terminal state".to_string())
+                    settled: false,
+                    preimage: None,
+                })
+            })
     }
 }
 

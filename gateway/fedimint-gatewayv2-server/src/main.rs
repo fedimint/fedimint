@@ -32,7 +32,10 @@ use fedimint_core::{Amount, fedimint_build_code_version_env};
 use fedimint_gatewayv2_server::analytics::Analytics;
 use fedimint_gatewayv2_server::client::GatewayClientFactory;
 use fedimint_gatewayv2_server::public::run_public;
-use fedimint_gatewayv2_server::{AppState, LDK_NODE_DB_FOLDER, cli};
+use fedimint_gatewayv2_server::rate_limit::TokenBucketRateLimiter;
+use fedimint_gatewayv2_server::{
+    AppState, INVOICE_RATE_LIMIT_BURST, INVOICE_RATE_LIMIT_PER_SECOND, LDK_NODE_DB_FOLDER, cli,
+};
 use fedimint_lnv2_common::gateway_api::PaymentFee;
 use fedimint_logging::{LOG_GATEWAY, TracingSetup};
 use ldk_node::lightning::ln::msgs::SocketAddress;
@@ -167,6 +170,10 @@ fn main() -> anyhow::Result<()> {
         },
         analytics,
         contract_lock: Arc::new(Mutex::new(())),
+        invoice_rate_limiter: Arc::new(TokenBucketRateLimiter::new(
+            INVOICE_RATE_LIMIT_BURST,
+            INVOICE_RATE_LIMIT_PER_SECOND,
+        )),
     };
 
     // 5. Bring every joined federation's client up, each spawning its own trailers,

@@ -230,6 +230,30 @@ function gatewayv2_lnurl_pay() {
 }
 export -f gatewayv2_lnurl_pay
 
+function gatewayv2_invoice_paid_twice() {
+  # gatewaydv2 needs the v2 module set, which older versions do not support, so we skip for backwards-compatibility tests
+  if [ -z "${FM_BACKWARDS_COMPATIBILITY_TEST:-}" ]; then
+    fm-run-test "${FUNCNAME[0]}" env FM_OFFLINE_NODES=0 ./scripts/tests/gatewayv2-test.sh invoice-paid-twice
+  fi
+}
+export -f gatewayv2_invoice_paid_twice
+
+function gatewayv2_send_of_registered_hash() {
+  # gatewaydv2 needs the v2 module set, which older versions do not support, so we skip for backwards-compatibility tests
+  if [ -z "${FM_BACKWARDS_COMPATIBILITY_TEST:-}" ]; then
+    fm-run-test "${FUNCNAME[0]}" env FM_OFFLINE_NODES=0 ./scripts/tests/gatewayv2-test.sh send-of-registered-hash
+  fi
+}
+export -f gatewayv2_send_of_registered_hash
+
+function gatewayv2_two_clients_pay_one_invoice() {
+  # gatewaydv2 needs the v2 module set, which older versions do not support, so we skip for backwards-compatibility tests
+  if [ -z "${FM_BACKWARDS_COMPATIBILITY_TEST:-}" ]; then
+    fm-run-test "${FUNCNAME[0]}" env FM_OFFLINE_NODES=0 ./scripts/tests/gatewayv2-test.sh two-clients-pay-one-invoice
+  fi
+}
+export -f gatewayv2_two_clients_pay_one_invoice
+
 # Deliberately absent from the test list below: this scenario turns on the client
 # holding the ecash afterwards, and an LNURL receive is never credited to the
 # client when mintv2 is the mint module, which gatewayv2-test.sh has to force
@@ -561,6 +585,9 @@ tests_to_run_in_parallel+=(
   "gatewayv2_gateway_registration"
   "gatewayv2_payments"
   "gatewayv2_lnurl_pay"
+  "gatewayv2_invoice_paid_twice"
+  "gatewayv2_send_of_registered_hash"
+  "gatewayv2_two_clients_pay_one_invoice"
   "lnv1_lnv2_swap"
   "walletv2_module"
   "mintv2_module_test"
