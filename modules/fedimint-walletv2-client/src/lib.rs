@@ -1113,44 +1113,41 @@ impl WalletClientModule {
     }
 
     fn spawn_output_scanner(&self, task_group: &TaskGroup, client_span: &tracing::Span) {
+        // Every account is seeded, not just the ones the user has opened: a
+        // restored seed may have been paid into any of them, and an account
+        // whose frontier was never derived would never be scanned for. Not
+        // filtered by what the primary module supports: this runs from `init`,
+        // before the client handle the query needs is set.
+        //
+        // The accounts' searches are independent and CPU-bound, so each runs in
+        // its own task; on a multi-threaded runtime they run in parallel. The
+        // scanner waits for all of them: scanning with an incomplete address
+        // set could persist the scan position past a deposit to an account
+        // that is not seeded yet.
+        let seeds: Vec<_> = Account::ALL
+            .into_iter()
+            .map(|account| {
+                let module = self.clone();
+                let handle = task_group.make_handle();
+
+                task_group.spawn_cancellable_with_span(
+                    client_span.clone(),
+                    format!("address-seeder-{account}"),
+                    async move { module.seed_account(account, &handle).await },
+                )
+            })
+            .collect();
+
         let module = self.clone();
         let handle = task_group.make_handle();
 
         task_group.spawn_cancellable_with_span(client_span.clone(), "output-scanner", async move {
-            // Every account is seeded, not just the ones the user has opened:
-            // a restored seed may have been paid into any of them, and an
-            // account whose frontier was never derived would never be scanned
-            // for. Not filtered by what the primary module supports: this runs
-            // from `init`, before the client handle the query needs is set.
-            //
-            // Each account reads its stored index with a short-lived transaction,
-            // runs the search with no transaction open, and inserts the result in
-            // its own short transaction. This avoids holding a transaction snapshot
-            // across a long-running CPU-bound search that might outlive RocksDB's
-            // retained write history, causing a SnapshotTooOld error and panic on
-            // commit. See: https://github.com/fedimint/fedimint/issues/9202
-            for account in Account::ALL {
-                let address_index_exists = {
-                    let mut dbtx = module.db.begin_transaction().await;
-                    dbtx.find_by_prefix(&ValidAddressIndexAccountPrefix(account))
-                        .await
-                        .next()
-                        .await
-                        .is_some()
-                };
-
-                if address_index_exists {
-                    continue;
-                }
-
-                let Some(index) = module.next_valid_index(account, 0, &handle).await else {
+            for seed in seeds {
+                // Don't scan unless every account confirmed its index is stored;
+                // a seeder that shut down or panicked leaves the set incomplete.
+                if !matches!(seed.await, Ok(Ok(true))) {
                     return;
-                };
-
-                let mut dbtx = module.db.begin_transaction().await;
-                dbtx.insert_new_entry(&ValidAddressIndexKey(account, index), &())
-                    .await;
-                dbtx.commit_tx().await;
+                }
             }
 
             loop {
@@ -1168,6 +1165,41 @@ impl WalletClientModule {
                 sleep(fedimint_walletv2_common::sleep_duration()).await;
             }
         });
+    }
+
+    /// Stores the first valid address index of `account` unless it already has
+    /// one. Returns `false` if the task group shuts down first.
+    ///
+    /// Reads the stored index with a short-lived transaction, runs the search
+    /// with no transaction open, and inserts the result in its own short
+    /// transaction. This avoids holding a transaction snapshot across a
+    /// long-running CPU-bound search that might outlive `RocksDB`'s retained
+    /// write history, causing a `SnapshotTooOld` error and panic on commit.
+    /// See: <https://github.com/fedimint/fedimint/issues/9202>
+    async fn seed_account(&self, account: Account, handle: &TaskHandle) -> bool {
+        let address_index_exists = {
+            let mut dbtx = self.db.begin_transaction().await;
+            dbtx.find_by_prefix(&ValidAddressIndexAccountPrefix(account))
+                .await
+                .next()
+                .await
+                .is_some()
+        };
+
+        if address_index_exists {
+            return true;
+        }
+
+        let Some(index) = self.next_valid_index(account, 0, handle).await else {
+            return false;
+        };
+
+        let mut dbtx = self.db.begin_transaction().await;
+        dbtx.insert_new_entry(&ValidAddressIndexKey(account, index), &())
+            .await;
+        dbtx.commit_tx().await;
+
+        true
     }
 
     async fn check_outputs(&self, handle: &TaskHandle) -> Result<bool, CheckOutputsError> {
