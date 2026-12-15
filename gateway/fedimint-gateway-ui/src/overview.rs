@@ -16,7 +16,7 @@ use fedimint_ui_common::auth::UserAuth;
 use maud::{Markup, html};
 use tracing::debug;
 
-use crate::components::{amount_span, error_card};
+use crate::components::{amount_span, banner, error_card};
 use crate::error::UiError;
 use crate::format::{abbreviate_middle, format_duration, format_relative_time};
 use crate::layout::{ActiveNav, ShellContext, render_health_strip, render_page};
@@ -141,6 +141,8 @@ fn render_overview_content<E: Display>(
             }
 
             (render_treasury_hero(info, balances_result))
+
+            (render_gateway_urls_card(info))
 
             div class="grid-2" {
                 (render_payment_flow_card(payment_summary))
@@ -453,6 +455,49 @@ fn render_federations_card(federations: &[FederationInfo]) -> Markup {
     }
 }
 
+/// The registration URLs are what guardians enter to have their federation use
+/// this gateway, so they are shown in full rather than summarized.
+fn render_gateway_urls_card(info: &GatewayInfo) -> Markup {
+    html! {
+        section class="card" {
+            div class="card-header" {
+                h3 class="card-title" { "Register This Gateway with a Federation" }
+            }
+            div class="card-body stack" {
+                @if info.registrations.is_empty() {
+                    (banner(
+                        "warning",
+                        Some("No gateway URL available"),
+                        "Federations need a gateway URL to register this gateway. Configure an HTTP API address or an Iroh listen address, then restart gatewayd.",
+                    ))
+                } @else {
+                    p class="gateway-url-hint" {
+                        "Federations need this gateway's URL to use it for Lightning payments. "
+                        strong { "Copy a URL below and send it to the federation's guardians" }
+                        ", who add it in the Lightning V2 section of their guardian dashboard."
+                    }
+                    @for (protocol, (url, _)) in &info.registrations {
+                        @let url = url.to_string();
+                        div class="gateway-url-row" {
+                            span class="pill pill--accent" { (format!("{protocol:?}")) }
+                            code class="gateway-url mono" { (url) }
+                            button
+                                type="button"
+                                class="btn btn--accent btn--sm"
+                                data-copy=(url)
+                                data-copy-label="true"
+                                aria-label=(format!("Copy {protocol:?} gateway URL"))
+                            {
+                                "Copy URL"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn render_node_snapshot_card(info: &GatewayInfo) -> Markup {
     let mode_label = match &info.lightning_mode {
         LightningMode::Lnd { .. } => "External LND",
@@ -487,7 +532,7 @@ fn render_node_snapshot_card(info: &GatewayInfo) -> Markup {
                 }
             }
             div class="card-body" {
-                div class="grid-4" {
+                div class="grid-3" {
                     div {
                         div class="treasury-label" { "Lightning Backend" }
                         div style="margin-top: 0.25rem; font-weight: 600;" { (mode_label) }
@@ -522,12 +567,6 @@ fn render_node_snapshot_card(info: &GatewayInfo) -> Markup {
                                     span class="muted" { "Not connected" }
                                 }
                             }
-                        }
-                    }
-                    div {
-                        div class="treasury-label" { "Registrations" }
-                        div style="margin-top: 0.25rem; font-weight: 600;" {
-                            (format!("{} endpoint(s)", info.registrations.len()))
                         }
                     }
                 }

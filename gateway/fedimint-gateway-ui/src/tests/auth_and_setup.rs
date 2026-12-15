@@ -1,5 +1,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
+use fedimint_core::util::SafeUrl;
+use fedimint_gateway_common::RegisteredProtocol;
 
 use super::{MockGatewayApi, TEST_PASSWORD, body_string, login_cookie, send_req, test_app};
 use crate::assets::{GATEWAY_CSS_ROUTE, GATEWAY_ICON_ROUTE, GATEWAY_JS_ROUTE};
@@ -400,4 +402,42 @@ async fn overview_surfaces_treasury_spendable_onchain_version_hash_and_partial_h
     assert!(body.contains("LND RPC unreachable"));
     assert!(body.contains("Copy Diagnostic"));
     assert!(body.contains("Test Federation"));
+}
+
+#[tokio::test]
+async fn overview_shows_registration_urls_for_federations() {
+    let api = MockGatewayApi::new(true);
+    let iroh_url = format!("iroh://{}", "ab".repeat(32));
+    {
+        let mut state = api.state.lock().expect("lock");
+        let registrations = &mut state.gateway_info.registrations;
+        let (_, pubkey) = registrations[&RegisteredProtocol::Http];
+        registrations.insert(
+            RegisteredProtocol::Iroh,
+            (SafeUrl::parse(&iroh_url).expect("valid url"), pubkey),
+        );
+    }
+    let app = test_app(api.clone());
+    let cookie = login_cookie(&app).await;
+    let overview_req = || {
+        Request::get("/")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("req")
+    };
+
+    let body = body_string(send_req(&app, overview_req()).await).await;
+    assert!(body.contains("Register This Gateway with a Federation"));
+    assert!(body.contains("data-copy=\"https://gw.example.org/\""));
+    assert!(body.contains(&format!("data-copy=\"{iroh_url}\"")));
+
+    api.state
+        .lock()
+        .expect("lock")
+        .gateway_info
+        .registrations
+        .clear();
+    let body = body_string(send_req(&app, overview_req()).await).await;
+    assert!(body.contains("No gateway URL available"));
+    assert!(!body.contains("Copy URL"));
 }
