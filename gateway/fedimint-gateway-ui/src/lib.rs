@@ -2,6 +2,7 @@ mod assets;
 mod auth;
 mod components;
 mod error;
+mod federations;
 mod format;
 mod icons;
 mod layout;
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use ::bitcoin::{Address, Txid};
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -47,6 +48,10 @@ use lightning_invoice::Bolt11Invoice;
 
 use crate::assets::WithGatewayAssetsExt as _;
 use crate::auth::{login_form_handler, login_submit_handler, logout_handler};
+use crate::federations::{
+    connect_federation_handler, federation_detail_handler, federations_view_handler,
+    leave_federation_handler,
+};
 use crate::layout::ActiveNav;
 use crate::mnemonic::{mnemonic_iframe_handler, mnemonic_reveal_handler};
 use crate::overview::{checkpoint_placeholder_view, health_fragment_handler, overview_handler};
@@ -67,6 +72,17 @@ pub(crate) const LIGHTNING_TXS_VIEW_ROUTE: &str = "/ui/lightning/transactions";
 pub(crate) const LIGHTNING_NODE_VIEW_ROUTE: &str = "/ui/lightning/node";
 pub(crate) const ACTIVITY_VIEW_ROUTE: &str = "/ui/activity";
 pub(crate) const SETTINGS_VIEW_ROUTE: &str = "/ui/settings";
+
+// Federation action routes
+pub(crate) const CONNECT_FEDERATION_ROUTE: &str = "/ui/federations/join";
+pub(crate) const LEAVE_FEDERATION_ROUTE: &str = "/ui/federations/{id}/leave";
+pub(crate) const SET_FEES_ROUTE: &str = "/ui/federation/set-fees";
+pub(crate) const SET_PAYMENT_POLICY_ROUTE: &str = "/ui/federation/set-payment-policy";
+pub(crate) const DEPOSIT_ADDRESS_ROUTE: &str = "/ui/federations/deposit-address";
+pub(crate) const WITHDRAW_PREVIEW_ROUTE: &str = "/ui/federations/withdraw-preview";
+pub(crate) const WITHDRAW_CONFIRM_ROUTE: &str = "/ui/federations/withdraw-confirm";
+pub(crate) const SPEND_ECASH_ROUTE: &str = "/ui/federations/spend";
+pub(crate) const RECEIVE_ECASH_ROUTE: &str = "/ui/federations/receive";
 
 // Setup, security, and global action routes
 pub(crate) const CREATE_WALLET_ROUTE: &str = "/ui/wallet/create";
@@ -268,44 +284,7 @@ where
         .expect("Failed to build response")
 }
 
-// Temporary Checkpoint 1 placeholder handlers replaced in Checkpoints 2 and 3.
-async fn federations_placeholder<E: Display>(
-    State(state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    checkpoint_placeholder_view(
-        state,
-        headers,
-        ActiveNav::Federations,
-        "Federations",
-        "Checkpoint 2",
-        "Connect federations, batch-recover from JSON backups, configure fees/payment policies, peg-in/out, and manage ecash.",
-    )
-    .await
-}
-
-async fn federation_detail_placeholder<E: Display>(
-    State(state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let active = id
-        .parse::<FederationId>()
-        .map(ActiveNav::Federation)
-        .unwrap_or(ActiveNav::Federations);
-    checkpoint_placeholder_view(
-        state,
-        headers,
-        active,
-        "Federation Workspace",
-        "Checkpoint 2",
-        "Dedicated per-federation fees, receives policy, deposit, 2-step withdraw, ecash spend/receive, peers QR, and notes breakdown.",
-    )
-    .await
-}
-
+// Temporary Checkpoint 1 placeholder handlers replaced in Checkpoint 3.
 async fn lightning_channels_placeholder<E: Display>(
     State(state): State<UiState<DynGatewayApi<E>>>,
     _auth: UserAuth,
@@ -429,10 +408,34 @@ pub fn router<E: Display + Send + Sync + std::fmt::Debug + 'static>(
         )
         .route(LOGOUT_ROUTE, post(logout_handler))
         .route(HEALTH_FRAGMENT_ROUTE, get(health_fragment_handler))
-        .route(FEDERATIONS_VIEW_ROUTE, get(federations_placeholder))
+        .route(FEDERATIONS_VIEW_ROUTE, get(federations_view_handler))
+        .route(FEDERATION_DETAIL_VIEW_ROUTE, get(federation_detail_handler))
+        .route(CONNECT_FEDERATION_ROUTE, post(connect_federation_handler))
+        .route(LEAVE_FEDERATION_ROUTE, post(leave_federation_handler))
+        .route(SET_FEES_ROUTE, post(federations::fees::set_fees_handler))
         .route(
-            FEDERATION_DETAIL_VIEW_ROUTE,
-            get(federation_detail_placeholder),
+            SET_PAYMENT_POLICY_ROUTE,
+            post(federations::fees::set_payment_policy_handler),
+        )
+        .route(
+            DEPOSIT_ADDRESS_ROUTE,
+            post(federations::wallet::deposit_address_handler),
+        )
+        .route(
+            WITHDRAW_PREVIEW_ROUTE,
+            post(federations::wallet::withdraw_preview_handler),
+        )
+        .route(
+            WITHDRAW_CONFIRM_ROUTE,
+            post(federations::wallet::withdraw_confirm_handler),
+        )
+        .route(
+            SPEND_ECASH_ROUTE,
+            post(federations::ecash::spend_ecash_handler),
+        )
+        .route(
+            RECEIVE_ECASH_ROUTE,
+            post(federations::ecash::receive_ecash_handler),
         )
         .route(
             LIGHTNING_CHANNELS_VIEW_ROUTE,

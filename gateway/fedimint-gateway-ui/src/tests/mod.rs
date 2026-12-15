@@ -1,4 +1,6 @@
 mod auth_and_setup;
+mod error_surfacing;
+mod federations;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr as _;
@@ -10,13 +12,13 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
-use bitcoin::secp256k1::PublicKey;
+use bitcoin::secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey};
 use bitcoin::{Address, Network, Txid};
 use fedimint_core::config::FederationId;
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::SafeUrl;
-use fedimint_core::{Amount, PeerId, TieredCounts};
+use fedimint_core::{Amount, PeerId, TieredCounts, TieredMulti};
 use fedimint_gateway_common::{
     ChainSource, ChannelInfo, CloseChannelsWithPeerRequest, CloseChannelsWithPeerResponse,
     ConnectFedPayload, ConnectPeerRequest, ConnectorType, CreateInvoiceForOperatorPayload,
@@ -32,12 +34,26 @@ use fedimint_gateway_common::{
 };
 use fedimint_ln_common::contracts::Preimage;
 use fedimint_lnv2_common::gateway_api::PaymentFee;
+use fedimint_mint_client::{OOBNotes, SpendableNote};
+use fedimint_wallet_client::PegOutFees;
 use lightning_invoice::Bolt11Invoice;
 use tower::ServiceExt as _;
 
 use crate::{IAdminGateway, router};
 
 pub(crate) const TEST_PASSWORD: &str = "super-secret-gateway-pass";
+
+pub(crate) fn sample_v1_oob_notes(fed_id: FederationId, amount: Amount) -> String {
+    let secp = Secp256k1::new();
+    let sk = SecretKey::from_slice(&[7u8; 32]).expect("valid secret key");
+    let keypair = Keypair::from_secret_key(&secp, &sk);
+    let note = SpendableNote {
+        signature: tbs::Signature(bls12_381::G1Affine::generator()),
+        spend_key: keypair,
+    };
+    let notes = TieredMulti::from_iter([(amount, note)]);
+    OOBNotes::new(fed_id.to_prefix(), notes).to_string()
+}
 
 pub(crate) struct MockState {
     pub(crate) configured: bool,
@@ -49,6 +65,19 @@ pub(crate) struct MockState {
     pub(crate) set_mnemonic_error: Option<String>,
     pub(crate) last_set_mnemonic: Option<SetMnemonicPayload>,
     pub(crate) invite_codes: BTreeMap<FederationId, BTreeMap<PeerId, (String, InviteCode)>>,
+    pub(crate) note_summary: Result<TieredCounts, String>,
+    pub(crate) connect_fed_result: Option<Result<FederationInfo, String>>,
+    pub(crate) leave_fed_error: Option<String>,
+    pub(crate) set_fees_error: Option<String>,
+    pub(crate) set_policy_error: Option<String>,
+    pub(crate) deposit_address_result: Result<Address, String>,
+    pub(crate) withdraw_preview_result: Result<WithdrawPreviewResponse, String>,
+    pub(crate) withdraw_result: Result<WithdrawResponse, String>,
+    pub(crate) spend_ecash_result: Result<SpendEcashResponse, String>,
+    pub(crate) receive_ecash_result: Result<ReceiveEcashResponse, String>,
+    pub(crate) last_set_fees: Option<SetFeesPayload>,
+    pub(crate) last_set_policy: Option<SetPaymentPolicyPayload>,
+    pub(crate) last_withdraw: Option<WithdrawPayload>,
     pub(crate) calls: Vec<String>,
 }
 
@@ -149,8 +178,17 @@ impl MockGatewayApi {
             },
         });
 
+        let sample_addr = Address::p2wsh(bitcoin::Script::new(), Network::Regtest);
+        let sample_txid =
+            Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
+                .expect("valid txid");
+        let sample_oob = sample_v1_oob_notes(fed_id, Amount::from_msats(4_096));
+
+        let mut note_summary = TieredCounts::default();
+        note_summary.inc(Amount::from_sats(100), 3);
+        note_summary.inc(Amount::from_sats(1_000), 2);
+
         Arc::new(Self {
-            // Fast cost 4 for quick deterministic tests
             password_hash: bcrypt::hash(TEST_PASSWORD, 4).expect("bcrypt hash"),
             version: "0.14.0-test".to_owned(),
             state: Mutex::new(MockState {
@@ -168,6 +206,31 @@ impl MockGatewayApi {
                 set_mnemonic_error: None,
                 last_set_mnemonic: None,
                 invite_codes,
+                note_summary: Ok(note_summary),
+                connect_fed_result: None,
+                leave_fed_error: None,
+                set_fees_error: None,
+                set_policy_error: None,
+                deposit_address_result: Ok(sample_addr.clone()),
+                withdraw_preview_result: Ok(WithdrawPreviewResponse {
+                    withdraw_amount: Amount::from_sats(50_000),
+                    address: sample_addr.to_string(),
+                    peg_out_fees: PegOutFees::new(2_500, 680),
+                    total_cost: Amount::from_msats(50_425_000),
+                    mint_fees: Some(Amount::from_msats(5_000)),
+                    flat_peg_out_fee: false,
+                }),
+                withdraw_result: Ok(WithdrawResponse {
+                    txid: sample_txid,
+                    fees: PegOutFees::new(2_500, 680),
+                }),
+                spend_ecash_result: Ok(SpendEcashResponse { notes: sample_oob }),
+                receive_ecash_result: Ok(ReceiveEcashResponse {
+                    amount: Amount::from_sats(15_000),
+                }),
+                last_set_fees: None,
+                last_set_policy: None,
+                last_withdraw: None,
                 calls: Vec::new(),
             }),
         })
@@ -225,26 +288,64 @@ impl IAdminGateway for MockGatewayApi {
 
     async fn handle_leave_federation(
         &self,
-        _payload: LeaveFedPayload,
+        payload: LeaveFedPayload,
     ) -> Result<FederationInfo, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("leave_federation".to_owned());
+        if let Some(err) = &st.leave_fed_error {
+            return Err(err.clone());
+        }
+        if let Some(pos) = st
+            .gateway_info
+            .federations
+            .iter()
+            .position(|f| f.federation_id == payload.federation_id)
+        {
+            Ok(st.gateway_info.federations.remove(pos))
+        } else {
+            Err(format!(
+                "Federation {} not connected",
+                payload.federation_id
+            ))
+        }
     }
 
     async fn handle_connect_federation(
         &self,
         _payload: ConnectFedPayload,
     ) -> Result<FederationInfo, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("connect_federation".to_owned());
+        if let Some(res) = st.connect_fed_result.clone() {
+            return res;
+        }
+        st.gateway_info
+            .federations
+            .first()
+            .cloned()
+            .ok_or_else(|| "No mock federation configured".to_owned())
     }
 
-    async fn handle_set_fees_msg(&self, _payload: SetFeesPayload) -> Result<(), Self::Error> {
+    async fn handle_set_fees_msg(&self, payload: SetFeesPayload) -> Result<(), Self::Error> {
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("set_fees".to_owned());
+        st.last_set_fees = Some(payload);
+        if let Some(err) = &st.set_fees_error {
+            return Err(err.clone());
+        }
         Ok(())
     }
 
     async fn handle_set_payment_policy_msg(
         &self,
-        _payload: SetPaymentPolicyPayload,
+        payload: SetPaymentPolicyPayload,
     ) -> Result<(), Self::Error> {
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("set_payment_policy".to_owned());
+        st.last_set_policy = Some(payload);
+        if let Some(err) = &st.set_policy_error {
+            return Err(err.clone());
+        }
         Ok(())
     }
 
@@ -272,7 +373,7 @@ impl IAdminGateway for MockGatewayApi {
         &self,
         _payload: OpenChannelRequest,
     ) -> Result<Txid, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        Err("not implemented in checkpoint 2 mock".to_owned())
     }
 
     async fn handle_connect_peer_msg(
@@ -308,39 +409,43 @@ impl IAdminGateway for MockGatewayApi {
         &self,
         _payload: SendOnchainRequest,
     ) -> Result<Txid, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        Err("not implemented in checkpoint 2 mock".to_owned())
     }
 
     async fn handle_get_ln_onchain_address_msg(&self) -> Result<Address, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        Err("not implemented in checkpoint 2 mock".to_owned())
     }
 
     async fn handle_deposit_address_msg(
         &self,
         _payload: DepositAddressPayload,
     ) -> Result<Address, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("deposit_address".to_owned());
+        st.deposit_address_result.clone()
     }
 
     async fn handle_receive_ecash_msg(
         &self,
         _payload: ReceiveEcashPayload,
     ) -> Result<ReceiveEcashResponse, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("receive_ecash".to_owned());
+        st.receive_ecash_result.clone()
     }
 
     async fn handle_create_invoice_for_operator_msg(
         &self,
         _payload: CreateInvoiceForOperatorPayload,
     ) -> Result<Bolt11Invoice, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        Err("not implemented in checkpoint 2 mock".to_owned())
     }
 
     async fn handle_pay_invoice_for_operator_msg(
         &self,
         _payload: PayInvoiceForOperatorPayload,
     ) -> Result<Preimage, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        Err("not implemented in checkpoint 2 mock".to_owned())
     }
 
     async fn handle_list_transactions_msg(
@@ -356,7 +461,9 @@ impl IAdminGateway for MockGatewayApi {
         &self,
         _payload: SpendEcashPayload,
     ) -> Result<SpendEcashResponse, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("spend_ecash".to_owned());
+        st.spend_ecash_result.clone()
     }
 
     async fn handle_shutdown_msg(&self, _task_group: TaskGroup) -> Result<(), Self::Error> {
@@ -369,16 +476,21 @@ impl IAdminGateway for MockGatewayApi {
 
     async fn handle_withdraw_msg(
         &self,
-        _payload: WithdrawPayload,
+        payload: WithdrawPayload,
     ) -> Result<WithdrawResponse, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("withdraw".to_owned());
+        st.last_withdraw = Some(payload);
+        st.withdraw_result.clone()
     }
 
     async fn handle_withdraw_preview_msg(
         &self,
         _payload: WithdrawPreviewPayload,
     ) -> Result<WithdrawPreviewResponse, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("withdraw_preview".to_owned());
+        st.withdraw_preview_result.clone()
     }
 
     async fn handle_payment_log_msg(
@@ -437,21 +549,21 @@ impl IAdminGateway for MockGatewayApi {
         &self,
         _payload: CreateOfferPayload,
     ) -> Result<CreateOfferResponse, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        Err("not implemented in checkpoint 2 mock".to_owned())
     }
 
     async fn handle_pay_offer_for_operator_msg(
         &self,
         _payload: PayOfferPayload,
     ) -> Result<PayOfferResponse, Self::Error> {
-        Err("not implemented in checkpoint 1 mock".to_owned())
+        Err("not implemented in checkpoint 2 mock".to_owned())
     }
 
     async fn handle_get_note_summary_msg(
         &self,
         _federation_id: &FederationId,
     ) -> Result<TieredCounts, Self::Error> {
-        Ok(TieredCounts::default())
+        self.state.lock().expect("lock").note_summary.clone()
     }
 }
 
@@ -493,4 +605,15 @@ pub(crate) async fn login_cookie(app: &Router) -> String {
         .next()
         .expect("cookie key=value")
         .to_owned()
+}
+
+pub(crate) fn post_form(uri: &str, cookie: &str, form_body: &str) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("hx-request", "true")
+        .body(Body::from(form_body.to_owned()))
+        .expect("valid form request")
 }

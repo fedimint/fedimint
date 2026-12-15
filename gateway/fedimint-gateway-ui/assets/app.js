@@ -420,6 +420,298 @@
     backdrop.hidden = false;
   }
 
+  function openDrawerFromTemplate(templateId, title) {
+    const tpl = document.getElementById(templateId);
+    const body = document.getElementById("action-drawer-body");
+    if (!tpl || !body) return;
+    body.textContent = "";
+    const clone = tpl.content.cloneNode(true);
+    body.appendChild(clone);
+    if (window.htmx) {
+      window.htmx.process(body);
+    }
+    applyUnits(body);
+    openActionDrawer(title || "Action", { locked: false });
+    const firstInput = body.querySelector("input:not([type='hidden']), textarea, select");
+    if (firstInput) firstInput.focus();
+  }
+
+  /* -------------------- Workspace Tabs -------------------- */
+  function activateTab(tabGroup, tabName, updateUrl) {
+    document
+      .querySelectorAll('[data-tab-group="' + tabGroup + '"][data-tab-target]')
+      .forEach(function (btn) {
+        const active = btn.getAttribute("data-tab-target") === tabName;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    document
+      .querySelectorAll('[data-tab-panel-group="' + tabGroup + '"][data-tab-panel]')
+      .forEach(function (panel) {
+        panel.hidden = panel.getAttribute("data-tab-panel") !== tabName;
+      });
+    if (updateUrl && window.history && window.history.replaceState) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set("tab", tabName);
+        window.history.replaceState({}, "", url.toString());
+      } catch (_) {}
+    }
+  }
+
+  /* -------------------- XSS-Safe Batch Federation Recovery -------------------- */
+  function setBatchError(root, msg) {
+    const box = root.querySelector("#batch-recovery-error");
+    if (!box) return;
+    if (!msg) {
+      box.hidden = true;
+      box.textContent = "";
+      return;
+    }
+    box.hidden = false;
+    box.textContent = "";
+    const title = document.createElement("div");
+    title.className = "err-card-title";
+    title.textContent = "Cannot start recovery";
+    const summary = document.createElement("div");
+    summary.className = "err-card-summary";
+    summary.textContent = msg;
+    box.appendChild(title);
+    box.appendChild(summary);
+  }
+
+  async function startBatchRecovery(btn) {
+    const root = btn.closest("#batch-recovery-root") || document;
+    const fileInput = root.querySelector("#invite-codes-file");
+    setBatchError(root, "");
+
+    if (!fileInput || !fileInput.files || fileInput.files.length === 0) {
+      setBatchError(root, "Please choose a gateway-invite-codes.json file first.");
+      return;
+    }
+
+    const file = fileInput.files[0];
+    if (!file.name.toLowerCase().endsWith(".json") && file.type !== "application/json") {
+      setBatchError(root, "Selected file must be a JSON file (.json).");
+      return;
+    }
+    if (file.size > 1024 * 1024) {
+      setBatchError(root, "File is too large. Maximum allowed size is 1 MB.");
+      return;
+    }
+
+    let recoveryData = null;
+    try {
+      const text = await file.text();
+      recoveryData = JSON.parse(text);
+    } catch (err) {
+      setBatchError(root, "Failed to parse JSON file: " + (err && err.message ? err.message : String(err)));
+      return;
+    }
+
+    if (!recoveryData || typeof recoveryData !== "object" || Array.isArray(recoveryData)) {
+      setBatchError(root, "Invalid backup format: expected a JSON object mapping federation IDs to invite code lists.");
+      return;
+    }
+
+    const fedIds = Object.keys(recoveryData);
+    if (fedIds.length === 0) {
+      setBatchError(root, "No federations were found in the uploaded backup file.");
+      return;
+    }
+
+    const selectStep = root.querySelector("#batch-step-select");
+    const progressStep = root.querySelector("#batch-step-progress");
+    const resultsStep = root.querySelector("#batch-step-results");
+    const listEl = root.querySelector("#batch-status-list");
+    const progressText = root.querySelector("#batch-progress-text");
+    const progressPct = root.querySelector("#batch-progress-pct");
+    const progressFill = root.querySelector("#batch-progress-fill");
+
+    if (selectStep) selectStep.hidden = true;
+    if (progressStep) progressStep.hidden = false;
+    if (resultsStep) resultsStep.hidden = true;
+    setDrawerLocked(true);
+
+    const results = { recovered: [], failed: [] };
+
+    function setProgress(done, total) {
+      const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+      if (progressText) progressText.textContent = "Processing " + done + " of " + total + " federation(s)...";
+      if (progressPct) progressPct.textContent = pct + "%";
+      if (progressFill) progressFill.style.width = pct + "%";
+    }
+
+    const rowMap = new Map();
+    if (listEl) {
+      listEl.textContent = "";
+      fedIds.forEach(function (fedId) {
+        const row = document.createElement("div");
+        row.className = "list-row";
+        const main = document.createElement("div");
+        main.className = "list-row-main";
+        const idSpan = document.createElement("div");
+        idSpan.className = "mono";
+        idSpan.style.fontSize = "0.78rem";
+        idSpan.textContent = fedId.length > 20 ? fedId.slice(0, 10) + "..." + fedId.slice(-8) : fedId;
+        const msgSpan = document.createElement("div");
+        msgSpan.className = "list-row-meta";
+        msgSpan.textContent = "Waiting...";
+        main.appendChild(idSpan);
+        main.appendChild(msgSpan);
+
+        const badge = document.createElement("span");
+        badge.className = "pill";
+        badge.textContent = "Pending";
+
+        row.appendChild(main);
+        row.appendChild(badge);
+        listEl.appendChild(row);
+        rowMap.set(fedId, { badge: badge, msgSpan: msgSpan });
+      });
+    }
+
+    function updateRow(fedId, pillClass, label, detail) {
+      const entry = rowMap.get(fedId);
+      if (!entry) return;
+      entry.badge.className = "pill " + pillClass;
+      entry.badge.textContent = label;
+      if (detail) entry.msgSpan.textContent = detail;
+    }
+
+    setProgress(0, fedIds.length);
+
+    for (let i = 0; i < fedIds.length; i++) {
+      const fedId = fedIds[i];
+      const codes = recoveryData[fedId];
+      updateRow(fedId, "pill--info", "Recovering...", "Connecting to federation peers...");
+
+      if (!Array.isArray(codes) || codes.length === 0 || typeof codes[0] !== "string") {
+        const errMsg = "No valid invite codes available for this federation.";
+        results.failed.push({ id: fedId, error: errMsg });
+        updateRow(fedId, "pill--danger", "Failed", errMsg);
+        setProgress(i + 1, fedIds.length);
+        continue;
+      }
+
+      const params = new URLSearchParams();
+      params.append("invite_code", codes[0]);
+      params.append("recover", "true");
+
+      try {
+        const resp = await fetch("/ui/federations/join", {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: params.toString(),
+        });
+
+        const contentType = resp.headers.get("content-type") || "";
+        if (resp.status === 401) {
+          setDrawerLocked(false);
+          window.location.href = "/login?session_expired=1";
+          return;
+        }
+
+        if (!contentType.includes("application/json")) {
+          const rawText = (await resp.text()).trim();
+          const errMsg = "Server returned non-JSON response (HTTP " + resp.status + ").";
+          results.failed.push({ id: fedId, error: errMsg });
+          updateRow(fedId, "pill--danger", "HTTP " + resp.status, rawText.slice(0, 140) || errMsg);
+          recordError({
+            title: "Batch recovery error (" + fedId.slice(0, 8) + ")",
+            summary: errMsg,
+            details: rawText || errMsg,
+            status: String(resp.status),
+            endpoint: "/ui/federations/join",
+            silentToast: true,
+          });
+          setProgress(i + 1, fedIds.length);
+          continue;
+        }
+
+        const data = await resp.json();
+        if (data.status === "success") {
+          const name =
+            data.federation_info && data.federation_info.federation_name
+              ? data.federation_info.federation_name
+              : fedId.slice(0, 12);
+          results.recovered.push({ id: fedId, name: name });
+          updateRow(fedId, "pill--success", "Recovered", name);
+        } else {
+          const errMsg = data.error || "Unknown error";
+          results.failed.push({ id: fedId, error: errMsg });
+          updateRow(fedId, "pill--danger", "Failed", errMsg);
+          recordError({
+            title: "Failed to recover " + fedId.slice(0, 10),
+            summary: errMsg,
+            details: errMsg,
+            status: String(resp.status),
+            endpoint: "/ui/federations/join",
+            silentToast: true,
+          });
+        }
+      } catch (netErr) {
+        const errMsg = "Network error: " + (netErr && netErr.message ? netErr.message : String(netErr));
+        results.failed.push({ id: fedId, error: errMsg });
+        updateRow(fedId, "pill--danger", "Network Error", errMsg);
+        recordError({
+          title: "Network error during recovery",
+          summary: errMsg,
+          details: errMsg,
+          status: "NETWORK",
+          endpoint: "/ui/federations/join",
+          silentToast: true,
+        });
+      }
+      setProgress(i + 1, fedIds.length);
+    }
+
+    setDrawerLocked(false);
+
+    if (resultsStep) {
+      resultsStep.hidden = false;
+      const summaryEl = root.querySelector("#batch-results-summary");
+      const detailsEl = root.querySelector("#batch-results-details");
+      if (summaryEl) {
+        if (results.failed.length === 0) {
+          summaryEl.className = "banner banner--success";
+          summaryEl.textContent = "All " + results.recovered.length + " federation(s) recovered successfully.";
+        } else if (results.recovered.length === 0) {
+          summaryEl.className = "banner banner--danger";
+          summaryEl.textContent = "Recovery failed for all " + results.failed.length + " federation(s). See details below or in Diagnostics.";
+        } else {
+          summaryEl.className = "banner banner--warning";
+          summaryEl.textContent =
+            "Partial success: " + results.recovered.length + " recovered, " + results.failed.length + " failed.";
+        }
+      }
+      if (detailsEl) {
+        detailsEl.textContent = "";
+        if (results.failed.length > 0) {
+          const list = document.createElement("div");
+          list.className = "stack";
+          results.failed.forEach(function (item) {
+            const box = document.createElement("div");
+            box.className = "err-card";
+            const t = document.createElement("div");
+            t.className = "err-card-title mono";
+            t.textContent = item.id;
+            const s = document.createElement("div");
+            s.className = "err-card-summary";
+            s.textContent = item.error;
+            box.appendChild(t);
+            box.appendChild(s);
+            list.appendChild(box);
+          });
+          detailsEl.appendChild(list);
+        }
+      }
+    }
+  }
+
   function setDrawerLocked(locked) {
     state.drawerLocked = Boolean(locked);
     const closeBtn = document.getElementById("action-drawer-close");
@@ -737,6 +1029,61 @@
       if (retryBtn && window.htmx) {
         evt.preventDefault();
         window.htmx.trigger("#health-status", "gw:poll");
+        return;
+      }
+
+      const drawerTplBtn = evt.target.closest("[data-open-drawer-template]");
+      if (drawerTplBtn) {
+        evt.preventDefault();
+        openDrawerFromTemplate(
+          drawerTplBtn.getAttribute("data-open-drawer-template"),
+          drawerTplBtn.getAttribute("data-drawer-title")
+        );
+        return;
+      }
+
+      const tabBtn = evt.target.closest("[data-tab-group][data-tab-target]");
+      if (tabBtn) {
+        evt.preventDefault();
+        activateTab(
+          tabBtn.getAttribute("data-tab-group"),
+          tabBtn.getAttribute("data-tab-target"),
+          true
+        );
+        return;
+      }
+
+      const fillBtn = evt.target.closest("[data-fill-target]");
+      if (fillBtn) {
+        evt.preventDefault();
+        const target = document.getElementById(fillBtn.getAttribute("data-fill-target"));
+        if (target && "value" in target) {
+          target.value = fillBtn.getAttribute("data-fill-value") || "";
+          target.focus();
+        }
+        return;
+      }
+
+      const clearBtn = evt.target.closest("[data-clear-target]");
+      if (clearBtn) {
+        evt.preventDefault();
+        const target = document.getElementById(clearBtn.getAttribute("data-clear-target"));
+        if (target) target.textContent = "";
+        return;
+      }
+
+      const batchBtn = evt.target.closest("[data-start-batch-recovery]");
+      if (batchBtn) {
+        evt.preventDefault();
+        startBatchRecovery(batchBtn);
+        return;
+      }
+
+      const reloadBtn = evt.target.closest("[data-finish-batch-recovery]");
+      if (reloadBtn) {
+        evt.preventDefault();
+        closeActionDrawer(true);
+        window.location.href = "/ui/federations";
       }
     });
 
@@ -806,8 +1153,10 @@
     clearDiagnostics: clearDiagnostics,
     openDiagnosticsDrawer: openDiagnosticsDrawer,
     openActionDrawer: openActionDrawer,
+    openDrawerFromTemplate: openDrawerFromTemplate,
     closeActionDrawer: closeActionDrawer,
     setDrawerLocked: setDrawerLocked,
+    activateTab: activateTab,
     openConfirmModal: openConfirmModal,
   };
 })();

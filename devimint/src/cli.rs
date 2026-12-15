@@ -22,9 +22,9 @@ use crate::envs::{
     FM_GATEWAY_BASE_PORT_ENV, FM_INVITE_CODE_ENV, FM_LINK_TEST_DIR_ENV, FM_NUM_FEDS_ENV,
     FM_OFFLINE_NODES_ENV, FM_PRE_DKG_ENV, FM_TEST_DIR_ENV,
 };
-use crate::util::{ProcessManager, poll};
+use crate::util::{ProcessManager, poll, poll_simple};
 use crate::vars::mkdir;
-use crate::{external_daemons, vars};
+use crate::{cmd, external_daemons, vars};
 
 fn random_test_dir_suffix() -> String {
     rand::thread_rng()
@@ -316,6 +316,48 @@ pub async fn handle_command(cmd: Cmd, common_args: CommonArgs) -> Result<()> {
     Ok(())
 }
 
+async fn set_dev_federation_name(dev_fed: &DevJitFed) -> Result<()> {
+    const FEDERATION_NAME: &str = "Devimint Federation";
+    let fed = dev_fed.fed().await?;
+    let client = dev_fed.internal_client().await?;
+    let bitcoind = dev_fed.bitcoind().await?;
+    let meta_value = serde_json::json!({ "federation_name": FEDERATION_NAME }).to_string();
+
+    for peer_id in fed.members.keys() {
+        cmd!(
+            client,
+            "--our-id",
+            peer_id.to_string(),
+            "--password",
+            "pass",
+            "module",
+            "meta",
+            "submit",
+            &meta_value,
+        )
+        .run()
+        .await?;
+    }
+
+    poll_simple("awaiting-dev-federation-name-meta-consensus", || async {
+        bitcoind.mine_blocks_no_wait(1).await?;
+        let consensus = cmd!(client, "module", "meta", "get").out_json().await?;
+        if consensus["value"]["federation_name"].as_str() == Some(FEDERATION_NAME) {
+            Ok(())
+        } else {
+            Err(anyhow!("Meta consensus not yet updated: {consensus}"))
+        }
+    })
+    .await?;
+
+    info!(
+        target: LOG_DEVIMINT,
+        federation_name = FEDERATION_NAME,
+        "Set dev federation name in Meta module"
+    );
+    Ok(())
+}
+
 async fn handle_dev_fed_command(
     common_args: CommonArgs,
     exec: Option<Vec<ffi::OsString>>,
@@ -339,6 +381,8 @@ async fn handle_dev_fed_command(
             debug!(target: LOG_DEVIMINT, "Peging in client and gateways");
 
             if !skip_setup && !pre_dkg && !pre_restore {
+                set_dev_federation_name(&dev_fed).await?;
+
                 const GW_PEGIN_AMOUNT: u64 = 1_000_000;
                 const CLIENT_PEGIN_AMOUNT: u64 = 1_000_000;
 

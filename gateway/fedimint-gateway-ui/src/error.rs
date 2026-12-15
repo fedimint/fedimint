@@ -41,7 +41,6 @@ impl RawForm {
         if value.is_empty() { None } else { Some(value) }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn get_bool(&self, key: &str) -> bool {
         matches!(
             self.get(key).to_ascii_lowercase().as_str(),
@@ -284,7 +283,6 @@ struct ErrorTriggerPayload<'a> {
 
 /// Builds an `HX-Trigger` JSON header value that logs a server-rendered inline
 /// error into the client Diagnostics drawer without popping a duplicate toast.
-#[allow(dead_code)]
 pub(crate) fn hx_error_trigger(err: &UiError) -> String {
     serde_json::json!({
         "gw:error": ErrorTriggerPayload {
@@ -300,7 +298,6 @@ pub(crate) fn hx_error_trigger(err: &UiError) -> String {
 }
 
 /// Builds an `HX-Trigger` JSON header value to display a floating toast.
-#[allow(dead_code)]
 pub(crate) fn hx_toast_trigger(kind: &str, title: &str, message: &str) -> String {
     serde_json::json!({
         "gw:toast": {
@@ -313,7 +310,6 @@ pub(crate) fn hx_toast_trigger(kind: &str, title: &str, message: &str) -> String
 }
 
 /// Generates a scalable QR SVG safely without panicking on oversized inputs.
-#[allow(dead_code)]
 pub(crate) fn render_qr_svg(data: &str) -> Result<String, String> {
     let code = QrCode::new(data.as_bytes()).map_err(|err| err.to_string())?;
     let raw_svg = code.render::<svg::Color>().build();

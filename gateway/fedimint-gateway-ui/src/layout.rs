@@ -221,7 +221,10 @@ fn render_sidebar_nav(ctx: &ShellContext, oob: bool) -> Markup {
                                     hx-push-url="true"
                                     title=(if fed.receive_enabled { &fed.name } else { "Receives disabled" })
                                 {
-                                    span class=(if fed.receive_enabled { "dot dot--success" } else { "dot dot--danger" }) {}
+                                    span
+                                        id=(format!("sidebar-fed-dot-{}", fed.id))
+                                        class=(if fed.receive_enabled { "dot dot--success" } else { "dot dot--danger" })
+                                    {}
                                     span class="nav-label" { (&fed.name) }
                                 }
                             }

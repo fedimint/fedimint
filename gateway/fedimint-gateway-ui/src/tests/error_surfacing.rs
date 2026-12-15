@@ -1,0 +1,237 @@
+use axum::http::StatusCode;
+use bitcoin::{Address, Network};
+use fedimint_core::Amount;
+use fedimint_core::config::FederationId;
+
+use super::{
+    MockGatewayApi, body_string, login_cookie, post_form, sample_v1_oob_notes, send_req, test_app,
+};
+use crate::{
+    CONNECT_FEDERATION_ROUTE, DEPOSIT_ADDRESS_ROUTE, RECEIVE_ECASH_ROUTE, SET_FEES_ROUTE,
+    SET_PAYMENT_POLICY_ROUTE, SPEND_ECASH_ROUTE, WITHDRAW_CONFIRM_ROUTE, WITHDRAW_PREVIEW_ROUTE,
+};
+
+#[tokio::test]
+async fn federation_forms_never_return_bare_axum_422_on_malformed_inputs() {
+    let api = MockGatewayApi::new(true);
+    let app = test_app(api);
+    let cookie = login_cookie(&app).await;
+    let fed_id = FederationId::dummy();
+
+    // 1. Empty invite code on Connect Federation
+    let resp = send_req(
+        &app,
+        post_form(CONNECT_FEDERATION_ROUTE, &cookie, "invite_code="),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(!body.contains("Failed to deserialize form body"));
+    assert!(body.contains("Please paste a federation invite code."));
+
+    // 2. Blank / non-numeric fee fields preserve entered values and highlight
+    //    fields
+    let resp = send_req(
+        &app,
+        post_form(
+            SET_FEES_ROUTE,
+            &cookie,
+            &format!(
+                "federation_id={fed_id}&lightning_base=&lightning_parts_per_million=-5&transaction_base=abc&transaction_parts_per_million=50"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(!body.contains("Failed to deserialize form body"));
+    assert!(body.contains("Lightning Base Fee is required."));
+    assert!(body.contains("must be a non-negative whole number"));
+    assert!(
+        body.contains("value=\"50\""),
+        "valid entered value preserved"
+    );
+
+    // 3. Invalid payment policy value
+    let resp = send_req(
+        &app,
+        post_form(
+            SET_PAYMENT_POLICY_ROUTE,
+            &cookie,
+            &format!("federation_id={fed_id}&receive_enabled=maybe"),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Invalid payment policy value"));
+
+    // 4. Invalid federation_id on deposit address
+    let resp = send_req(
+        &app,
+        post_form(DEPOSIT_ADDRESS_ROUTE, &cookie, "federation_id=not-a-fed-id"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Invalid federation ID"));
+
+    // 5. Invalid Bitcoin address + invalid amount on Withdraw Preview
+    let resp = send_req(
+        &app,
+        post_form(
+            WITHDRAW_PREVIEW_ROUTE,
+            &cookie,
+            &format!("federation_id={fed_id}&amount=1000+sats&address=not_a_btc_addr"),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(!body.contains("Failed to deserialize form body"));
+    assert!(body.contains("Expected a whole number of sats or 'all'"));
+    assert!(body.contains("Invalid Bitcoin address"));
+    assert!(body.contains("value=\"1000 sats\""));
+    assert!(body.contains("value=\"not_a_btc_addr\""));
+
+    // 6. Malformed Withdraw Confirm fields
+    let resp = send_req(
+        &app,
+        post_form(
+            WITHDRAW_CONFIRM_ROUTE,
+            &cookie,
+            &format!(
+                "federation_id={fed_id}&amount=nope&address=bad&fee_rate_sats_per_kvb=1&total_weight=1"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Invalid withdrawal amount"));
+
+    // 7. Zero / non-numeric amount on Spend Ecash
+    let resp = send_req(
+        &app,
+        post_form(
+            SPEND_ECASH_ROUTE,
+            &cookie,
+            &format!("federation_id={fed_id}&amount=0"),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Amount must be at least 1 msat."));
+
+    // 8. Garbage notes on Receive Ecash preserves pasted text
+    let resp = send_req(
+        &app,
+        post_form(
+            RECEIVE_ECASH_ROUTE,
+            &cookie,
+            &format!("federation_id={fed_id}&notes=not_valid_ecash_notes"),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Invalid ecash format"));
+    assert!(body.contains("not_valid_ecash_notes"));
+}
+
+#[tokio::test]
+async fn post_action_balance_fetch_failure_never_panics_or_displays_zero() {
+    let api = MockGatewayApi::new(true);
+    // Simulate Lightning backend temporarily failing balance lookups
+    api.state.lock().expect("lock").balances = Err("Lightning RPC disconnected".to_owned());
+    let app = test_app(api);
+    let cookie = login_cookie(&app).await;
+    let fed_id = FederationId::dummy();
+    let addr = Address::p2wsh(bitcoin::Script::new(), Network::Regtest).to_string();
+
+    // 1. Withdraw confirm succeeds without replacing balance with 0
+    let resp = send_req(
+        &app,
+        post_form(
+            WITHDRAW_CONFIRM_ROUTE,
+            &cookie,
+            &format!(
+                "federation_id={fed_id}&amount=50000&address={addr}&fee_rate_sats_per_kvb=2500&total_weight=680"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Withdrawal successful"));
+    assert!(body.contains("Balance display could not refresh"));
+    assert!(!body.contains("Zero balance"));
+    assert!(!body.contains("hx-swap-oob=\"true\""));
+
+    // 2. Spend ecash succeeds without replacing balance with 0
+    let resp = send_req(
+        &app,
+        post_form(
+            SPEND_ECASH_ROUTE,
+            &cookie,
+            &format!("federation_id={fed_id}&amount=1000"),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Ecash Generated"));
+    assert!(body.contains("Balance display could not refresh"));
+    assert!(!body.contains("Zero balance"));
+
+    // 3. Receive ecash succeeds WITHOUT panicking (previously .expect("Federation
+    //    not found"))
+    let v1_notes = sample_v1_oob_notes(fed_id, Amount::from_msats(4_096));
+    let resp = send_req(
+        &app,
+        post_form(
+            RECEIVE_ECASH_ROUTE,
+            &cookie,
+            &format!("federation_id={fed_id}&notes={v1_notes}"),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Ecash received successfully"));
+    assert!(body.contains("Balance display could not refresh"));
+}
+
+#[tokio::test]
+async fn backend_fee_limit_error_renders_actionable_hint_and_diagnostic_trigger() {
+    let api = MockGatewayApi::new(true);
+    api.state.lock().expect("lock").set_fees_error =
+        Some("Error configuring the gateway: Total Send fees exceeded SEND_FEE_LIMIT".to_owned());
+    let app = test_app(api);
+    let cookie = login_cookie(&app).await;
+    let fed_id = FederationId::dummy();
+
+    let resp = send_req(
+        &app,
+        post_form(
+            SET_FEES_ROUTE,
+            &cookie,
+            &format!(
+                "federation_id={fed_id}&lightning_base=9999999&lightning_parts_per_million=999999&transaction_base=0&transaction_parts_per_million=0"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()
+            .get("hx-trigger")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("gw:error"))
+    );
+    let body = body_string(resp).await;
+    assert!(body.contains("Total Send fees exceeded SEND_FEE_LIMIT"));
+    assert!(body.contains("What to check:"));
+    assert!(body.contains("Copy Diagnostic"));
+}
