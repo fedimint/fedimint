@@ -575,7 +575,7 @@ impl ServerModule for Wallet {
                 // in process_consensus_item. Proposing a redundant vote every second
                 // would keep the atomic broadcast creating units on an idle
                 // federation.
-                if block_count_vote > current_vote {
+                if current_vote < block_count_vote {
                     items.push(WalletConsensusItem::BlockCount(block_count_vote));
                 }
             }
