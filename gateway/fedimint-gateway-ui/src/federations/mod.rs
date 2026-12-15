@@ -14,19 +14,22 @@ use axum::response::{Html, IntoResponse, Redirect};
 use fedimint_core::config::FederationId;
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::{Amount, PeerId, TieredCounts};
-use fedimint_gateway_common::{ConnectFedPayload, FederationInfo, LeaveFedPayload};
+use fedimint_gateway_common::{
+    ConnectFedPayload, FederationInfo, LeaveFedPayload, PaymentLogPayload, PaymentLogResponse,
+};
 use fedimint_ui_common::UiState;
 use fedimint_ui_common::auth::UserAuth;
 use maud::{Markup, html};
 use serde::{Deserialize, Serialize};
 
+use crate::activity::{render_event_badge, summarize_event_payload};
 use crate::components::{amount_span, banner, error_card, field_error, submit_button};
 use crate::error::{FieldErrors, RawForm, UiError, hx_error_trigger, hx_toast_trigger};
-use crate::format::{abbreviate_middle, format_relative_time};
+use crate::format::{abbreviate_middle, format_relative_time, format_utc_timestamp_usecs};
 use crate::layout::{ActiveNav, ShellContext, render_page};
 use crate::{
-    CONNECT_FEDERATION_ROUTE, DynGatewayApi, EXPORT_INVITE_CODES_ROUTE, FEDERATIONS_VIEW_ROUTE,
-    icons,
+    ACTIVITY_VIEW_ROUTE, CONNECT_FEDERATION_ROUTE, DynGatewayApi, EXPORT_INVITE_CODES_ROUTE,
+    FEDERATIONS_VIEW_ROUTE, icons,
 };
 
 #[derive(Default, Deserialize)]
@@ -36,7 +39,6 @@ pub(crate) struct FederationsQuery {
 
 #[derive(Default, Deserialize)]
 pub(crate) struct FederationDetailQuery {
-    pub(crate) tab: Option<String>,
     pub(crate) joined: Option<String>,
 }
 
@@ -551,6 +553,15 @@ where
     let fed_codes = invite_codes_all.get(&fed_id).unwrap_or(&empty_map);
     let note_summary: Result<TieredCounts, E> =
         state.api.handle_get_note_summary_msg(&fed_id).await;
+    let recent_events: Result<PaymentLogResponse, E> = state
+        .api
+        .handle_payment_log_msg(PaymentLogPayload {
+            end_position: None,
+            pagination_size: 5,
+            federation_id: fed_id,
+            event_kinds: Vec::new(),
+        })
+        .await;
 
     let ctx = ShellContext::from_info(
         ActiveNav::Federation(fed_id),
@@ -560,20 +571,12 @@ where
         &gateway_info,
     );
 
-    let active_tab = match query.tab.as_deref() {
-        Some("wallet") => "wallet",
-        Some("ecash") => "ecash",
-        Some("peers") => "peers",
-        Some("notes") => "notes",
-        _ => "fees",
-    };
-
     let content = render_federation_workspace(
         fed,
         &fed_name,
         fed_codes,
         &note_summary,
-        active_tab,
+        &recent_events,
         query.joined.is_some(),
     );
 
@@ -585,15 +588,20 @@ fn render_federation_workspace<E: Display>(
     fed_name: &str,
     invite_codes: &BTreeMap<PeerId, (String, InviteCode)>,
     note_summary: &Result<TieredCounts, E>,
-    active_tab: &str,
+    recent_events: &Result<PaymentLogResponse, E>,
     just_joined: bool,
 ) -> Markup {
-    let fed_id_str = fed.federation_id.to_string();
+    let fed_id = fed.federation_id;
+    let fed_id_str = fed_id.to_string();
     let last_backup = fed
         .last_backup_time
         .map(format_relative_time)
         .unwrap_or_else(|| "Never".to_owned());
     let leave_route = format!("/ui/federations/{fed_id_str}/leave");
+    let deposit_tpl_id = format!("tpl-fed-deposit-{fed_id_str}");
+    let withdraw_tpl_id = format!("tpl-fed-withdraw-{fed_id_str}");
+    let spend_tpl_id = format!("tpl-fed-spend-{fed_id_str}");
+    let receive_tpl_id = format!("tpl-fed-receive-{fed_id_str}");
 
     html! {
         div class="stack" {
@@ -630,123 +638,204 @@ fn render_federation_workspace<E: Display>(
                     span { (fed_name) }
                 }
 
-                section class="fed-hero" {
-                    div class="stack" style="gap: 0.45rem;" {
-                        div class="row-gap" {
-                            h2 class="page-title" { (fed_name) }
-                            (render_policy_badge(fed.federation_id, fed.config.receive_enabled(), false))
+                // Action-First Federation Hero
+                section class="fed-hero fed-hero--stacked" {
+                    div class="fed-hero-top" {
+                        div class="stack" style="gap: 0.45rem;" {
+                            div class="row-gap" {
+                                h2 class="page-title" { (fed_name) }
+                                (render_policy_badge(fed_id, fed.config.receive_enabled(), false))
+                            }
+
+                            div class="row-gap" style="font-size: 0.8rem;" {
+                                button
+                                    type="button"
+                                    class="btn btn--ghost btn--sm mono"
+                                    style="padding-left: 0;"
+                                    data-copy=(fed_id_str)
+                                    data-copy-label="true"
+                                    title=(format!("Federation ID: {fed_id_str} (click to copy)"))
+                                {
+                                    (icons::copy())
+                                    (abbreviate_middle(&fed_id_str, 12, 10))
+                                }
+                                span class="muted" { "·" }
+                                span class="secondary" { "Last backup: " strong { (last_backup) } }
+                            }
                         }
 
-                        div class="row-gap" style="font-size: 0.8rem;" {
-                            button
-                                type="button"
-                                class="btn btn--ghost btn--sm mono"
-                                style="padding-left: 0;"
-                                data-copy=(fed_id_str)
-                                data-copy-label="true"
-                                title=(format!("Federation ID: {fed_id_str} (click to copy)"))
-                            {
-                                (icons::copy())
-                                (abbreviate_middle(&fed_id_str, 12, 10))
-                            }
-                            span class="muted" { "·" }
-                            span class="secondary" { "Last backup: " strong { (last_backup) } }
+                        div style="text-align: right;" {
+                            div class="treasury-label" { "Ecash Balance" }
+                            (render_balance_display(fed_id, fed.balance_msat, false))
                         }
                     }
 
-                    div class="row-gap" style="align-items: flex-start;" {
-                        div style="text-align: right; margin-right: 0.75rem;" {
-                            div class="treasury-label" { "Ecash Balance" }
-                            (render_balance_display(fed.federation_id, fed.balance_msat, false))
-                        }
-
-                        form
-                            method="post"
-                            action=(leave_route)
-                            hx-post=(leave_route)
-                            hx-target=(format!("#fed-leave-error-{fed_id_str}"))
-                            hx-swap="innerHTML"
-                            hx-disabled-elt="find button[type='submit']"
-                            data-confirm-title=(format!("Leave {fed_name}?"))
-                            data-confirm-body="You will disconnect from this federation and remove its gateway registration. You will need to re-join this federation later to access any remaining ecash balance."
-                            data-confirm-label="Leave Federation"
-                            data-confirm-danger="true"
+                    // Primary slide-over action dock (replaces old Deposit/Withdraw/Ecash tabs)
+                    div class="hero-action-dock" {
+                        button
+                            type="button"
+                            class="btn btn--accent"
+                            data-open-drawer-template=(deposit_tpl_id)
+                            data-drawer-title=(format!("On-Chain Deposit (Peg-In) — {fed_name}"))
                         {
-                            (submit_button("Leave Federation", "btn--danger-outline btn--sm"))
+                            (icons::download())
+                            "Deposit"
+                        }
+                        button
+                            type="button"
+                            class="btn btn--primary"
+                            data-open-drawer-template=(withdraw_tpl_id)
+                            data-drawer-title=(format!("On-Chain Withdraw (Peg-Out) — {fed_name}"))
+                        {
+                            (icons::upload())
+                            "Withdraw"
+                        }
+                        button
+                            type="button"
+                            class="btn"
+                            data-open-drawer-template=(spend_tpl_id)
+                            data-drawer-title=(format!("Spend Ecash — {fed_name}"))
+                        {
+                            (icons::payments())
+                            "Spend Ecash"
+                        }
+                        button
+                            type="button"
+                            class="btn"
+                            data-open-drawer-template=(receive_tpl_id)
+                            data-drawer-title=(format!("Receive Ecash — {fed_name}"))
+                        {
+                            (icons::plus())
+                            "Receive Ecash"
                         }
                     }
                 }
             }
 
-            div {
-                div class="tabs" role="tablist" aria-label="Federation sections" {
-                    (tab_button("fed-tabs", "fees", "Fees & Policy", active_tab == "fees"))
-                    (tab_button("fed-tabs", "wallet", "Deposit & Withdraw", active_tab == "wallet"))
-                    (tab_button("fed-tabs", "ecash", "Ecash", active_tab == "ecash"))
-                    (tab_button("fed-tabs", "peers", &format!("Peers ({})", invite_codes.len()), active_tab == "peers"))
-                    (tab_button("fed-tabs", "notes", "Notes", active_tab == "notes"))
-                }
+            // Row 1: Fees (with live 100k-sat calculator) & Incoming Payment Policy switch
+            (fees::render_tab(fed))
 
-                div
-                    class="tab-panel"
-                    data-tab-panel-group="fed-tabs"
-                    data-tab-panel="fees"
-                    hidden[active_tab != "fees"]
-                {
-                    (fees::render_tab(fed))
-                }
+            // Row 2: Recent Federation Events + Ecash Note Distribution
+            div class="grid-2" {
+                (render_recent_events_card(fed_id, recent_events))
+                (details::render_notes_tab(note_summary))
+            }
 
-                div
-                    class="tab-panel"
-                    data-tab-panel-group="fed-tabs"
-                    data-tab-panel="wallet"
-                    hidden[active_tab != "wallet"]
-                {
-                    (wallet::render_tab(fed))
-                }
+            // Row 3: Guardians & Invite Codes
+            (details::render_peers_tab(fed_id, invite_codes))
 
-                div
-                    class="tab-panel"
-                    data-tab-panel-group="fed-tabs"
-                    data-tab-panel="ecash"
-                    hidden[active_tab != "ecash"]
-                {
-                    (ecash::render_tab(fed))
+            // Row 4: Separated Danger Zone
+            section class="card card--danger" {
+                div class="card-header" {
+                    h3 class="card-title" { "Danger Zone" }
                 }
+                div class="card-body row-between" {
+                    div class="stack" style="gap: 0.2rem;" {
+                        strong { "Leave " (fed_name) }
+                        span class="secondary" style="font-size: 0.84rem;" {
+                            "Disconnect this gateway from the federation and remove its routing registration. Withdraw or spend remaining ecash first."
+                        }
+                    }
+                    form
+                        method="post"
+                        action=(leave_route)
+                        hx-post=(leave_route)
+                        hx-target=(format!("#fed-leave-error-{fed_id_str}"))
+                        hx-swap="innerHTML"
+                        hx-disabled-elt="find button[type='submit']"
+                        data-confirm-title=(format!("Leave {fed_name}?"))
+                        data-confirm-body="You will disconnect from this federation and remove its gateway registration. You will need to re-join this federation later to access any remaining ecash balance."
+                        data-confirm-label="Leave Federation"
+                        data-confirm-danger="true"
+                    {
+                        (submit_button("Leave Federation", "btn--danger-outline"))
+                    }
+                }
+            }
 
-                div
-                    class="tab-panel"
-                    data-tab-panel-group="fed-tabs"
-                    data-tab-panel="peers"
-                    hidden[active_tab != "peers"]
-                {
-                    (details::render_peers_tab(fed.federation_id, invite_codes))
-                }
-
-                div
-                    class="tab-panel"
-                    data-tab-panel-group="fed-tabs"
-                    data-tab-panel="notes"
-                    hidden[active_tab != "notes"]
-                {
-                    (details::render_notes_tab(note_summary))
-                }
+            // Slide-over action drawer templates
+            template id=(deposit_tpl_id) {
+                (wallet::render_deposit_drawer(fed_id))
+            }
+            template id=(withdraw_tpl_id) {
+                (wallet::render_withdraw_drawer(fed_id))
+            }
+            template id=(spend_tpl_id) {
+                (ecash::render_spend_drawer(fed_id))
+            }
+            template id=(receive_tpl_id) {
+                (ecash::render_receive_drawer(fed_id))
             }
         }
     }
 }
 
-fn tab_button(group: &str, target: &str, label: &str, active: bool) -> Markup {
+fn render_recent_events_card<E: Display>(
+    federation_id: FederationId,
+    events_result: &Result<PaymentLogResponse, E>,
+) -> Markup {
+    let activity_href = format!("{ACTIVITY_VIEW_ROUTE}?federation_id={federation_id}");
     html! {
-        button
-            type="button"
-            role="tab"
-            class=(if active { "tab-btn active" } else { "tab-btn" })
-            aria-selected=(if active { "true" } else { "false" })
-            data-tab-group=(group)
-            data-tab-target=(target)
-        {
-            (label)
+        section class="card" {
+            div class="card-header" {
+                h3 class="card-title" { "Recent Federation Activity" }
+                a
+                    href=(activity_href)
+                    class="btn btn--ghost btn--sm"
+                    hx-get=(activity_href)
+                    hx-target="#app-main"
+                    hx-swap="innerHTML show:window:top"
+                    hx-push-url="true"
+                {
+                    "Full Log"
+                    (icons::chevron_right())
+                }
+            }
+            @match events_result {
+                Err(err) => {
+                    div class="card-body" {
+                        @let ui_err = UiError::from_gateway_error(
+                            "Could not load recent events",
+                            "/ui/payment-log",
+                            err,
+                        );
+                        (error_card(&ui_err))
+                    }
+                }
+                Ok(PaymentLogResponse(entries)) if entries.is_empty() => {
+                    div class="empty-state" {
+                        div class="empty-icon" { (icons::activity()) }
+                        p class="empty-title" { "No recent activity yet" }
+                        p class="empty-desc" {
+                            "Lightning swaps, deposits, withdrawals, and ecash operations for this federation will appear here."
+                        }
+                    }
+                }
+                Ok(PaymentLogResponse(entries)) => {
+                    div class="list-rows" {
+                        @for entry in entries {
+                            @let raw = entry.as_raw();
+                            @let summary = summarize_event_payload(entry);
+                            div class="list-row" {
+                                div class="list-row-main" {
+                                    div class="list-row-title" {
+                                        (render_event_badge(&raw.kind))
+                                        span class="mono muted" style="font-size: 0.74rem;" {
+                                            "#" (u64::from(entry.id()))
+                                        }
+                                    }
+                                    @if let Some(s) = summary {
+                                        div class="list-row-meta num" { (s) }
+                                    }
+                                }
+                                div class="list-row-meta num" style="white-space: nowrap;" {
+                                    (format_utc_timestamp_usecs(raw.ts_usecs))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

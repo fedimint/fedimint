@@ -1,4 +1,5 @@
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use bitcoin::{Address, Network};
 use fedimint_core::Amount;
 use fedimint_core::config::FederationId;
@@ -7,8 +8,11 @@ use super::{
     MockGatewayApi, body_string, login_cookie, post_form, sample_v1_oob_notes, send_req, test_app,
 };
 use crate::{
-    CONNECT_FEDERATION_ROUTE, DEPOSIT_ADDRESS_ROUTE, RECEIVE_ECASH_ROUTE, SET_FEES_ROUTE,
-    SET_PAYMENT_POLICY_ROUTE, SPEND_ECASH_ROUTE, WITHDRAW_CONFIRM_ROUTE, WITHDRAW_PREVIEW_ROUTE,
+    CLOSE_CHANNEL_ROUTE, CONNECT_FEDERATION_ROUTE, CONNECT_PEER_ROUTE,
+    CREATE_RECEIVE_INVOICE_ROUTE, DEPOSIT_ADDRESS_ROUTE, MNEMONIC_IFRAME_ROUTE, OPEN_CHANNEL_ROUTE,
+    PAY_UNIFIED_ROUTE, PAYMENT_LOG_ROUTE, RECEIVE_ECASH_ROUTE, SEND_ONCHAIN_ROUTE,
+    SET_CHANNEL_FEES_ROUTE, SET_FEES_ROUTE, SET_PAYMENT_POLICY_ROUTE, SPEND_ECASH_ROUTE,
+    WITHDRAW_CONFIRM_ROUTE, WITHDRAW_PREVIEW_ROUTE,
 };
 
 #[tokio::test]
@@ -234,4 +238,144 @@ async fn backend_fee_limit_error_renders_actionable_hint_and_diagnostic_trigger(
     assert!(body.contains("Total Send fees exceeded SEND_FEE_LIMIT"));
     assert!(body.contains("What to check:"));
     assert!(body.contains("Copy Diagnostic"));
+}
+
+#[tokio::test]
+async fn lightning_activity_and_settings_forms_never_return_bare_axum_422() {
+    let api = MockGatewayApi::new(true);
+    let app = test_app(api.clone());
+    let cookie = login_cookie(&app).await;
+    let fed_id = FederationId::dummy();
+
+    // 1. Connect Peer with malformed address preserves input
+    let resp = send_req(
+        &app,
+        post_form(CONNECT_PEER_ROUTE, &cookie, "node_address=not-a-peer"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(!body.contains("Failed to deserialize form body"));
+    assert!(body.contains("Invalid peer address"));
+    assert!(body.contains("value=\"not-a-peer\""));
+
+    // 2. Open Channel with malformed pubkey, empty host, bad size preserves values
+    let resp = send_req(
+        &app,
+        post_form(
+            OPEN_CHANNEL_ROUTE,
+            &cookie,
+            "pubkey=badkey&host=&channel_size_sats=abc",
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(!body.contains("Failed to deserialize form body"));
+    assert!(body.contains("Invalid secp256k1 public key"));
+    assert!(body.contains("Peer host"));
+    assert!(body.contains("Channel size must be a whole number of sats"));
+    assert!(body.contains("value=\"badkey\""));
+
+    // 3. Set Channel Fees with invalid outpoint + non-numeric fee
+    let resp = send_req(
+        &app,
+        post_form(
+            SET_CHANNEL_FEES_ROUTE,
+            &cookie,
+            "funding_outpoint=nope&base_fee_msat=xyz&parts_per_million=",
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(!body.contains("Failed to deserialize form body"));
+    assert!(body.contains("Invalid channel fee settings"));
+
+    // 4. Close Channel on LND missing sats_per_vbyte on cooperative close
+    api.set_lnd_mode();
+    let pubkey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let resp = send_req(
+        &app,
+        post_form(
+            CLOSE_CHANNEL_ROUTE,
+            &cookie,
+            &format!("pubkey={pubkey}&sats_per_vbyte="),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Closing fee rate (sat/vB) is required by LND"));
+
+    // 5. Pay Unified with unrecognized string preserves input
+    let resp = send_req(
+        &app,
+        post_form(PAY_UNIFIED_ROUTE, &cookie, "payment_string=garbage_invoice"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Unrecognized payment string"));
+    assert!(body.contains("garbage_invoice"));
+
+    // 6. Receive invoice with non-numeric amount preserves input
+    let resp = send_req(
+        &app,
+        post_form(
+            CREATE_RECEIVE_INVOICE_ROUTE,
+            &cookie,
+            "amount_msats=notanumber&description=keepme",
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Amount must be a positive integer in msats"));
+    assert!(body.contains("value=\"keepme\""));
+
+    // 7. Send On-Chain with bad address, bad amount, 0 feerate preserves inputs
+    let resp = send_req(
+        &app,
+        post_form(
+            SEND_ONCHAIN_ROUTE,
+            &cookie,
+            "address=not_btc&amount=zero_sats&fee_rate_sats_per_vbyte=0",
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Invalid Bitcoin address"));
+    assert!(body.contains("Expected a whole number of sats or 'all'"));
+    assert!(body.contains("Fee rate must be at least 1 sat/vB"));
+    assert!(body.contains("value=\"not_btc\""));
+
+    // 8. Payment Log with malformed federation_id and malformed end_position
+    let req = Request::get(format!("{PAYMENT_LOG_ROUTE}?federation_id=bad_fed"))
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .expect("req");
+    let resp = send_req(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Invalid federation ID"));
+
+    let req = Request::get(format!(
+        "{PAYMENT_LOG_ROUTE}?federation_id={fed_id}&end_position=not_a_num"
+    ))
+    .header(header::COOKIE, &cookie)
+    .body(Body::empty())
+    .expect("req");
+    let resp = send_req(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Invalid pagination cursor"));
+
+    // 9. Mnemonic iframe with missing password field returns styled iframe error
+    //    (not bare 422)
+    let resp = send_req(&app, post_form(MNEMONIC_IFRAME_ROUTE, &cookie, "")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Invalid password"));
 }

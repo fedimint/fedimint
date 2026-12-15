@@ -1,17 +1,21 @@
+mod activity_settings;
 mod auth_and_setup;
 mod error_surfacing;
 mod federations;
+mod lightning;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ::lightning::offers::offer::OfferBuilder;
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
+use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey};
 use bitcoin::{Address, Network, Txid};
 use fedimint_core::config::FederationId;
@@ -36,7 +40,7 @@ use fedimint_ln_common::contracts::Preimage;
 use fedimint_lnv2_common::gateway_api::PaymentFee;
 use fedimint_mint_client::{OOBNotes, SpendableNote};
 use fedimint_wallet_client::PegOutFees;
-use lightning_invoice::Bolt11Invoice;
+use lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder, PaymentSecret};
 use tower::ServiceExt as _;
 
 use crate::{IAdminGateway, router};
@@ -53,6 +57,37 @@ pub(crate) fn sample_v1_oob_notes(fed_id: FederationId, amount: Amount) -> Strin
     };
     let notes = TieredMulti::from_iter([(amount, note)]);
     OOBNotes::new(fed_id.to_prefix(), notes).to_string()
+}
+
+pub(crate) fn sample_bolt11_invoice(amount_msats: Option<u64>, desc: &str) -> Bolt11Invoice {
+    let ctx = Secp256k1::new();
+    let sk = SecretKey::from_slice(&[3u8; 32]).expect("valid secret key");
+    let mut builder = InvoiceBuilder::new(Currency::Regtest)
+        .description(desc.to_owned())
+        .payment_hash(sha256::Hash::hash(&[11u8; 32]))
+        .current_timestamp()
+        .min_final_cltv_expiry_delta(18)
+        .payment_secret(PaymentSecret([22u8; 32]));
+    if let Some(msats) = amount_msats {
+        builder = builder.amount_milli_satoshis(msats);
+    }
+    builder
+        .build_signed(|m| ctx.sign_ecdsa_recoverable(m, &sk))
+        .expect("valid test bolt11 invoice")
+}
+
+pub(crate) fn sample_bolt12_offer(amount_msats: Option<u64>, desc: &str) -> String {
+    let pubkey =
+        PublicKey::from_str("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .expect("valid pubkey");
+    let mut builder = OfferBuilder::new(pubkey).description(desc.to_owned());
+    if let Some(msats) = amount_msats {
+        builder = builder.amount_msats(msats);
+    }
+    builder
+        .build()
+        .expect("valid test bolt12 offer")
+        .to_string()
 }
 
 pub(crate) struct MockState {
@@ -78,6 +113,30 @@ pub(crate) struct MockState {
     pub(crate) last_set_fees: Option<SetFeesPayload>,
     pub(crate) last_set_policy: Option<SetPaymentPolicyPayload>,
     pub(crate) last_withdraw: Option<WithdrawPayload>,
+    // Checkpoint 3 mock fields
+    pub(crate) channels: Result<Vec<ChannelInfo>, String>,
+    pub(crate) open_channel_result: Result<Txid, String>,
+    pub(crate) last_open_channel: Option<OpenChannelRequest>,
+    pub(crate) connect_peer_error: Option<String>,
+    pub(crate) last_connect_peer: Option<ConnectPeerRequest>,
+    pub(crate) close_channel_result: Result<CloseChannelsWithPeerResponse, String>,
+    pub(crate) last_close_channel: Option<CloseChannelsWithPeerRequest>,
+    pub(crate) set_channel_fees_error: Option<String>,
+    pub(crate) last_set_channel_fees: Option<SetChannelFeesRequest>,
+    pub(crate) send_onchain_result: Result<Txid, String>,
+    pub(crate) last_send_onchain: Option<SendOnchainRequest>,
+    pub(crate) ln_onchain_address_result: Result<Address, String>,
+    pub(crate) create_invoice_result: Result<Bolt11Invoice, String>,
+    pub(crate) pay_invoice_result: Result<Preimage, String>,
+    pub(crate) create_offer_result: Result<CreateOfferResponse, String>,
+    pub(crate) pay_offer_result: Result<PayOfferResponse, String>,
+    pub(crate) last_pay_offer: Option<PayOfferPayload>,
+    pub(crate) transactions_result: Result<ListTransactionsResponse, String>,
+    pub(crate) last_transactions_payload: Option<ListTransactionsPayload>,
+    pub(crate) payment_log_result: Result<PaymentLogResponse, String>,
+    pub(crate) last_payment_log_payload: Option<PaymentLogPayload>,
+    pub(crate) mnemonic_result: Result<MnemonicResponse, String>,
+    pub(crate) shutdown_error: Option<String>,
     pub(crate) calls: Vec<String>,
 }
 
@@ -183,6 +242,8 @@ impl MockGatewayApi {
             Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
                 .expect("valid txid");
         let sample_oob = sample_v1_oob_notes(fed_id, Amount::from_msats(4_096));
+        let sample_invoice = sample_bolt11_invoice(Some(50_000), "operator receive");
+        let sample_offer = sample_bolt12_offer(Some(50_000), "operator offer");
 
         let mut note_summary = TieredCounts::default();
         note_summary.inc(Amount::from_sats(100), 3);
@@ -231,6 +292,53 @@ impl MockGatewayApi {
                 last_set_fees: None,
                 last_set_policy: None,
                 last_withdraw: None,
+                channels: Ok(Vec::new()),
+                open_channel_result: Ok(sample_txid),
+                last_open_channel: None,
+                connect_peer_error: None,
+                last_connect_peer: None,
+                close_channel_result: Ok(CloseChannelsWithPeerResponse {
+                    num_channels_closed: 1,
+                }),
+                last_close_channel: None,
+                set_channel_fees_error: None,
+                last_set_channel_fees: None,
+                send_onchain_result: Ok(sample_txid),
+                last_send_onchain: None,
+                ln_onchain_address_result: Ok(sample_addr),
+                create_invoice_result: Ok(sample_invoice),
+                pay_invoice_result: Ok(Preimage([0xab; 32])),
+                create_offer_result: Ok(CreateOfferResponse {
+                    offer: sample_offer,
+                }),
+                pay_offer_result: Ok(PayOfferResponse {
+                    preimage: "cd".repeat(32),
+                }),
+                last_pay_offer: None,
+                transactions_result: Ok(ListTransactionsResponse {
+                    transactions: Vec::new(),
+                }),
+                last_transactions_payload: None,
+                payment_log_result: Ok(PaymentLogResponse(Vec::new())),
+                last_payment_log_payload: None,
+                mnemonic_result: Ok(MnemonicResponse {
+                    mnemonic: vec![
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "abandon".to_owned(),
+                        "about".to_owned(),
+                    ],
+                    legacy_federations: Vec::new(),
+                }),
+                shutdown_error: None,
                 calls: Vec::new(),
             }),
         })
@@ -249,6 +357,17 @@ impl MockGatewayApi {
                     .remove(&PaymentPolicy::ReceivesDisabled);
             }
         }
+    }
+
+    pub(crate) fn set_lnd_mode(&self) {
+        let mut st = self.state.lock().expect("lock");
+        st.gateway_info.lightning_mode = LightningMode::Lnd {
+            lnd_rpc_addr: "https://127.0.0.1:10009".to_owned(),
+            lnd_tls_cert: "/etc/lnd/tls.cert".to_owned(),
+            lnd_macaroon: "/etc/lnd/admin.macaroon".to_owned(),
+            lnd_time_pref: 0.75,
+            lnd_payment_timeout_secs: 240,
+        };
     }
 }
 
@@ -274,7 +393,9 @@ impl IAdminGateway for MockGatewayApi {
     }
 
     async fn handle_list_channels_msg(&self) -> Result<Vec<ChannelInfo>, Self::Error> {
-        Ok(Vec::new())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("list_channels".to_owned());
+        st.channels.clone()
     }
 
     async fn handle_payment_summary_msg(
@@ -350,52 +471,54 @@ impl IAdminGateway for MockGatewayApi {
     }
 
     async fn handle_mnemonic_msg(&self) -> Result<MnemonicResponse, Self::Error> {
-        Ok(MnemonicResponse {
-            mnemonic: vec![
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "abandon".to_owned(),
-                "about".to_owned(),
-            ],
-            legacy_federations: Vec::new(),
-        })
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("mnemonic".to_owned());
+        st.mnemonic_result.clone()
     }
 
     async fn handle_open_channel_msg(
         &self,
-        _payload: OpenChannelRequest,
+        payload: OpenChannelRequest,
     ) -> Result<Txid, Self::Error> {
-        Err("not implemented in checkpoint 2 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("open_channel".to_owned());
+        st.last_open_channel = Some(payload);
+        st.open_channel_result.clone()
     }
 
     async fn handle_connect_peer_msg(
         &self,
-        _payload: ConnectPeerRequest,
+        payload: ConnectPeerRequest,
     ) -> Result<(), Self::Error> {
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("connect_peer".to_owned());
+        st.last_connect_peer = Some(payload);
+        if let Some(err) = &st.connect_peer_error {
+            return Err(err.clone());
+        }
         Ok(())
     }
 
     async fn handle_close_channels_with_peer_msg(
         &self,
-        _payload: CloseChannelsWithPeerRequest,
+        payload: CloseChannelsWithPeerRequest,
     ) -> Result<CloseChannelsWithPeerResponse, Self::Error> {
-        Ok(CloseChannelsWithPeerResponse {
-            num_channels_closed: 1,
-        })
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("close_channel".to_owned());
+        st.last_close_channel = Some(payload);
+        st.close_channel_result.clone()
     }
 
     async fn handle_set_channel_fees_msg(
         &self,
-        _payload: SetChannelFeesRequest,
+        payload: SetChannelFeesRequest,
     ) -> Result<(), Self::Error> {
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("set_channel_fees".to_owned());
+        st.last_set_channel_fees = Some(payload);
+        if let Some(err) = &st.set_channel_fees_error {
+            return Err(err.clone());
+        }
         Ok(())
     }
 
@@ -407,13 +530,18 @@ impl IAdminGateway for MockGatewayApi {
 
     async fn handle_send_onchain_msg(
         &self,
-        _payload: SendOnchainRequest,
+        payload: SendOnchainRequest,
     ) -> Result<Txid, Self::Error> {
-        Err("not implemented in checkpoint 2 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("send_onchain".to_owned());
+        st.last_send_onchain = Some(payload);
+        st.send_onchain_result.clone()
     }
 
     async fn handle_get_ln_onchain_address_msg(&self) -> Result<Address, Self::Error> {
-        Err("not implemented in checkpoint 2 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("get_ln_onchain_address".to_owned());
+        st.ln_onchain_address_result.clone()
     }
 
     async fn handle_deposit_address_msg(
@@ -438,23 +566,28 @@ impl IAdminGateway for MockGatewayApi {
         &self,
         _payload: CreateInvoiceForOperatorPayload,
     ) -> Result<Bolt11Invoice, Self::Error> {
-        Err("not implemented in checkpoint 2 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("create_invoice".to_owned());
+        st.create_invoice_result.clone()
     }
 
     async fn handle_pay_invoice_for_operator_msg(
         &self,
         _payload: PayInvoiceForOperatorPayload,
     ) -> Result<Preimage, Self::Error> {
-        Err("not implemented in checkpoint 2 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("pay_invoice".to_owned());
+        st.pay_invoice_result.clone()
     }
 
     async fn handle_list_transactions_msg(
         &self,
-        _payload: ListTransactionsPayload,
+        payload: ListTransactionsPayload,
     ) -> Result<ListTransactionsResponse, Self::Error> {
-        Ok(ListTransactionsResponse {
-            transactions: Vec::new(),
-        })
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("list_transactions".to_owned());
+        st.last_transactions_payload = Some(payload);
+        st.transactions_result.clone()
     }
 
     async fn handle_spend_ecash_msg(
@@ -467,6 +600,11 @@ impl IAdminGateway for MockGatewayApi {
     }
 
     async fn handle_shutdown_msg(&self, _task_group: TaskGroup) -> Result<(), Self::Error> {
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("shutdown".to_owned());
+        if let Some(err) = &st.shutdown_error {
+            return Err(err.clone());
+        }
         Ok(())
     }
 
@@ -495,9 +633,12 @@ impl IAdminGateway for MockGatewayApi {
 
     async fn handle_payment_log_msg(
         &self,
-        _payload: PaymentLogPayload,
+        payload: PaymentLogPayload,
     ) -> Result<PaymentLogResponse, Self::Error> {
-        Ok(PaymentLogResponse(Vec::new()))
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("payment_log".to_owned());
+        st.last_payment_log_payload = Some(payload);
+        st.payment_log_result.clone()
     }
 
     async fn handle_export_invite_codes(
@@ -549,14 +690,19 @@ impl IAdminGateway for MockGatewayApi {
         &self,
         _payload: CreateOfferPayload,
     ) -> Result<CreateOfferResponse, Self::Error> {
-        Err("not implemented in checkpoint 2 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("create_offer".to_owned());
+        st.create_offer_result.clone()
     }
 
     async fn handle_pay_offer_for_operator_msg(
         &self,
-        _payload: PayOfferPayload,
+        payload: PayOfferPayload,
     ) -> Result<PayOfferResponse, Self::Error> {
-        Err("not implemented in checkpoint 2 mock".to_owned())
+        let mut st = self.state.lock().expect("lock");
+        st.calls.push("pay_offer".to_owned());
+        st.last_pay_offer = Some(payload);
+        st.pay_offer_result.clone()
     }
 
     async fn handle_get_note_summary_msg(

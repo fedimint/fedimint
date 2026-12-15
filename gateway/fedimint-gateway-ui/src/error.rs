@@ -35,7 +35,6 @@ impl RawForm {
             .unwrap_or("")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn get_non_empty(&self, key: &str) -> Option<&str> {
         let value = self.get(key);
         if value.is_empty() { None } else { Some(value) }

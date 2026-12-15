@@ -64,6 +64,7 @@ fn render_fees_card(
 
                 form
                     class="form-stack"
+                    data-fee-calc="true"
                     hx-post=(SET_FEES_ROUTE)
                     hx-target=(format!("#{card_id}"))
                     hx-swap="outerHTML"
@@ -152,6 +153,11 @@ fn render_fees_card(
                         }
                     }
 
+                    div class="fee-calc-preview" {
+                        span class="secondary" { "Est. routing fee on a 100,000 sat payment:" }
+                        strong class="num" data-fee-calc-out="true" { "—" }
+                    }
+
                     div class="row-between" {
                         span class="field-hint" { "Changes apply immediately and re-register LNv1 routing info." }
                         (submit_button("Save Fees", "btn--accent"))
@@ -194,6 +200,39 @@ fn render_policy_card(
                 }
 
                 @if receive_enabled {
+                    div class="policy-switch-row" {
+                        div class="stack" style="gap: 0.15rem;" {
+                            strong { "Accept Incoming Lightning Receives" }
+                            span class="field-hint" {
+                                "Accepting new invoices and incoming swaps into this federation."
+                            }
+                        }
+
+                        form
+                            hx-post=(SET_PAYMENT_POLICY_ROUTE)
+                            hx-target=(format!("#{card_id}"))
+                            hx-swap="outerHTML"
+                            hx-disabled-elt="find button[type='submit']"
+                            data-confirm-title="Disable incoming receives?"
+                            data-confirm-body="Incoming Lightning payments for this federation will be rejected, including swaps from other federations and payments of invoices that were already issued."
+                            data-confirm-label="Disable Receives"
+                            data-confirm-danger="true"
+                        {
+                            input type="hidden" name="federation_id" value=(federation_id.to_string());
+                            input type="hidden" name="receive_enabled" value="false";
+                            button
+                                type="submit"
+                                class="toggle-switch toggle-switch--on"
+                                role="switch"
+                                aria-checked="true"
+                                aria-label="Disable incoming receives"
+                                title="Click to disable incoming receives"
+                            {
+                                span class="toggle-switch-knob" {}
+                            }
+                        }
+                    }
+
                     div class="banner banner--info" {
                         div class="banner-body" {
                             div class="banner-title" { "Accepting incoming payments" }
@@ -202,22 +241,36 @@ fn render_policy_card(
                             }
                         }
                     }
-
-                    form
-                        hx-post=(SET_PAYMENT_POLICY_ROUTE)
-                        hx-target=(format!("#{card_id}"))
-                        hx-swap="outerHTML"
-                        hx-disabled-elt="find button[type='submit']"
-                        data-confirm-title="Disable incoming receives?"
-                        data-confirm-body="Incoming Lightning payments for this federation will be rejected, including swaps from other federations and payments of invoices that were already issued."
-                        data-confirm-label="Disable Receives"
-                        data-confirm-danger="true"
-                    {
-                        input type="hidden" name="federation_id" value=(federation_id.to_string());
-                        input type="hidden" name="receive_enabled" value="false";
-                        (submit_button("Disable Receives", "btn--danger-outline"))
-                    }
                 } @else {
+                    div class="policy-switch-row" {
+                        div class="stack" style="gap: 0.15rem;" {
+                            strong { "Accept Incoming Lightning Receives" }
+                            span class="field-hint" {
+                                "Paused — incoming payments for this federation are rejected."
+                            }
+                        }
+
+                        form
+                            hx-post=(SET_PAYMENT_POLICY_ROUTE)
+                            hx-target=(format!("#{card_id}"))
+                            hx-swap="outerHTML"
+                            hx-disabled-elt="find button[type='submit']"
+                        {
+                            input type="hidden" name="federation_id" value=(federation_id.to_string());
+                            input type="hidden" name="receive_enabled" value="true";
+                            button
+                                type="submit"
+                                class="toggle-switch"
+                                role="switch"
+                                aria-checked="false"
+                                aria-label="Enable incoming receives"
+                                title="Click to enable incoming receives"
+                            {
+                                span class="toggle-switch-knob" {}
+                            }
+                        }
+                    }
+
                     div class="banner banner--warning" {
                         div class="banner-body" {
                             div class="banner-title" { "Incoming payments are paused" }
@@ -225,17 +278,6 @@ fn render_policy_card(
                                 "Clients of this federation cannot receive Lightning payments through this gateway until receives are re-enabled."
                             }
                         }
-                    }
-
-                    form
-                        hx-post=(SET_PAYMENT_POLICY_ROUTE)
-                        hx-target=(format!("#{card_id}"))
-                        hx-swap="outerHTML"
-                        hx-disabled-elt="find button[type='submit']"
-                    {
-                        input type="hidden" name="federation_id" value=(federation_id.to_string());
-                        input type="hidden" name="receive_enabled" value="true";
-                        (submit_button("Enable Receives", "btn--accent"))
                     }
                 }
             }

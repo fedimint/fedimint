@@ -18,13 +18,6 @@ fn svg(size: u32, paths: &str) -> Markup {
     }
 }
 
-pub(crate) fn bolt(size: u32) -> Markup {
-    svg(
-        size,
-        r#"<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>"#,
-    )
-}
-
 pub(crate) fn home() -> Markup {
     svg(
         17,
@@ -184,5 +177,12 @@ pub(crate) fn qr() -> Markup {
     svg(
         14,
         r#"<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3z"/><path d="M18 18h3v3h-3z"/><path d="M18 14h3"/><path d="M14 18v3"/>"#,
+    )
+}
+
+pub(crate) fn search() -> Markup {
+    svg(
+        15,
+        r#"<circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/>"#,
     )
 }

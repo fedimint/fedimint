@@ -6,7 +6,7 @@ use axum::response::{Html, IntoResponse};
 use fedimint_core::Amount;
 use fedimint_core::base32::{self, FEDIMINT_PREFIX};
 use fedimint_core::config::FederationId;
-use fedimint_gateway_common::{FederationInfo, ReceiveEcashPayload, SpendEcashPayload};
+use fedimint_gateway_common::{ReceiveEcashPayload, SpendEcashPayload};
 use fedimint_mint_client::OOBNotes;
 use fedimint_ui_common::UiState;
 use fedimint_ui_common::auth::UserAuth;
@@ -17,13 +17,12 @@ use crate::error::{FieldErrors, RawForm, UiError, hx_error_trigger, hx_toast_tri
 use crate::federations::{fetch_balance_oob_or_warning, render_balance_display};
 use crate::{DynGatewayApi, RECEIVE_ECASH_ROUTE, SPEND_ECASH_ROUTE, icons};
 
-pub(crate) fn render_tab(fed: &FederationInfo) -> Markup {
-    html! {
-        div class="grid-2" {
-            (render_spend_card(fed.federation_id, "", &FieldErrors::default(), None))
-            (render_receive_card(fed.federation_id, "", &FieldErrors::default(), None))
-        }
-    }
+pub(crate) fn render_spend_drawer(federation_id: FederationId) -> Markup {
+    render_spend_card(federation_id, "", &FieldErrors::default(), None)
+}
+
+pub(crate) fn render_receive_drawer(federation_id: FederationId) -> Markup {
+    render_receive_card(federation_id, "", &FieldErrors::default(), None)
 }
 
 fn render_spend_card(
@@ -34,50 +33,54 @@ fn render_spend_card(
 ) -> Markup {
     let card_id = format!("fed-spend-card-{federation_id}");
     let input_id = format!("spend-amount-{federation_id}");
+    let hint_id = format!("spend-hint-{federation_id}");
     html! {
-        section id=(card_id) class="card" {
-            div class="card-header" {
-                h3 class="card-title" { "Spend Ecash" }
+        div id=(card_id) class="stack" {
+            p class="secondary" style="margin: 0;" {
+                "Generate out-of-band ecash notes (v1 or v2 depending on federation mint) from this federation's balance."
             }
-            div class="card-body stack" {
-                p class="secondary" style="margin: 0;" {
-                    "Generate out-of-band ecash notes (v1 or v2 depending on federation mint) from this federation's balance."
-                }
 
-                form
-                    class="form-stack"
-                    hx-post=(SPEND_ECASH_ROUTE)
-                    hx-target=(format!("#{card_id}"))
-                    hx-swap="outerHTML"
-                    hx-disabled-elt="find button[type='submit']"
-                    novalidate
-                {
-                    input type="hidden" name="federation_id" value=(federation_id.to_string());
+            form
+                class="form-stack"
+                hx-post=(SPEND_ECASH_ROUTE)
+                hx-target=(format!("#{card_id}"))
+                hx-swap="outerHTML"
+                hx-disabled-elt="find button[type='submit']"
+                novalidate
+            {
+                input type="hidden" name="federation_id" value=(federation_id.to_string());
 
-                    div class=(if field_errors.get("amount").is_some() { "field field--invalid" } else { "field" }) {
-                        label class="field-label" for=(input_id) { "Amount (msats)" }
-                        input
-                            type="number"
-                            min="1"
-                            step="1"
-                            class="input num"
-                            id=(input_id)
-                            name="amount"
-                            value=(amount_val)
-                            placeholder="e.g. 10000"
-                            required;
-                        span class="field-hint" { "1 sat = 1,000 msats." }
-                        (field_error(field_errors, "amount"))
+                div class=(if field_errors.get("amount").is_some() { "field field--invalid" } else { "field" }) {
+                    label class="field-label" for=(input_id) { "Amount (msats)" }
+                    input
+                        type="number"
+                        min="1"
+                        step="1"
+                        class="input num"
+                        id=(input_id)
+                        name="amount"
+                        value=(amount_val)
+                        data-msat-hint=(hint_id)
+                        placeholder="e.g. 10000000"
+                        required;
+                    div class="quick-chips" {
+                        button type="button" class="chip-btn" data-fill-target=(input_id) data-fill-value="1000000" { "1k sats" }
+                        button type="button" class="chip-btn" data-fill-target=(input_id) data-fill-value="10000000" { "10k sats" }
+                        button type="button" class="chip-btn" data-fill-target=(input_id) data-fill-value="50000000" { "50k sats" }
+                        button type="button" class="chip-btn" data-fill-target=(input_id) data-fill-value="100000000" { "100k sats" }
                     }
-
-                    div {
-                        (submit_button("Generate Ecash", "btn--accent"))
-                    }
+                    span id=(hint_id) class="field-hint num" { "1 sat = 1,000 msats" }
+                    (field_error(field_errors, "amount"))
                 }
 
-                @if let Some(res) = result_markup {
-                    (res)
+                div class="row-between" {
+                    button type="button" class="btn" data-drawer-close="true" { "Cancel" }
+                    (submit_button("Generate Ecash", "btn--accent"))
                 }
+            }
+
+            @if let Some(res) = result_markup {
+                (res)
             }
         }
     }
@@ -92,46 +95,47 @@ fn render_receive_card(
     let card_id = format!("fed-receive-card-{federation_id}");
     let input_id = format!("receive-notes-{federation_id}");
     html! {
-        section id=(card_id) class="card" {
-            div class="card-header" {
-                h3 class="card-title" { "Receive Ecash" }
+        div id=(card_id) class="stack" {
+            p class="secondary" style="margin: 0;" {
+                "Paste out-of-band ecash notes to reissue them into the gateway's federation balance."
             }
-            div class="card-body stack" {
-                p class="secondary" style="margin: 0;" {
-                    "Paste out-of-band ecash notes to reissue them into the gateway's federation balance."
-                }
 
-                form
-                    class="form-stack"
-                    hx-post=(RECEIVE_ECASH_ROUTE)
-                    hx-target=(format!("#{card_id}"))
-                    hx-swap="outerHTML"
-                    hx-disabled-elt="find button[type='submit']"
-                    novalidate
-                {
-                    input type="hidden" name="federation_id" value=(federation_id.to_string());
+            form
+                class="form-stack"
+                hx-post=(RECEIVE_ECASH_ROUTE)
+                hx-target=(format!("#{card_id}"))
+                hx-swap="outerHTML"
+                hx-disabled-elt="find button[type='submit']"
+                novalidate
+            {
+                input type="hidden" name="federation_id" value=(federation_id.to_string());
 
-                    div class=(if field_errors.get("notes").is_some() { "field field--invalid" } else { "field" }) {
+                div class=(if field_errors.get("notes").is_some() { "field field--invalid" } else { "field" }) {
+                    div class="row-between" {
                         label class="field-label" for=(input_id) { "Ecash Notes" }
-                        textarea
-                            class="textarea mono"
-                            id=(input_id)
-                            name="notes"
-                            rows="4"
-                            placeholder="Paste ecash string here..."
-                            required
-                        { (notes_val) }
-                        (field_error(field_errors, "notes"))
+                        button type="button" class="btn btn--ghost btn--sm" data-paste-target=(input_id) {
+                            "Paste"
+                        }
                     }
-
-                    div {
-                        (submit_button("Receive Ecash", "btn--primary"))
-                    }
+                    textarea
+                        class="textarea mono"
+                        id=(input_id)
+                        name="notes"
+                        rows="5"
+                        placeholder="Paste ecash string here..."
+                        required
+                    { (notes_val) }
+                    (field_error(field_errors, "notes"))
                 }
 
-                @if let Some(res) = result_markup {
-                    (res)
+                div class="row-between" {
+                    button type="button" class="btn" data-drawer-close="true" { "Cancel" }
+                    (submit_button("Receive Ecash", "btn--accent"))
                 }
+            }
+
+            @if let Some(res) = result_markup {
+                (res)
             }
         }
     }

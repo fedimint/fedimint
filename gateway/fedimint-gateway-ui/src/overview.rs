@@ -23,7 +23,7 @@ use crate::layout::{ActiveNav, ShellContext, render_health_strip, render_page};
 use crate::{
     ACTIVITY_VIEW_ROUTE, DynGatewayApi, EXPORT_INVITE_CODES_ROUTE, FEDERATIONS_VIEW_ROUTE,
     HEALTH_FRAGMENT_ROUTE, LIGHTNING_CHANNELS_VIEW_ROUTE, LIGHTNING_NODE_VIEW_ROUTE,
-    LIGHTNING_PAYMENTS_VIEW_ROUTE, SETTINGS_VIEW_ROUTE, icons, setup,
+    LIGHTNING_PAYMENTS_VIEW_ROUTE, LIGHTNING_WALLET_VIEW_ROUTE, SETTINGS_VIEW_ROUTE, icons, setup,
 };
 
 pub(crate) async fn overview_handler<E>(
@@ -205,7 +205,14 @@ fn render_treasury_hero<E: Display>(
                     }
 
                     div class="rail-cards" {
-                        div class="rail-card" {
+                        a
+                            href=(LIGHTNING_CHANNELS_VIEW_ROUTE)
+                            class="rail-card rail-card--link"
+                            hx-get=(LIGHTNING_CHANNELS_VIEW_ROUTE)
+                            hx-target="#app-main"
+                            hx-swap="innerHTML show:window:top"
+                            hx-push-url="true"
+                        {
                             div class="rail-head" {
                                 span class="rail-swatch" style="background: var(--rail-lightning);" {}
                                 "Lightning Outbound"
@@ -214,7 +221,14 @@ fn render_treasury_hero<E: Display>(
                             div class="rail-meta" { "Available to route outgoing payments" }
                         }
 
-                        div class="rail-card" {
+                        a
+                            href=(FEDERATIONS_VIEW_ROUTE)
+                            class="rail-card rail-card--link"
+                            hx-get=(FEDERATIONS_VIEW_ROUTE)
+                            hx-target="#app-main"
+                            hx-swap="innerHTML show:window:top"
+                            hx-push-url="true"
+                        {
                             div class="rail-head" {
                                 span class="rail-swatch" style="background: var(--rail-ecash);" {}
                                 "Federation Ecash"
@@ -225,7 +239,14 @@ fn render_treasury_hero<E: Display>(
                             }
                         }
 
-                        div class="rail-card" {
+                        a
+                            href=(LIGHTNING_WALLET_VIEW_ROUTE)
+                            class="rail-card rail-card--link"
+                            hx-get=(LIGHTNING_WALLET_VIEW_ROUTE)
+                            hx-target="#app-main"
+                            hx-swap="innerHTML show:window:top"
+                            hx-push-url="true"
+                        {
                             div class="rail-head" {
                                 span class="rail-swatch" style="background: var(--rail-onchain);" {}
                                 "On-Chain Wallet"
@@ -243,7 +264,14 @@ fn render_treasury_hero<E: Display>(
                             }
                         }
 
-                        div class="rail-card" {
+                        a
+                            href=(LIGHTNING_CHANNELS_VIEW_ROUTE)
+                            class="rail-card rail-card--link"
+                            hx-get=(LIGHTNING_CHANNELS_VIEW_ROUTE)
+                            hx-target="#app-main"
+                            hx-swap="innerHTML show:window:top"
+                            hx-push-url="true"
+                        {
                             div class="rail-head" {
                                 span class="rail-swatch" style="background: var(--rail-inbound);" {}
                                 "Lightning Inbound"
@@ -538,47 +566,4 @@ where
             Html(markup.into_string())
         }
     }
-}
-
-/// Clean placeholder view for workspaces arriving in Checkpoints 2 and 3 so
-/// every sidebar navigation link is live and interactive during Checkpoint 1.
-pub(crate) async fn checkpoint_placeholder_view<E>(
-    state: UiState<DynGatewayApi<E>>,
-    headers: HeaderMap,
-    active: ActiveNav,
-    title: &str,
-    checkpoint: &str,
-    summary: &str,
-) -> impl IntoResponse
-where
-    E: Display,
-{
-    let version = state.api.gatewayd_version();
-    let (_, network) = state.api.get_chain_source().await;
-    let ctx = match state.api.handle_get_info().await {
-        Ok(info) => ShellContext::from_info(active, title, version, Some(network), &info),
-        Err(_) => ShellContext::fallback(active, title, version),
-    };
-
-    let content = html! {
-        div class="card" {
-            div class="empty-state" {
-                div class="empty-icon" { (icons::bolt(20)) }
-                p class="empty-title" { (title) " — Coming in " (checkpoint) }
-                p class="empty-desc" { (summary) }
-                a
-                    href="/"
-                    class="btn btn--primary btn--sm"
-                    hx-get="/"
-                    hx-target="#app-main"
-                    hx-swap="innerHTML show:window:top"
-                    hx-push-url="true"
-                {
-                    "Return to Overview"
-                }
-            }
-        }
-    };
-
-    render_page(&headers, &ctx, content)
 }

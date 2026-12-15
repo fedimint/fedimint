@@ -8,8 +8,7 @@ use bitcoin::address::NetworkUnchecked;
 use fedimint_core::BitcoinAmountOrAll;
 use fedimint_core::config::FederationId;
 use fedimint_gateway_common::{
-    DepositAddressPayload, FederationInfo, WithdrawPayload, WithdrawPreviewPayload,
-    WithdrawPreviewResponse,
+    DepositAddressPayload, WithdrawPayload, WithdrawPreviewPayload, WithdrawPreviewResponse,
 };
 use fedimint_ui_common::UiState;
 use fedimint_ui_common::auth::UserAuth;
@@ -25,41 +24,31 @@ use crate::{
     DEPOSIT_ADDRESS_ROUTE, DynGatewayApi, WITHDRAW_CONFIRM_ROUTE, WITHDRAW_PREVIEW_ROUTE, icons,
 };
 
-pub(crate) fn render_tab(fed: &FederationInfo) -> Markup {
+pub(crate) fn render_deposit_drawer(federation_id: FederationId) -> Markup {
+    let result_id = format!("fed-deposit-result-{federation_id}");
     html! {
-        div class="grid-2" {
-            (render_deposit_card(fed.federation_id))
-            (render_withdraw_card(fed.federation_id, "", "", &FieldErrors::default(), None))
+        div class="stack" {
+            p class="secondary" style="margin: 0;" {
+                "Generate a fresh Bitcoin address to deposit on-chain funds into this federation as ecash."
+            }
+
+            form
+                hx-post=(DEPOSIT_ADDRESS_ROUTE)
+                hx-target=(format!("#{result_id}"))
+                hx-swap="innerHTML"
+                hx-disabled-elt="find button[type='submit']"
+            {
+                input type="hidden" name="federation_id" value=(federation_id.to_string());
+                (submit_button("Generate Deposit Address", "btn--accent btn--full"))
+            }
+
+            div id=(result_id) {}
         }
     }
 }
 
-fn render_deposit_card(federation_id: FederationId) -> Markup {
-    let result_id = format!("fed-deposit-result-{federation_id}");
-    html! {
-        section class="card" {
-            div class="card-header" {
-                h3 class="card-title" { "On-Chain Deposit (Peg-In)" }
-            }
-            div class="card-body stack" {
-                p class="secondary" style="margin: 0;" {
-                    "Generate a fresh Bitcoin address to deposit on-chain funds into this federation as ecash."
-                }
-
-                form
-                    hx-post=(DEPOSIT_ADDRESS_ROUTE)
-                    hx-target=(format!("#{result_id}"))
-                    hx-swap="innerHTML"
-                    hx-disabled-elt="find button[type='submit']"
-                {
-                    input type="hidden" name="federation_id" value=(federation_id.to_string());
-                    (submit_button("Generate Deposit Address", "btn--accent"))
-                }
-
-                div id=(result_id) {}
-            }
-        }
-    }
+pub(crate) fn render_withdraw_drawer(federation_id: FederationId) -> Markup {
+    render_withdraw_card(federation_id, "", "", &FieldErrors::default(), None)
 }
 
 fn render_withdraw_card(
@@ -75,70 +64,66 @@ fn render_withdraw_card(
     let result_id = format!("fed-withdraw-result-{federation_id}");
 
     html! {
-        section id=(card_id) class="card" {
-            div class="card-header" {
-                h3 class="card-title" { "On-Chain Withdraw (Peg-Out)" }
+        div id=(card_id) class="stack" {
+            p class="secondary" style="margin: 0;" {
+                "Withdraw ecash from this federation to an on-chain Bitcoin address. Step 1 quotes fees; Step 2 broadcasts."
             }
-            div class="card-body stack" {
-                p class="secondary" style="margin: 0;" {
-                    "Withdraw ecash from this federation to an on-chain Bitcoin address. Step 1 quotes fees; Step 2 broadcasts."
-                }
 
-                form
-                    class="form-stack"
-                    hx-post=(WITHDRAW_PREVIEW_ROUTE)
-                    hx-target=(format!("#{card_id}"))
-                    hx-swap="outerHTML"
-                    hx-disabled-elt="find button[type='submit']"
-                    novalidate
-                {
-                    input type="hidden" name="federation_id" value=(federation_id.to_string());
+            form
+                class="form-stack"
+                hx-post=(WITHDRAW_PREVIEW_ROUTE)
+                hx-target=(format!("#{card_id}"))
+                hx-swap="outerHTML"
+                hx-disabled-elt="find button[type='submit']"
+                novalidate
+            {
+                input type="hidden" name="federation_id" value=(federation_id.to_string());
 
-                    div class=(if field_errors.get("amount").is_some() { "field field--invalid" } else { "field" }) {
-                        label class="field-label" for=(amount_id) { "Amount (sats or 'all')" }
-                        div class="input-group" {
-                            input
-                                type="text"
-                                class="input num"
-                                id=(amount_id)
-                                name="amount"
-                                value=(amount_val)
-                                placeholder="e.g. 100000 or all"
-                                required;
-                            button
-                                type="button"
-                                class="btn"
-                                data-fill-target=(amount_id)
-                                data-fill-value="all"
-                            {
-                                "Max (all)"
-                            }
-                        }
-                        (field_error(field_errors, "amount"))
-                    }
-
-                    div class=(if field_errors.get("address").is_some() { "field field--invalid" } else { "field" }) {
-                        label class="field-label" for=(address_id) { "Destination Bitcoin Address" }
+                div class=(if field_errors.get("amount").is_some() { "field field--invalid" } else { "field" }) {
+                    label class="field-label" for=(amount_id) { "Amount (sats or 'all')" }
+                    div class="input-group" {
                         input
                             type="text"
-                            class="input mono"
-                            id=(address_id)
-                            name="address"
-                            value=(address_val)
-                            placeholder="bc1q..."
+                            class="input num"
+                            id=(amount_id)
+                            name="amount"
+                            value=(amount_val)
+                            placeholder="e.g. 100000 or all"
                             required;
-                        (field_error(field_errors, "address"))
+                        button
+                            type="button"
+                            class="btn"
+                            data-fill-target=(amount_id)
+                            data-fill-value="all"
+                        {
+                            "Max (all)"
+                        }
                     }
-
-                    div {
-                        (submit_button("Preview Withdrawal", "btn--primary"))
-                    }
+                    (field_error(field_errors, "amount"))
                 }
 
-                div id=(result_id) {
-                    @if let Some(res) = result_markup {
-                        (res)
-                    }
+                div class=(if field_errors.get("address").is_some() { "field field--invalid" } else { "field" }) {
+                    label class="field-label" for=(address_id) { "Destination Bitcoin Address" }
+                    input
+                        type="text"
+                        class="input mono"
+                        id=(address_id)
+                        name="address"
+                        value=(address_val)
+                        placeholder="bc1q..."
+                        required;
+                    (field_error(field_errors, "address"))
+                }
+
+                div class="row-between" {
+                    button type="button" class="btn" data-drawer-close="true" { "Cancel" }
+                    (submit_button("Preview Withdrawal", "btn--accent"))
+                }
+            }
+
+            div id=(result_id) {
+                @if let Some(res) = result_markup {
+                    (res)
                 }
             }
         }

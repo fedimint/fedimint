@@ -1,3 +1,4 @@
+mod activity;
 mod assets;
 mod auth;
 mod components;
@@ -6,8 +7,10 @@ mod federations;
 mod format;
 mod icons;
 mod layout;
+mod lightning;
 mod mnemonic;
 mod overview;
+mod settings;
 mod setup;
 
 #[cfg(test)]
@@ -21,7 +24,7 @@ use ::bitcoin::{Address, Txid};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, header};
+use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, middleware};
@@ -46,15 +49,30 @@ use fedimint_ui_common::auth::{UserAuth, csrf_protection_middleware};
 use fedimint_ui_common::{LOGIN_ROUTE, ROOT_ROUTE, UiState};
 use lightning_invoice::Bolt11Invoice;
 
+use crate::activity::{activity_view_handler, payment_log_fragment_handler};
 use crate::assets::WithGatewayAssetsExt as _;
 use crate::auth::{login_form_handler, login_submit_handler, logout_handler};
 use crate::federations::{
     connect_federation_handler, federation_detail_handler, federations_view_handler,
     leave_federation_handler,
 };
-use crate::layout::ActiveNav;
+use crate::lightning::channels::{
+    channels_fragment_handler, channels_view_handler, close_channel_handler, open_channel_handler,
+    set_channel_fees_handler,
+};
+use crate::lightning::payments::{
+    create_receive_invoice_handler, detect_payment_type_handler, pay_unified_handler,
+    payments_fragment_handler, payments_view_handler,
+};
+use crate::lightning::transactions::{transactions_fragment_handler, transactions_view_handler};
+use crate::lightning::wallet::{
+    generate_receive_address_handler, send_onchain_handler, wallet_fragment_handler,
+    wallet_view_handler,
+};
+use crate::lightning::{connect_peer_handler, node_view_handler};
 use crate::mnemonic::{mnemonic_iframe_handler, mnemonic_reveal_handler};
-use crate::overview::{checkpoint_placeholder_view, health_fragment_handler, overview_handler};
+use crate::overview::{health_fragment_handler, overview_handler};
+use crate::settings::{settings_view_handler, stop_gateway_handler};
 use crate::setup::{create_wallet_handler, recover_wallet_form, recover_wallet_handler};
 
 pub type DynGatewayApi<E> = Arc<dyn IAdminGateway<Error = E> + Send + Sync + 'static>;
@@ -84,11 +102,28 @@ pub(crate) const WITHDRAW_CONFIRM_ROUTE: &str = "/ui/federations/withdraw-confir
 pub(crate) const SPEND_ECASH_ROUTE: &str = "/ui/federations/spend";
 pub(crate) const RECEIVE_ECASH_ROUTE: &str = "/ui/federations/receive";
 
-// Setup, security, and global action routes
+// Lightning action routes
+pub(crate) const CHANNEL_FRAGMENT_ROUTE: &str = "/ui/channels/fragment";
+pub(crate) const OPEN_CHANNEL_ROUTE: &str = "/ui/channels/open";
+pub(crate) const CLOSE_CHANNEL_ROUTE: &str = "/ui/channels/close";
+pub(crate) const SET_CHANNEL_FEES_ROUTE: &str = "/ui/channels/fees";
+pub(crate) const CONNECT_PEER_ROUTE: &str = "/ui/peers/connect";
+pub(crate) const WALLET_FRAGMENT_ROUTE: &str = "/ui/wallet/fragment";
+pub(crate) const SEND_ONCHAIN_ROUTE: &str = "/ui/wallet/send";
+pub(crate) const LN_ONCHAIN_ADDRESS_ROUTE: &str = "/ui/wallet/receive";
+pub(crate) const PAYMENTS_FRAGMENT_ROUTE: &str = "/ui/payments/fragment";
+pub(crate) const CREATE_RECEIVE_INVOICE_ROUTE: &str = "/ui/payments/receive";
+pub(crate) const PAY_UNIFIED_ROUTE: &str = "/ui/payments/send";
+pub(crate) const DETECT_PAYMENT_TYPE_ROUTE: &str = "/ui/payments/detect";
+pub(crate) const TRANSACTIONS_FRAGMENT_ROUTE: &str = "/ui/transactions/fragment";
+
+// Activity, setup, security, and global action routes
+pub(crate) const PAYMENT_LOG_ROUTE: &str = "/ui/payment-log";
 pub(crate) const CREATE_WALLET_ROUTE: &str = "/ui/wallet/create";
 pub(crate) const RECOVER_WALLET_ROUTE: &str = "/ui/wallet/recover";
 pub(crate) const MNEMONIC_IFRAME_ROUTE: &str = "/ui/mnemonic/iframe";
 pub(crate) const EXPORT_INVITE_CODES_ROUTE: &str = "/ui/export-invite-codes";
+pub(crate) const STOP_GATEWAY_ROUTE: &str = "/ui/stop";
 
 pub fn is_allowed_setup_route(path: &str) -> bool {
     path == ROOT_ROUTE
@@ -284,119 +319,6 @@ where
         .expect("Failed to build response")
 }
 
-// Temporary Checkpoint 1 placeholder handlers replaced in Checkpoint 3.
-async fn lightning_channels_placeholder<E: Display>(
-    State(state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    checkpoint_placeholder_view(
-        state,
-        headers,
-        ActiveNav::LightningChannels,
-        "Lightning Channels",
-        "Checkpoint 3",
-        "Inspect channel liquidity, open channels, edit routing fees, and cooperatively or force-close channels via slide-over drawers.",
-    )
-    .await
-}
-
-async fn lightning_payments_placeholder<E: Display>(
-    State(state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    checkpoint_placeholder_view(
-        state,
-        headers,
-        ActiveNav::LightningPayments,
-        "Lightning Payments",
-        "Checkpoint 3",
-        "Unified BOLT11/BOLT12 direct operator send with live decode preview and dual BOLT11/BOLT12 receive with QR codes.",
-    )
-    .await
-}
-
-async fn lightning_wallet_placeholder<E: Display>(
-    State(state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    checkpoint_placeholder_view(
-        state,
-        headers,
-        ActiveNav::LightningWallet,
-        "On-Chain Wallet",
-        "Checkpoint 3",
-        "View total and spendable on-chain balance, generate deposit addresses with QR codes, and send on-chain transactions.",
-    )
-    .await
-}
-
-async fn lightning_txs_placeholder<E: Display>(
-    State(state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    checkpoint_placeholder_view(
-        state,
-        headers,
-        ActiveNav::LightningTransactions,
-        "Lightning Transactions",
-        "Checkpoint 3",
-        "Browse Lightning and on-chain transactions with quick time presets (24h, 7d, 30d) and custom UTC filters.",
-    )
-    .await
-}
-
-async fn lightning_node_placeholder<E: Display>(
-    State(state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    checkpoint_placeholder_view(
-        state,
-        headers,
-        ActiveNav::LightningNode,
-        "Node & Peers",
-        "Checkpoint 3",
-        "Inspect LND/LDK backend details (including LND time preference and timeout) and connect to Lightning peers.",
-    )
-    .await
-}
-
-async fn activity_placeholder<E: Display>(
-    State(state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    checkpoint_placeholder_view(
-        state,
-        headers,
-        ActiveNav::Activity,
-        "Activity & Logs",
-        "Checkpoint 3",
-        "24h payment metrics and paginated per-federation payment event log with 11 event kind filters and JSON inspector.",
-    )
-    .await
-}
-
-async fn settings_placeholder<E: Display>(
-    State(state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    checkpoint_placeholder_view(
-        state,
-        headers,
-        ActiveNav::Settings,
-        "Settings & Security",
-        "Checkpoint 3",
-        "Network registrations, Bitcoin backend credentials, sandboxed secret phrase reveal, invite backup export, and safe shutdown.",
-    )
-    .await
-}
-
 pub fn router<E: Display + Send + Sync + std::fmt::Debug + 'static>(
     api: DynGatewayApi<E>,
 ) -> Router {
@@ -437,22 +359,37 @@ pub fn router<E: Display + Send + Sync + std::fmt::Debug + 'static>(
             RECEIVE_ECASH_ROUTE,
             post(federations::ecash::receive_ecash_handler),
         )
+        .route(LIGHTNING_CHANNELS_VIEW_ROUTE, get(channels_view_handler))
+        .route(CHANNEL_FRAGMENT_ROUTE, get(channels_fragment_handler))
+        .route(OPEN_CHANNEL_ROUTE, post(open_channel_handler))
+        .route(CLOSE_CHANNEL_ROUTE, post(close_channel_handler))
+        .route(SET_CHANNEL_FEES_ROUTE, post(set_channel_fees_handler))
+        .route(LIGHTNING_PAYMENTS_VIEW_ROUTE, get(payments_view_handler))
+        .route(PAYMENTS_FRAGMENT_ROUTE, get(payments_fragment_handler))
         .route(
-            LIGHTNING_CHANNELS_VIEW_ROUTE,
-            get(lightning_channels_placeholder),
+            CREATE_RECEIVE_INVOICE_ROUTE,
+            post(create_receive_invoice_handler),
         )
+        .route(PAY_UNIFIED_ROUTE, post(pay_unified_handler))
+        .route(DETECT_PAYMENT_TYPE_ROUTE, post(detect_payment_type_handler))
+        .route(LIGHTNING_WALLET_VIEW_ROUTE, get(wallet_view_handler))
+        .route(WALLET_FRAGMENT_ROUTE, get(wallet_fragment_handler))
+        .route(SEND_ONCHAIN_ROUTE, post(send_onchain_handler))
         .route(
-            LIGHTNING_PAYMENTS_VIEW_ROUTE,
-            get(lightning_payments_placeholder),
+            LN_ONCHAIN_ADDRESS_ROUTE,
+            get(generate_receive_address_handler),
         )
+        .route(LIGHTNING_TXS_VIEW_ROUTE, get(transactions_view_handler))
         .route(
-            LIGHTNING_WALLET_VIEW_ROUTE,
-            get(lightning_wallet_placeholder),
+            TRANSACTIONS_FRAGMENT_ROUTE,
+            get(transactions_fragment_handler),
         )
-        .route(LIGHTNING_TXS_VIEW_ROUTE, get(lightning_txs_placeholder))
-        .route(LIGHTNING_NODE_VIEW_ROUTE, get(lightning_node_placeholder))
-        .route(ACTIVITY_VIEW_ROUTE, get(activity_placeholder))
-        .route(SETTINGS_VIEW_ROUTE, get(settings_placeholder))
+        .route(LIGHTNING_NODE_VIEW_ROUTE, get(node_view_handler))
+        .route(CONNECT_PEER_ROUTE, post(connect_peer_handler))
+        .route(ACTIVITY_VIEW_ROUTE, get(activity_view_handler))
+        .route(PAYMENT_LOG_ROUTE, get(payment_log_fragment_handler))
+        .route(SETTINGS_VIEW_ROUTE, get(settings_view_handler))
+        .route(STOP_GATEWAY_ROUTE, post(stop_gateway_handler))
         .route(EXPORT_INVITE_CODES_ROUTE, get(export_invite_codes_handler))
         .route(CREATE_WALLET_ROUTE, post(create_wallet_handler))
         .route(

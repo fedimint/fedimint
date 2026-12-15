@@ -50,7 +50,6 @@ pub(crate) fn format_relative_time(t: SystemTime) -> String {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn format_utc_timestamp_usecs(ts_usecs: u64) -> String {
     let secs = ts_usecs / 1_000_000;
     let nanos = (ts_usecs % 1_000_000) * 1_000;

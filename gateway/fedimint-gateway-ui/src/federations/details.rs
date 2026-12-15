@@ -131,21 +131,29 @@ pub(crate) fn render_notes_tab<E: Display>(note_summary: &Result<TieredCounts, E
                     }
                 }
                 Ok(notes) => {
+                    @let total_msats = notes.total_amount().msats.max(1) as f64;
                     div class="table-wrap" {
                         table class="data-table" {
                             thead {
                                 tr {
                                     th { "Denomination" }
                                     th { "Count" }
+                                    th { "Share" }
                                     th style="text-align: right;" { "Subtotal" }
                                 }
                             }
                             tbody {
                                 @for (denomination, count) in notes.iter() {
                                     @let subtotal = denomination * (count as u64);
+                                    @let share_pct = ((subtotal.msats as f64 / total_msats) * 100.0).min(100.0);
                                     tr {
                                         td { (amount_span(denomination.msats)) }
                                         td class="num" { (count) }
+                                        td {
+                                            div class="denom-bar-track" title=(format!("{share_pct:.1}% of balance")) {
+                                                div class="denom-bar-fill" style=(format!("width: {share_pct:.1}%;")) {}
+                                            }
+                                        }
                                         td style="text-align: right;" { (amount_span(subtotal.msats)) }
                                     }
                                 }
@@ -154,6 +162,7 @@ pub(crate) fn render_notes_tab<E: Display>(note_summary: &Result<TieredCounts, E
                                 tr style="font-weight: 700; background: var(--bg-surface-subtle);" {
                                     td { "Total" }
                                     td class="num" { (notes.count_items()) }
+                                    td {}
                                     td style="text-align: right;" { (amount_span(notes.total_amount().msats)) }
                                 }
                             }

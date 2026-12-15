@@ -363,6 +363,34 @@ fn render_global_overlays() -> Markup {
             }
         }
 
+        // Command & Quick-Jump Palette (Cmd+K / Ctrl+K)
+        div id="cmdk-modal" class="modal-backdrop" hidden {
+            div class="cmdk-dialog" role="dialog" aria-modal="true" aria-label="Quick command palette" {
+                div class="cmdk-input-wrap" {
+                    span class="muted" { (icons::search()) }
+                    input
+                        type="text"
+                        id="cmdk-input"
+                        class="cmdk-input"
+                        placeholder="Jump to workspace, federation, or paste lnbc / lno1 / fed1..."
+                        autocomplete="off";
+                    button
+                        type="button"
+                        class="btn btn--ghost btn--icon"
+                        data-cmdk-close="true"
+                        aria-label="Close command palette"
+                    {
+                        (icons::close())
+                    }
+                }
+                div id="cmdk-results" class="cmdk-results" {}
+                div class="cmdk-footer" {
+                    span { "Paste BOLT11, BOLT12, or fed1 invite code to jump straight to action" }
+                    span { "↑↓ navigate · ↵ select · Esc close" }
+                }
+            }
+        }
+
         // Floating Toast Stack
         div id="toast-stack" class="toast-stack" aria-live="polite" {}
     }
@@ -452,6 +480,17 @@ pub(crate) fn render_page(
                             }
 
                             div class="topbar-right" {
+                                button
+                                    type="button"
+                                    class="cmdk-trigger"
+                                    data-cmdk-open="true"
+                                    title="Quick jump or paste invoice / invite code (Ctrl+K / Cmd+K)"
+                                {
+                                    (icons::search())
+                                    span class="cmdk-trigger-label" { "Jump or paste…" }
+                                    span class="kbd" { "⌘K" }
+                                }
+
                                 (render_health_strip(&ctx.gateway_state, &ctx.lightning_info))
 
                                 div class="segmented" role="group" aria-label="Display unit" {

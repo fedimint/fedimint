@@ -112,7 +112,7 @@ async fn connect_federation_supports_htmx_redirect_and_json_batch_recovery() {
 }
 
 #[tokio::test]
-async fn federation_detail_workspace_renders_all_five_tabs_and_joined_reminder() {
+async fn federation_detail_workspace_renders_action_dock_sections_and_joined_reminder() {
     let api = MockGatewayApi::new(true);
     let app = test_app(api);
     let cookie = login_cookie(&app).await;
@@ -131,14 +131,20 @@ async fn federation_detail_workspace_renders_all_five_tabs_and_joined_reminder()
 
     assert!(body.contains("Successfully joined Test Federation"));
     assert!(body.contains("Export Invite Codes"));
+    assert!(body.contains("hero-action-dock"));
+    assert!(body.contains(&format!("tpl-fed-deposit-{fed_id}")));
+    assert!(body.contains(&format!("tpl-fed-withdraw-{fed_id}")));
+    assert!(body.contains(&format!("tpl-fed-spend-{fed_id}")));
+    assert!(body.contains(&format!("tpl-fed-receive-{fed_id}")));
     assert!(body.contains("Routing &amp; Transaction Fees"));
+    assert!(body.contains("data-fee-calc=\"true\""));
     assert!(body.contains("Incoming Payment Policy"));
-    assert!(body.contains("On-Chain Deposit (Peg-In)"));
-    assert!(body.contains("On-Chain Withdraw (Peg-Out)"));
-    assert!(body.contains("Spend Ecash"));
-    assert!(body.contains("Receive Ecash"));
+    assert!(body.contains("role=\"switch\""));
+    assert!(body.contains("Recent Federation Activity"));
     assert!(body.contains("Guardian-0"));
     assert!(body.contains("Ecash Note Denominations"));
+    assert!(body.contains("denom-bar-fill"));
+    assert!(body.contains("Danger Zone"));
     assert!(body.contains("Leave Federation"));
 }
 

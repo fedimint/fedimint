@@ -49,19 +49,261 @@
       if (moon) moon.hidden = theme === "dark";
     });
 
+    document.querySelectorAll("[data-theme-choice]").forEach(function (card) {
+      const active = card.getAttribute("data-theme-choice") === theme;
+      card.classList.toggle("active", active);
+      card.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+
     // Keep sandboxed mnemonic iframe styled to match active theme
+    syncMnemonicTheme(theme);
+  }
+
+  function syncMnemonicTheme(theme) {
+    const activeTheme = theme || getTheme();
     const iframe = document.getElementById("mnemonic-iframe");
     if (iframe && iframe.src) {
       try {
         const url = new URL(iframe.src, window.location.origin);
-        if (url.searchParams.get("theme") !== theme) {
-          url.searchParams.set("theme", theme);
+        if (url.searchParams.get("theme") !== activeTheme) {
+          url.searchParams.set("theme", activeTheme);
           iframe.src = url.toString();
         }
       } catch (_) {}
     }
     const themeInput = document.getElementById("mnemonic-theme-input");
-    if (themeInput) themeInput.value = theme;
+    if (themeInput) themeInput.value = activeTheme;
+  }
+
+  function syncSendSubmitState(root) {
+    const scope = root || document;
+    const marker = scope.querySelector("[data-send-submit-disabled]");
+    if (!marker) return;
+    const btn = document.getElementById("send-submit-btn");
+    if (btn) {
+      btn.disabled = marker.getAttribute("data-send-submit-disabled") === "true";
+    }
+  }
+
+  /* -------------------- Live Amount & Fee Helpers -------------------- */
+  function updateMsatHint(input) {
+    const targetId = input.getAttribute("data-msat-hint");
+    if (!targetId) return;
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    const raw = input.value.trim();
+    if (!raw || !/^\d+$/.test(raw)) {
+      el.textContent = "1 sat = 1,000 msats";
+      return;
+    }
+    try {
+      const msats = BigInt(raw);
+      el.textContent = "= " + formatMsats(msats, "sats") + " (" + formatMsats(msats, "btc") + ")";
+    } catch (_) {
+      el.textContent = "1 sat = 1,000 msats";
+    }
+  }
+
+  function updateFeePreview(form) {
+    if (!form) return;
+    const out = form.querySelector("[data-fee-calc-out]");
+    if (!out) return;
+    const baseInput = form.querySelector('input[name="lightning_base"]');
+    const ppmInput = form.querySelector('input[name="lightning_parts_per_million"]');
+    const base = Number(baseInput ? baseInput.value : 0);
+    const ppm = Number(ppmInput ? ppmInput.value : 0);
+    if (!Number.isFinite(base) || !Number.isFinite(ppm) || base < 0 || ppm < 0) {
+      out.textContent = "Enter valid non-negative numbers";
+      return;
+    }
+    // Sample 100,000 sat (100,000,000 msat) outgoing payment
+    const sampleMsats = 100000000;
+    const feeMsats = Math.round(base + (sampleMsats * ppm) / 1000000);
+    const pct = (feeMsats / sampleMsats) * 100;
+    out.textContent =
+      formatMsats(BigInt(feeMsats), getUnit()) + " (" + pct.toFixed(3) + "%)";
+  }
+
+  function initInteractiveHelpers(root) {
+    const scope = root || document;
+    scope.querySelectorAll("[data-msat-hint]").forEach(updateMsatHint);
+    scope.querySelectorAll("[data-fee-calc]").forEach(updateFeePreview);
+    // Apply any pending smart-paste payload from Command Palette navigation
+    applyPendingSmartPaste(scope);
+  }
+
+  function applyPendingSmartPaste(scope) {
+    try {
+      const pendingPay = sessionStorage.getItem("fm-gw-pending-pay");
+      if (pendingPay) {
+        const input = (scope || document).querySelector("#payment_string");
+        if (input) {
+          sessionStorage.removeItem("fm-gw-pending-pay");
+          input.value = pendingPay;
+          input.focus();
+          if (window.htmx) {
+            window.htmx.trigger(input, "input");
+          }
+        }
+      }
+      const pendingInvite = sessionStorage.getItem("fm-gw-pending-invite");
+      if (pendingInvite) {
+        const tpl = document.getElementById("tpl-connect-federation");
+        if (tpl) {
+          sessionStorage.removeItem("fm-gw-pending-invite");
+          openDrawerFromTemplate("tpl-connect-federation", "Connect a New Federation");
+          const ta = document.getElementById("connect-invite-code");
+          if (ta) {
+            ta.value = pendingInvite;
+            ta.focus();
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  /* -------------------- Command Palette (Cmd+K / Ctrl+K) -------------------- */
+  let cmdkSelectedIdx = 0;
+  let cmdkCurrentItems = [];
+
+  function navigateTo(href) {
+    if (window.htmx && document.getElementById("app-main")) {
+      window.htmx.ajax("GET", href, {
+        target: "#app-main",
+        swap: "innerHTML show:window:top",
+      });
+      if (window.history && window.history.pushState) {
+        window.history.pushState({}, "", href);
+      }
+    } else {
+      window.location.href = href;
+    }
+  }
+
+  function buildCmdkBaseItems() {
+    const items = [
+      { group: "Navigate", label: "Overview", keywords: "home treasury balances", run: function () { navigateTo("/"); } },
+      { group: "Navigate", label: "Federations", keywords: "mints ecash join", run: function () { navigateTo("/ui/federations"); } },
+      { group: "Lightning", label: "Lightning Channels", keywords: "liquidity open close fees", run: function () { navigateTo("/ui/lightning/channels"); } },
+      { group: "Lightning", label: "Lightning Payments", keywords: "send receive bolt11 bolt12 invoice offer", run: function () { navigateTo("/ui/lightning/payments"); } },
+      { group: "Lightning", label: "On-Chain Wallet", keywords: "bitcoin deposit withdraw utxo", run: function () { navigateTo("/ui/lightning/wallet"); } },
+      { group: "Lightning", label: "Lightning Transactions", keywords: "history timeline", run: function () { navigateTo("/ui/lightning/transactions"); } },
+      { group: "Lightning", label: "Node & Peers", keywords: "lnd ldk pubkey peer connect", run: function () { navigateTo("/ui/lightning/node"); } },
+      { group: "Operations", label: "Activity & Logs", keywords: "events summary metrics", run: function () { navigateTo("/ui/activity"); } },
+      { group: "Operations", label: "Settings & Security", keywords: "mnemonic phrase bitcoin shutdown", run: function () { navigateTo("/ui/settings"); } },
+      { group: "Action", label: "Export Invite Codes Backup (.json)", keywords: "download backup", run: function () { window.location.href = "/ui/export-invite-codes"; } },
+      { group: "Action", label: "Open Diagnostics & Error Log", keywords: "errors debug", run: function () { openDiagnosticsDrawer(); } },
+      { group: "Preferences", label: "Toggle Light / Dark Theme", keywords: "appearance dark mode", run: function () { toggleTheme(); } },
+      { group: "Preferences", label: "Display Units: BTC", keywords: "currency format", run: function () { setUnit("btc"); } },
+      { group: "Preferences", label: "Display Units: sats", keywords: "currency format", run: function () { setUnit("sats"); } },
+      { group: "Preferences", label: "Display Units: msats", keywords: "currency format", run: function () { setUnit("msats"); } },
+    ];
+
+    // Dynamically include every connected federation from the sidebar
+    document.querySelectorAll("#sidebar-nav a.nav-subitem").forEach(function (link) {
+      const href = link.getAttribute("href");
+      const nameEl = link.querySelector(".nav-label");
+      const name = nameEl ? nameEl.textContent.trim() : "";
+      if (href && name) {
+        items.push({
+          group: "Federation",
+          label: name,
+          keywords: "federation ecash fees deposit withdraw " + name.toLowerCase(),
+          run: function () { navigateTo(href); },
+        });
+      }
+    });
+
+    return items;
+  }
+
+  function renderCmdkList(query) {
+    const list = document.getElementById("cmdk-results");
+    if (!list) return;
+    const raw = (query || "").trim();
+    const lower = raw.toLowerCase();
+    const base = buildCmdkBaseItems();
+
+    const items = [];
+    // Smart paste detection for BOLT11 / BOLT12 / Federation invite codes
+    if (lower.startsWith("lnbc") || lower.startsWith("lntb") || lower.startsWith("lnbcrt") || lower.startsWith("lno")) {
+      const kind = lower.startsWith("lno") ? "BOLT12 Offer" : "BOLT11 Invoice";
+      items.push({
+        group: "Smart Action",
+        label: "Pay detected " + kind + " →",
+        smart: true,
+        run: function () {
+          try { sessionStorage.setItem("fm-gw-pending-pay", raw); } catch (_) {}
+          navigateTo("/ui/lightning/payments");
+        },
+      });
+    } else if (lower.startsWith("fed1")) {
+      items.push({
+        group: "Smart Action",
+        label: "Connect Federation with pasted Invite Code →",
+        smart: true,
+        run: function () {
+          try { sessionStorage.setItem("fm-gw-pending-invite", raw); } catch (_) {}
+          navigateTo("/ui/federations");
+        },
+      });
+    }
+
+    base.forEach(function (item) {
+      if (!lower || item.label.toLowerCase().includes(lower) || item.group.toLowerCase().includes(lower) || (item.keywords && item.keywords.includes(lower))) {
+        items.push(item);
+      }
+    });
+
+    cmdkCurrentItems = items;
+    if (cmdkSelectedIdx >= items.length) cmdkSelectedIdx = 0;
+
+    list.textContent = "";
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.style.padding = "1.2rem";
+      empty.style.textAlign = "center";
+      empty.textContent = "No matching workspaces, federations, or commands.";
+      list.appendChild(empty);
+      return;
+    }
+
+    items.forEach(function (item, idx) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cmdk-item" + (item.smart ? " cmdk-item--smart" : "") + (idx === cmdkSelectedIdx ? " is-selected" : "");
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = item.label;
+      const groupSpan = document.createElement("span");
+      groupSpan.className = "cmdk-item-group";
+      groupSpan.textContent = item.group;
+      btn.appendChild(labelSpan);
+      btn.appendChild(groupSpan);
+      btn.addEventListener("click", function () {
+        closeCmdk();
+        item.run();
+      });
+      list.appendChild(btn);
+    });
+  }
+
+  function openCmdk() {
+    const backdrop = document.getElementById("cmdk-modal");
+    if (!backdrop) return;
+    backdrop.hidden = false;
+    cmdkSelectedIdx = 0;
+    const input = document.getElementById("cmdk-input");
+    if (input) {
+      input.value = "";
+      renderCmdkList("");
+      input.focus();
+    }
+  }
+
+  function closeCmdk() {
+    const backdrop = document.getElementById("cmdk-modal");
+    if (backdrop) backdrop.hidden = true;
   }
 
   function toggleTheme() {
@@ -431,6 +673,7 @@
       window.htmx.process(body);
     }
     applyUnits(body);
+    initInteractiveHelpers(body);
     openActionDrawer(title || "Action", { locked: false });
     const firstInput = body.querySelector("input:not([type='hidden']), textarea, select");
     if (firstInput) firstInput.focus();
@@ -917,6 +1160,9 @@
     document.body.addEventListener("htmx:afterSwap", function (evt) {
       applyUnits(evt.target);
       initBip39Validation(evt.target);
+      syncMnemonicTheme(getTheme());
+      syncSendSubmitState(evt.target);
+      initInteractiveHelpers(evt.target);
       // Close mobile sidebar after navigating to a new workspace
       if (evt.target && evt.target.id === "app-main") {
         toggleSidebar(false);
@@ -944,6 +1190,57 @@
       if (themeBtn) {
         evt.preventDefault();
         toggleTheme();
+        return;
+      }
+
+      const themeChoice = evt.target.closest("[data-theme-choice]");
+      if (themeChoice) {
+        evt.preventDefault();
+        const chosen = themeChoice.getAttribute("data-theme-choice");
+        if (chosen === "dark" || chosen === "light") {
+          applyTheme(chosen);
+        }
+        return;
+      }
+
+      if (evt.target.closest("[data-cmdk-open]")) {
+        evt.preventDefault();
+        openCmdk();
+        return;
+      }
+      if (evt.target.closest("[data-cmdk-close]") || evt.target.id === "cmdk-modal") {
+        closeCmdk();
+        return;
+      }
+
+      const pasteBtn = evt.target.closest("[data-paste-target]");
+      if (pasteBtn) {
+        evt.preventDefault();
+        const target = document.getElementById(pasteBtn.getAttribute("data-paste-target"));
+        if (target && navigator.clipboard && navigator.clipboard.readText) {
+          navigator.clipboard.readText().then(
+            function (text) {
+              target.value = text.trim();
+              target.focus();
+              target.dispatchEvent(new Event("input", { bubbles: true }));
+            },
+            function () {
+              showToast({
+                kind: "warning",
+                title: "Clipboard read blocked",
+                message: "Press Ctrl+V / Cmd+V directly in the input field.",
+              });
+              target.focus();
+            }
+          );
+        } else if (target) {
+          showToast({
+            kind: "info",
+            title: "Paste manually",
+            message: "Press Ctrl+V / Cmd+V in the highlighted field.",
+          });
+          target.focus();
+        }
         return;
       }
 
@@ -1045,11 +1342,46 @@
       const tabBtn = evt.target.closest("[data-tab-group][data-tab-target]");
       if (tabBtn) {
         evt.preventDefault();
+        const shouldSyncUrl = tabBtn.getAttribute("data-tab-sync-url") !== "false";
         activateTab(
           tabBtn.getAttribute("data-tab-group"),
           tabBtn.getAttribute("data-tab-target"),
-          true
+          shouldSyncUrl
         );
+        return;
+      }
+
+      const toggleGroupBtn = evt.target.closest("[data-toggle-group][data-toggle-state]");
+      if (toggleGroupBtn) {
+        evt.preventDefault();
+        const group = toggleGroupBtn.getAttribute("data-toggle-group");
+        const checked = toggleGroupBtn.getAttribute("data-toggle-state") === "true";
+        document.querySelectorAll(".event-group-" + group).forEach(function (cb) {
+          cb.checked = checked;
+        });
+        return;
+      }
+
+      const toggleHiddenBtn = evt.target.closest("[data-toggle-hidden]");
+      if (toggleHiddenBtn) {
+        evt.preventDefault();
+        const target = document.getElementById(toggleHiddenBtn.getAttribute("data-toggle-hidden"));
+        if (target) {
+          target.hidden = !target.hidden;
+        }
+        return;
+      }
+
+      const hideMnemonicBtn = evt.target.closest("[data-hide-mnemonic]");
+      if (hideMnemonicBtn) {
+        evt.preventDefault();
+        const theme = getTheme();
+        const iframe = document.getElementById("mnemonic-iframe");
+        if (iframe) {
+          iframe.src = "/ui/mnemonic/iframe?theme=" + encodeURIComponent(theme);
+        }
+        const pwd = document.getElementById("mnemonic-password-input");
+        if (pwd) pwd.value = "";
         return;
       }
 
@@ -1059,7 +1391,31 @@
         const target = document.getElementById(fillBtn.getAttribute("data-fill-target"));
         if (target && "value" in target) {
           target.value = fillBtn.getAttribute("data-fill-value") || "";
+          target.dispatchEvent(new Event("input", { bubbles: true }));
           target.focus();
+        }
+        return;
+      }
+
+      const catFilterBtn = evt.target.closest("[data-log-category]");
+      if (catFilterBtn) {
+        evt.preventDefault();
+        const cat = catFilterBtn.getAttribute("data-log-category");
+        const form = document.getElementById("payment-log-form");
+        if (form) {
+          form.querySelectorAll('input[name="event_kinds"]').forEach(function (cb) {
+            if (cat === "all") {
+              cb.checked = true;
+            } else {
+              cb.checked = cb.classList.contains("event-group-" + cat);
+            }
+          });
+          document.querySelectorAll("[data-log-category]").forEach(function (b) {
+            b.classList.toggle("active", b === catFilterBtn);
+          });
+          if (window.htmx) {
+            window.htmx.trigger("#payment-log-refresh-btn", "click");
+          }
         }
         return;
       }
@@ -1084,6 +1440,36 @@
         evt.preventDefault();
         closeActionDrawer(true);
         window.location.href = "/ui/federations";
+      }
+    });
+
+    // Live msats -> sats hints, live fee estimator, and Cmd+K search filtering
+    document.addEventListener("input", function (evt) {
+      const target = evt.target;
+      if (!(target instanceof HTMLElement)) return;
+      if (target.id === "cmdk-input" && target instanceof HTMLInputElement) {
+        cmdkSelectedIdx = 0;
+        renderCmdkList(target.value);
+        return;
+      }
+      if (target instanceof HTMLInputElement && target.hasAttribute("data-msat-hint")) {
+        updateMsatHint(target);
+      }
+      const feeForm = target.closest("[data-fee-calc]");
+      if (feeForm) {
+        updateFeePreview(feeForm);
+      }
+    });
+
+    // Safe declarative checkbox -> disable input target (e.g. LND force-close fee rate)
+    document.addEventListener("change", function (evt) {
+      const target = evt.target;
+      if (!(target instanceof HTMLInputElement)) return;
+      const disableId = target.getAttribute("data-disable-target");
+      if (!disableId) return;
+      const input = document.getElementById(disableId);
+      if (input) {
+        input.disabled = target.checked;
       }
     });
 
@@ -1116,7 +1502,50 @@
     }, true);
 
     document.addEventListener("keydown", function (evt) {
+      if ((evt.metaKey || evt.ctrlKey) && evt.key.toLowerCase() === "k") {
+        evt.preventDefault();
+        const modal = document.getElementById("cmdk-modal");
+        if (modal && !modal.hidden) {
+          closeCmdk();
+        } else {
+          openCmdk();
+        }
+        return;
+      }
+
+      const cmdkModal = document.getElementById("cmdk-modal");
+      if (cmdkModal && !cmdkModal.hidden) {
+        if (evt.key === "ArrowDown") {
+          evt.preventDefault();
+          if (cmdkCurrentItems.length > 0) {
+            cmdkSelectedIdx = (cmdkSelectedIdx + 1) % cmdkCurrentItems.length;
+            const input = document.getElementById("cmdk-input");
+            renderCmdkList(input ? input.value : "");
+          }
+          return;
+        }
+        if (evt.key === "ArrowUp") {
+          evt.preventDefault();
+          if (cmdkCurrentItems.length > 0) {
+            cmdkSelectedIdx = (cmdkSelectedIdx - 1 + cmdkCurrentItems.length) % cmdkCurrentItems.length;
+            const input = document.getElementById("cmdk-input");
+            renderCmdkList(input ? input.value : "");
+          }
+          return;
+        }
+        if (evt.key === "Enter") {
+          evt.preventDefault();
+          const chosen = cmdkCurrentItems[cmdkSelectedIdx];
+          if (chosen) {
+            closeCmdk();
+            chosen.run();
+          }
+          return;
+        }
+      }
+
       if (evt.key === "Escape") {
+        closeCmdk();
         closeConfirmModal();
         closeDiagnosticsDrawer();
         closeActionDrawer(false);
@@ -1130,6 +1559,7 @@
     applyTheme(getTheme());
     applyUnits(document);
     initBip39Validation(document);
+    initInteractiveHelpers(document);
     renderDiagnostics();
     wireDelegatedEvents();
     wireHtmxListeners();

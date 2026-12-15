@@ -167,7 +167,6 @@ pub(crate) fn theme_toggle_button() -> Markup {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn copyable_inline(full_value: &str, display_value: &str) -> Markup {
     html! {
         button
