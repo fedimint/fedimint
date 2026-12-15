@@ -13,7 +13,7 @@ use fedimint_client_module::module::ClientModule;
 use fedimint_connectors::ConnectorRegistry;
 use fedimint_core::admin_client::SetupStatus;
 use fedimint_core::config::{ClientConfig, load_from_file};
-use fedimint_core::core::{ModuleInstanceId, ModuleKind};
+use fedimint_core::core::{Account, ModuleInstanceId, ModuleKind};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::ModuleCommon;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
@@ -45,7 +45,7 @@ use crate::{poll_almost_equal, poll_eq, vars};
 
 // TODO: Are we still using the 3rd port for anything?
 /// Number of ports we allocate for every `fedimintd` instance
-pub const PORTS_PER_FEDIMINTD: u16 = 4;
+pub const PORTS_PER_FEDIMINTD: u16 = 5;
 /// Which port is for p2p inside the range from [`PORTS_PER_FEDIMINTD`]
 pub const FEDIMINTD_P2P_PORT_OFFSET: u16 = 0;
 /// Which port is for api inside the range from [`PORTS_PER_FEDIMINTD`]
@@ -54,6 +54,9 @@ pub const FEDIMINTD_API_PORT_OFFSET: u16 = 1;
 pub const FEDIMINTD_UI_PORT_OFFSET: u16 = 2;
 /// Which port is for prometheus inside the range from [`PORTS_PER_FEDIMINTD`]
 pub const FEDIMINTD_METRICS_PORT_OFFSET: u16 = 3;
+/// Which port is for the transitional Iroh API inside the range from
+/// [`PORTS_PER_FEDIMINTD`]
+pub const FEDIMINTD_API_NEXT_PORT_OFFSET: u16 = 4;
 
 /// Runs one readiness query for every peer expected to be running.
 async fn query_running_peers<T, Q, F>(members: &BTreeMap<usize, T>, mut query: Q) -> Result<()>
@@ -262,13 +265,23 @@ impl Client {
             .unwrap())
     }
 
+    /// The balance of one of the client's accounts in msats. Requires a
+    /// `fedimint-cli` of 0.14.0-alpha or later, which added accounts.
+    pub async fn balance_for(&self, account: Account) -> Result<u64> {
+        cmd!(self, "info", "--account", account.to_string())
+            .out_json()
+            .await?["total_amount_msat"]
+            .as_u64()
+            .with_context(|| format!("info --account {account} has no total_amount_msat"))
+    }
+
     /// Waits for the client balance to reach at least `min_balance_msat`.
     pub async fn await_balance(&self, min_balance_msat: u64) -> Result<()> {
         loop {
             cmd!(self, "dev", "wait", "3").out_json().await?;
 
             let balance = self.balance().await?;
-            if balance >= min_balance_msat {
+            if min_balance_msat <= balance {
                 return Ok(());
             }
 
@@ -318,7 +331,9 @@ impl Client {
                 Ok((address.as_str().unwrap().to_string(), String::new()))
             }
         } else {
-            let deposit = cmd!(self, "deposit-address").out_json().await?;
+            let deposit = cmd!(self, "module", "wallet", "new-deposit-address")
+                .out_json()
+                .await?;
             Ok((
                 deposit["address"].as_str().unwrap().to_string(),
                 deposit["operation_id"].as_str().unwrap().to_string(),
@@ -327,7 +342,16 @@ impl Client {
     }
 
     pub async fn await_deposit(&self, operation_id: &str) -> Result<()> {
-        cmd!(self, "await-deposit", operation_id).run().await
+        cmd!(
+            self,
+            "module",
+            "wallet",
+            "await-deposit",
+            "--operation-id",
+            operation_id
+        )
+        .run()
+        .await
     }
 
     pub fn cmd(&self) -> Command {
@@ -354,15 +378,24 @@ impl Client {
     }
 
     /// Returns once the current session completes
-    pub async fn wait_session(&self) -> anyhow::Result<()> {
+    pub async fn wait_session(&self, bitcoind: &Bitcoind) -> anyhow::Result<()> {
         info!("Waiting for a new session");
         let session_count = self.get_session_count().await?;
-        self.wait_session_outcome(session_count).await?;
+        self.wait_session_outcome(bitcoind, session_count).await?;
         Ok(())
     }
 
     /// Returns once the provided session count completes
-    pub async fn wait_session_outcome(&self, session_count: u64) -> anyhow::Result<()> {
+    ///
+    /// The guardians only create units while they have items to order, so an
+    /// idle federation never reaches the round limit that ends a session.
+    /// We mine for as long as we wait since every block is a block count
+    /// vote, and ordering those votes is what advances the rounds.
+    pub async fn wait_session_outcome(
+        &self,
+        bitcoind: &Bitcoind,
+        session_count: u64,
+    ) -> anyhow::Result<()> {
         let timeout = {
             let current_session_count = self.get_session_count().await?;
             let sessions_to_wait = session_count.saturating_sub(current_session_count) + 1;
@@ -373,12 +406,23 @@ impl Client {
         let start = Instant::now();
         poll_with_timeout("Waiting for a new session", timeout, || async {
             info!("Awaiting session outcome {session_count}");
-            match cmd!(self, "dev", "api", "await_session_outcome", session_count)
-                .run()
-                .await
-            {
-                Err(e) => Err(ControlFlow::Continue(e)),
-                Ok(()) => Ok(()),
+
+            let mut command = cmd!(self, "dev", "api", "await_session_outcome", session_count);
+
+            let await_outcome = command.run();
+
+            tokio::pin!(await_outcome);
+
+            loop {
+                tokio::select! {
+                    result = &mut await_outcome => return result.map_err(ControlFlow::Continue),
+                    () = fedimint_core::runtime::sleep(Duration::from_millis(200)) => {
+                        bitcoind
+                            .mine_blocks_no_wait(1)
+                            .await
+                            .map_err(ControlFlow::Continue)?;
+                    }
+                }
             }
         })
         .await?;
@@ -400,7 +444,8 @@ impl Federation {
         fed_index: usize,
         federation_name: String,
     ) -> Result<Self> {
-        let num_peers = NumPeers::from(process_mgr.globals.FM_FED_SIZE);
+        let num_peers = NumPeers::new(process_mgr.globals.FM_FED_SIZE)
+            .ok_or_else(|| anyhow::anyhow!("a federation must have at least one guardian"))?;
         let mut members = BTreeMap::new();
         let mut peer_to_env_vars_map = BTreeMap::new();
 
@@ -874,7 +919,7 @@ impl Federation {
             self.terminate_server(self.num_members() - 1).await?;
         }
 
-        if offline_nodes > 0 {
+        if 0 < offline_nodes {
             info!(fed_size, offline_nodes, "federation is degraded");
         }
         Ok(())
@@ -1261,7 +1306,7 @@ impl Federation {
                     .out_json()
                     .await?;
                 let current: u64 = serde_json::from_value(value)?;
-                if current >= expected {
+                if expected <= current {
                     break;
                 }
                 fedimint_core::task::sleep_in_test(

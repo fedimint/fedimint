@@ -8,10 +8,12 @@ use fedimint_core::util::SafeUrl;
 
 use super::{
     IROH_REQUEST_TIMEOUT_DEFAULT, IROH_REQUEST_TIMEOUT_LONG_POLL, IrohConnector,
-    request_timeout_for_method,
+    connectivity_from_next_paths, request_timeout_for_method, wait_until,
 };
 use crate::error::ConnectorError;
-use crate::{iroh_next_endpoint_url, is_iroh_next_endpoint_url, preserve_iroh_next_marker};
+use crate::{
+    Connectivity, iroh_next_endpoint_url, is_iroh_next_endpoint_url, preserve_iroh_next_marker,
+};
 
 const TEST_ENDPOINT_ID: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
 
@@ -155,4 +157,271 @@ fn endpoints_that_merely_contain_await_are_not_misclassified() {
         request_timeout_for_method(&ApiMethod::Core("submit_await_thing".to_owned())),
         IROH_REQUEST_TIMEOUT_DEFAULT,
     );
+}
+
+#[test]
+fn next_stack_paths_classify_like_the_stable_stack() {
+    assert_eq!(
+        connectivity_from_next_paths(true, false),
+        Some(Connectivity::Direct)
+    );
+    assert_eq!(
+        connectivity_from_next_paths(true, true),
+        Some(Connectivity::Mixed)
+    );
+    // A relay-only connection must not count as direct.
+    assert_eq!(
+        connectivity_from_next_paths(false, true),
+        Some(Connectivity::Relay)
+    );
+    assert_eq!(connectivity_from_next_paths(false, false), None);
+}
+
+/// A guardian that serves its configured identity over Iroh 1.x only is
+/// reported through the 1.x connection that reaches it, with its direct path.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn peer_info_reports_the_direct_path_of_an_iroh_1x_guardian() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fedimint_core::module::FEDIMINT_API_ALPN;
+    use iroh::{NodeAddr, NodeId};
+    use iroh_next::endpoint::presets::Minimal;
+    use iroh_next::{Endpoint, RelayMode};
+    use tokio::sync::watch;
+
+    use crate::Connector as _;
+
+    let guardian = Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("valid bind address")
+        .alpns(vec![FEDIMINT_API_ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("guardian endpoint binds");
+
+    let guardian_addr = guardian.bound_sockets()[0];
+
+    let listener = guardian.clone();
+
+    // The connector also races an Iroh 0.35 attempt, which this guardian
+    // rejects, so keep accepting until the endpoint closes.
+    let accept_task = fedimint_core::runtime::spawn("accept test clients", async move {
+        while let Some(incoming) = listener.accept().await {
+            fedimint_core::runtime::spawn("hold test client", async move {
+                if let Ok(connection) = incoming.await {
+                    connection.closed().await;
+                }
+            });
+        }
+    });
+
+    let node_id = NodeId::from_bytes(guardian.id().as_bytes()).expect("valid node id");
+
+    let connector =
+        IrohConnector::new_no_overrides(None, false, true, Arc::new(watch::channel(0).0))
+            .await
+            .expect("connector starts")
+            .with_connection_override(
+                node_id,
+                NodeAddr::new(node_id).with_direct_addresses([guardian_addr]),
+            );
+
+    // Select the Iroh 1.x stack only, as for an advertised 1.x identity: the
+    // raced Iroh 0.35 attempt can also complete a handshake with this
+    // endpoint, and the test is about the 1.x connection.
+    let url = crate::iroh_next_endpoint_url(&node_id.to_string()).expect("valid Iroh URL");
+
+    let info = connector
+        .iroh_peer_info(&url, Duration::from_secs(5))
+        .await
+        .expect("peer info query succeeds")
+        .expect("the iroh connector reports peer info");
+
+    assert_eq!(info.connectivity, Connectivity::Direct);
+    assert_eq!(info.direct_addr, Some(guardian_addr));
+    assert_eq!(info.known_direct_addrs, vec![guardian_addr]);
+    assert_eq!(info.relay_url, None);
+
+    // Repeated probes observe the same connection instead of dialing a new
+    // one, whose paths would start over.
+    let first = connector
+        .live_next_connection(node_id)
+        .expect("the probe keeps its connection")
+        .stable_id();
+
+    connector
+        .iroh_peer_info(&url, Duration::ZERO)
+        .await
+        .expect("peer info query succeeds");
+
+    let second = connector
+        .live_next_connection(node_id)
+        .expect("the probe keeps its connection")
+        .stable_id();
+
+    assert_eq!(first, second);
+
+    guardian.close().await;
+    accept_task.await.expect("accept task finishes");
+}
+
+/// A guardian that still serves Iroh 0.35 only is reported through the 0.35
+/// connection that reaches it, with its direct path.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn peer_info_reports_the_direct_path_of_an_iroh_035_guardian() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fedimint_core::module::FEDIMINT_API_ALPN;
+    use iroh::{Endpoint, NodeAddr, RelayMode};
+    use tokio::sync::watch;
+
+    use crate::Connector as _;
+
+    let guardian = Endpoint::builder()
+        .relay_mode(RelayMode::Disabled)
+        .bind_addr_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .alpns(vec![FEDIMINT_API_ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("guardian endpoint binds");
+
+    let guardian_addr = guardian.bound_sockets().0;
+
+    let listener = guardian.clone();
+
+    // The connector also races an Iroh 1.x attempt, so keep accepting until
+    // the endpoint closes.
+    let accept_task = fedimint_core::runtime::spawn("accept test clients", async move {
+        while let Some(incoming) = listener.accept().await {
+            fedimint_core::runtime::spawn("hold test client", async move {
+                if let Ok(connection) = incoming.await {
+                    connection.closed().await;
+                }
+            });
+        }
+    });
+
+    let node_id = guardian.node_id();
+
+    let connector =
+        IrohConnector::new_no_overrides(None, false, true, Arc::new(watch::channel(0).0))
+            .await
+            .expect("connector starts")
+            .with_connection_override(
+                node_id,
+                NodeAddr::new(node_id).with_direct_addresses([guardian_addr]),
+            );
+
+    let url = SafeUrl::parse(&format!("iroh://{node_id}")).expect("valid Iroh URL");
+
+    let info = connector
+        .iroh_peer_info(&url, Duration::from_secs(5))
+        .await
+        .expect("peer info query succeeds")
+        .expect("the iroh connector reports peer info");
+
+    assert_eq!(info.connectivity, Connectivity::Direct);
+    assert_eq!(info.direct_addr, Some(guardian_addr));
+    assert!(info.known_direct_addrs.contains(&guardian_addr));
+
+    guardian.close().await;
+    accept_task.await.expect("accept task finishes");
+}
+
+/// A connection that starts relayed is reported as direct as soon as an
+/// update adds a direct path, not only when the wait times out.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn wait_until_sees_a_path_go_direct_after_the_first_check() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let direct = Arc::new(AtomicBool::new(false));
+    let (updates, paths) = futures::channel::mpsc::unbounded::<()>();
+
+    let wait = wait_until(
+        {
+            let direct = direct.clone();
+            move || direct.load(Ordering::SeqCst)
+        },
+        paths,
+        Duration::from_secs(3600),
+    );
+    tokio::pin!(wait);
+
+    // Only the relay path is open, so the wait is pending.
+    assert!(futures::poll!(&mut wait).is_pending());
+
+    direct.store(true, Ordering::SeqCst);
+    updates.unbounded_send(()).expect("receiver is alive");
+
+    let direct = tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .expect("the update ends the wait long before its deadline");
+
+    assert!(direct);
+}
+
+/// A connection that is already direct is checked once.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn wait_until_checks_a_direct_path_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let checks = AtomicUsize::new(0);
+    let (_updates, paths) = futures::channel::mpsc::unbounded::<()>();
+
+    let direct = wait_until(
+        || {
+            checks.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+        paths,
+        Duration::from_secs(3600),
+    )
+    .await;
+
+    assert!(direct);
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+}
+
+/// A connection that stays relayed must not satisfy `--require-direct`.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn wait_until_gives_up_on_a_path_that_stays_relayed() {
+    use std::time::Duration;
+
+    let (updates, paths) = futures::channel::mpsc::unbounded::<()>();
+
+    // Paths keep updating, but none of the updates adds a direct path.
+    for _ in 0..3 {
+        updates.unbounded_send(()).expect("receiver is alive");
+    }
+
+    assert!(!wait_until(|| false, paths, Duration::from_millis(100)).await);
+
+    drop(updates);
+}
+
+/// A connection that closes stops the wait instead of running into the
+/// timeout.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn wait_until_stops_when_the_updates_end() {
+    use std::time::Duration;
+
+    let (updates, paths) = futures::channel::mpsc::unbounded::<()>();
+    drop(updates);
+
+    assert!(!wait_until(|| false, paths, Duration::from_secs(3600)).await);
 }

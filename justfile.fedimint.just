@@ -22,18 +22,14 @@ test-ci-all:
 test-count:
   ./scripts/tests/test-cov.sh
 
-test-compatibility *VERSIONS="v0.10.1 v0.11.2 v0.12.0":
+test-compatibility *VERSIONS="v0.11.4 v0.12.2 v0.13.1":
   ./scripts/tests/test-ci-all-backcompat.sh {{VERSIONS}}
 
 test-full-compatibility *VERSIONS="v0.4.4":
   env FM_FULL_VERSION_MATRIX=1 ./scripts/tests/test-ci-all-backcompat.sh {{VERSIONS}}
 
-test-upgrades *VERSIONS="v0.10.1 current, v0.11.2 current, v0.12.0 current":
+test-upgrades *VERSIONS="v0.11.4 current, v0.12.2 current, v0.13.1 current":
   ./scripts/tests/upgrade-test.sh {{VERSIONS}}
-
-# `cargo udeps` check
-udeps:
-  nix build -L .#nightly.test.workspaceCargoUdeps
 
 bench:
   cargo bench
@@ -76,7 +72,6 @@ final-check-ci:
   @just run-quietly just check-wasm
   @just run-quietly ./scripts/tests/test-ci-all.sh
   @just run-quietly just test-compatibility
-  @just run-quietly just udeps
 
 # check before making a release
 final-check-release:
@@ -90,14 +85,13 @@ check-packages-features:
   # just check-wasm --features iroh
   @just run-quietly cargo workspaces exec cargo check
   @just run-quietly cargo workspaces exec cargo check --no-default-features
-  # there are some features that require nightly
-  @just run-quietly nix shell github:nix-community/fenix#latest.toolchain -c cargo workspaces exec cargo check --all-features
+  @just run-quietly cargo workspaces exec cargo check --all-features
 
 # like `check-packages-features` but using nix
 check-packages-features-using-nix:
   @just run-quietly nix build -L .#wasm32-unknown.ci.cargoCheckWasmNoDefaultFeatures
   @just run-quietly nix build -L .#ci.cargoWorkspacesCheckNoDefaultFeatures
-  @just run-quietly nix build -L .#nightly.ci.cargoWorkspacesCheckAllFeatures
+  @just run-quietly nix build -L .#ci.cargoWorkspacesCheckAllFeatures
   @just run-quietly nix build -L .#ci.cargoWorkspacesCheckDefaultFeatures
 
 check-wasm *EXTRA_ARGS:
@@ -190,9 +184,9 @@ devimint-env *PARAMS:
 # Spawn devimint pre-dkg on fixed port numbers (useful for UI work)
 devimint-env-pre-dkg *PARAMS:
   @>&2 echo "fedimint-0 UI: http://localhost:2002"
-  @>&2 echo "fedimint-1 UI: http://localhost:2006"
-  @>&2 echo "fedimint-2 UI: http://localhost:2010"
-  @>&2 echo "fedimint-3 UI: http://localhost:2014"
+  @>&2 echo "fedimint-1 UI: http://localhost:2007"
+  @>&2 echo "fedimint-2 UI: http://localhost:2012"
+  @>&2 echo "fedimint-3 UI: http://localhost:2017"
   @>&2 echo "gateway LND UI: http://localhost:8183"
   @>&2 echo "gateway LDK UI: http://localhost:8185"
   @>&2 echo "gateway LDK2 UI: http://localhost:8187"
@@ -201,9 +195,9 @@ devimint-env-pre-dkg *PARAMS:
 # Spawn devimint with fedimint-0 wiped after backup (useful for restore UI work)
 devimint-env-pre-restore *PARAMS:
   @>&2 echo "fedimint-0 UI: http://localhost:2002"
-  @>&2 echo "fedimint-1 UI: http://localhost:2006"
-  @>&2 echo "fedimint-2 UI: http://localhost:2010"
-  @>&2 echo "fedimint-3 UI: http://localhost:2014"
+  @>&2 echo "fedimint-1 UI: http://localhost:2007"
+  @>&2 echo "fedimint-2 UI: http://localhost:2012"
+  @>&2 echo "fedimint-3 UI: http://localhost:2017"
   @>&2 echo "guardian backup: ${CARGO_BUILD_TARGET_DIR:-target}/devimint/fedimintd-backups/fedimint-0-guardian-backup.tar"
   @>&2 echo "guardian password: pass"
   @>&2 echo "gateway LND UI: http://localhost:8183"
@@ -214,9 +208,9 @@ devimint-env-pre-restore *PARAMS:
 # Spawn devimint post-dkg on fixed port numbers (useful for UI work)
 devimint-env-post-dkg *PARAMS:
   @>&2 echo "fedimint-0 UI: http://localhost:2002"
-  @>&2 echo "fedimint-1 UI: http://localhost:2006"
-  @>&2 echo "fedimint-2 UI: http://localhost:2010"
-  @>&2 echo "fedimint-3 UI: http://localhost:2014"
+  @>&2 echo "fedimint-1 UI: http://localhost:2007"
+  @>&2 echo "fedimint-2 UI: http://localhost:2012"
+  @>&2 echo "fedimint-3 UI: http://localhost:2017"
   @>&2 echo "gateway LND UI: http://localhost:8183"
   @>&2 echo "gateway LDK UI: http://localhost:8185"
   @>&2 echo "gateway LDK2 UI: http://localhost:8187"

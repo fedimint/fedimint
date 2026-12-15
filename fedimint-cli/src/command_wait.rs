@@ -27,7 +27,7 @@ impl FedimintCli {
                     .with_module(wallet.id)
                     .fetch_consensus_block_count()
                     .await?;
-                if count >= target {
+                if target <= count {
                     Ok(CliOutput::WaitBlockCount { reached: count })
                 } else {
                     info!(target: LOG_CLIENT, current=count, target, "Block count not reached");
@@ -44,20 +44,21 @@ impl FedimintCli {
     pub(super) async fn wait_with_networking(
         &self,
         cli: &Opts,
-        seconds: Option<f32>,
+        seconds: Option<Duration>,
     ) -> CliOutputResult {
         let client = self.client_open(cli).await?;
         // Trigger a network call so background work can make progress while waiting.
         client
             .task_group()
             .spawn_cancellable("fedimint-cli dev wait: init networking", {
-                let client = client.clone();
+                // The command owns the handle that shuts down this task group.
+                let api = client.api_clone();
                 async move {
-                    let _ = client.api().session_count().await;
+                    let _ = api.session_count().await;
                 }
             });
-        if let Some(secs) = seconds {
-            runtime::sleep(Duration::from_secs_f32(secs)).await;
+        if let Some(duration) = seconds {
+            runtime::sleep(duration).await;
         } else {
             pending::<()>().await;
         }

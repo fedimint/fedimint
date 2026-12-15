@@ -19,6 +19,7 @@ use fedimint_core::task::{MaybeSend, MaybeSync};
 use fedimint_core::util::{BoxFuture, FmtCompact as _};
 use fedimint_mintv2_common::MintInput;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::warn;
 
 use crate::client_db::RefundAttemptKey;
@@ -57,16 +58,29 @@ pub enum InputSMState {
     /// construction failure for one note must not prevent recovering the
     /// others.
     RefundingPerNote,
-    /// The refund consumed its inputs, but output issuance failed. Keep the
-    /// range for diagnosis; retrying the original inputs would double spend.
+    /// The refund consumed its inputs but stored no usable output notes. Keep
+    /// the range for diagnosis; retrying the original inputs would double
+    /// spend.
     RefundOutputFailed(OutPointRange),
+    /// The refund would issue no notes. No transaction was submitted and the
+    /// original notes are retained in the common state.
+    RefundSkippedNoOutputs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum RefundOutcome {
     Rejected,
     Refunded,
-    OutputFailed,
+    OutputFailed(OutPointRange),
+    SkippedNoOutputs,
+}
+
+#[derive(Debug, Error)]
+enum RefundBuildError {
+    #[error(transparent)]
+    Submit(#[from] TransactionSubmitError),
+    #[error("refund would issue no outputs")]
+    NoOutputs,
 }
 
 impl State for InputStateMachine {
@@ -109,8 +123,13 @@ impl State for InputStateMachine {
                 let trigger_gc = gc.clone();
                 vec![StateTransition::new(
                     async move {
-                        let range = Self::submit_refund(&context, &common, single).await;
-                        Self::await_refund(context, trigger_gc, common.operation_id, range).await
+                        match Self::submit_refund(&context, &common, single).await {
+                            Some(range) => {
+                                Self::await_refund(context, trigger_gc, common.operation_id, range)
+                                    .await
+                            }
+                            None => RefundOutcome::SkippedNoOutputs,
+                        }
                     },
                     move |dbtx, result, old_state| {
                         Box::pin(Self::transition_refund(gc.clone(), dbtx, result, old_state))
@@ -121,7 +140,8 @@ impl State for InputStateMachine {
             | InputSMState::Refunded
             | InputSMState::RefundRejected
             | InputSMState::RefundingPerNote
-            | InputSMState::RefundOutputFailed(_) => vec![],
+            | InputSMState::RefundOutputFailed(_)
+            | InputSMState::RefundSkippedNoOutputs => vec![],
         }
     }
 
@@ -142,7 +162,7 @@ impl InputStateMachine {
         context: &MintClientContext,
         common: &InputSMCommon,
         single: bool,
-    ) -> OutPointRange {
+    ) -> Option<OutPointRange> {
         // A transaction can contain multiple input bundles from this module.
         // Hash the full immutable common state, not just the transaction ID.
         let key = RefundAttemptKey(OperationId::from_encodable(&(common.clone(), single)));
@@ -172,7 +192,11 @@ impl InputStateMachine {
             })
             .await;
             match result {
-                Ok(range) => return range,
+                Ok(range) => return Some(range),
+                Err(AutocommitError::ClosureError {
+                    error: RefundBuildError::NoOutputs,
+                    ..
+                }) => return None,
                 Err(error) => {
                     // claim_inputs can remove funding notes before failing. It
                     // MUST own this rollback boundary, not use the executor's
@@ -194,8 +218,9 @@ impl InputStateMachine {
         global_context: DynGlobalClientContext,
         operation_id: OperationId,
         range: OutPointRange,
-    ) -> (OutPointRange, RefundOutcome) {
-        let outcome = await_refund_outcome(
+    ) -> RefundOutcome {
+        await_refund_outcome(
+            range,
             global_context.await_tx_accepted(range.txid()),
             context.client_ctx.await_primary_module_outputs_for_unit(
                 operation_id,
@@ -203,8 +228,7 @@ impl InputStateMachine {
                 range.into_iter().collect(),
             ),
         )
-        .await;
-        (range, outcome)
+        .await
     }
 
     fn singleton_refunds(&self) -> Vec<Self> {
@@ -228,10 +252,10 @@ impl InputStateMachine {
     async fn transition_refund(
         global_context: DynGlobalClientContext,
         dbtx: &mut ClientSMDatabaseTransaction<'_, '_>,
-        (range, outcome): (OutPointRange, RefundOutcome),
+        outcome: RefundOutcome,
         old_state: InputStateMachine,
     ) -> InputStateMachine {
-        let (new_state, children) = old_state.refund_result(range, outcome);
+        let (new_state, children) = old_state.refund_result(outcome);
         for child in children {
             match global_context
                 .add_state_machine(dbtx, MintClientStateMachines::Input(child))
@@ -246,11 +270,12 @@ impl InputStateMachine {
         new_state
     }
 
-    fn refund_result(mut self, range: OutPointRange, outcome: RefundOutcome) -> (Self, Vec<Self>) {
+    fn refund_result(mut self, outcome: RefundOutcome) -> (Self, Vec<Self>) {
         let mut children = vec![];
         self.state = match outcome {
             RefundOutcome::Refunded => InputSMState::Refunded,
-            RefundOutcome::OutputFailed => InputSMState::RefundOutputFailed(range),
+            RefundOutcome::OutputFailed(range) => InputSMState::RefundOutputFailed(range),
+            RefundOutcome::SkippedNoOutputs => InputSMState::RefundSkippedNoOutputs,
             RefundOutcome::Rejected
                 if self.common.spendable_notes.len() > 1
                     && !matches!(self.state, InputSMState::RefundingSingle) =>
@@ -271,7 +296,7 @@ async fn record_refund<F>(
     database: &Database,
     key: &RefundAttemptKey,
     claim: F,
-) -> Result<OutPointRange, AutocommitError<TransactionSubmitError>>
+) -> Result<OutPointRange, AutocommitError<RefundBuildError>>
 where
     F: for<'a, 'b> Fn(
             &'a mut DatabaseTransaction<'b>,
@@ -288,6 +313,12 @@ where
                         return Ok(range);
                     }
                     let range = claim(dbtx).await?;
+                    // Acceptance with no outputs consumes the original notes
+                    // without returning any. Roll back the entire submission,
+                    // including any funding-note changes.
+                    if range.count() == 0 {
+                        return Err(RefundBuildError::NoOutputs);
+                    }
                     dbtx.insert_new_entry(key, &range).await;
                     Ok(range)
                 })
@@ -298,15 +329,16 @@ where
 }
 
 async fn await_refund_outcome(
+    range: OutPointRange,
     accepted: impl Future<Output = Result<(), String>>,
     outputs: impl Future<Output = Result<(), TransactionSubmitError>>,
 ) -> RefundOutcome {
     if accepted.await.is_err() {
         RefundOutcome::Rejected
-    } else if outputs.await.is_ok() {
+    } else if range.count() != 0 && outputs.await.is_ok() {
         RefundOutcome::Refunded
     } else {
-        RefundOutcome::OutputFailed
+        RefundOutcome::OutputFailed(range)
     }
 }
 

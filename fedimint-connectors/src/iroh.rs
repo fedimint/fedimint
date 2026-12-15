@@ -17,7 +17,9 @@ use fedimint_core::module::{
     ApiError, ApiMethod, ApiRequestErased, FEDIMINT_API_ALPN, FEDIMINT_GATEWAY_ALPN,
     IrohApiRequest, IrohGatewayRequest, IrohGatewayResponse,
 };
-use fedimint_core::net::iroh::{IROH_IDLE_TIMEOUT, IROH_KEEP_ALIVE_INTERVAL};
+use fedimint_core::net::iroh::{
+    DEFAULT_IROH_V1_RELAYS, IROH_IDLE_TIMEOUT, IROH_KEEP_ALIVE_INTERVAL,
+};
 
 /// The maximum number of bytes we are willing to buffer when reading an API
 /// response from an iroh QUIC stream. This must be large enough to accommodate
@@ -133,9 +135,11 @@ impl IrohConnector {
     pub(crate) async fn new(
         iroh_dns: Option<SafeUrl>,
         iroh_enable_dht: bool,
+        iroh_p2p: bool,
         path_change: Arc<watch::Sender<u64>>,
     ) -> Result<Self, ConnectorError> {
-        let mut s = Self::new_no_overrides(iroh_dns, iroh_enable_dht, path_change).await?;
+        let mut s =
+            Self::new_no_overrides(iroh_dns, iroh_enable_dht, iroh_p2p, path_change).await?;
 
         // Overrides are `<node-id>=<socket-addr>` pairs: the node id is the key
         // and the value is a single direct address. iroh 1.0 no longer ships
@@ -159,6 +163,7 @@ impl IrohConnector {
     pub(crate) async fn new_no_overrides(
         iroh_dns: Option<SafeUrl>,
         iroh_enable_dht: bool,
+        iroh_p2p: bool,
         path_change: Arc<watch::Sender<u64>>,
     ) -> Result<Self, ConnectorError> {
         let endpoint_stable = Box::pin({
@@ -231,7 +236,23 @@ impl IrohConnector {
             // default (the iroh 1.0 publishers filter out direct addresses), so
             // the client must be able to dial via relays; `RelayMode::Disabled`
             // would disable dialing them, not just registration.
-            let mut builder = builder.relay_mode(iroh_next::RelayMode::Default);
+            let mut builder = builder.relay_mode(default_iroh_v1_relay_mode());
+
+            // Browsers have no IP transports to clear: wasm is always relay-only.
+            #[cfg(not(target_family = "wasm"))]
+            if !iroh_p2p {
+                builder = builder.clear_ip_transports();
+            }
+            #[cfg(target_family = "wasm")]
+            let _ = iroh_p2p;
+
+            // iOS prompts for Local Network access when the port mapper probes
+            // the router, and another crate can turn iroh's `portmapper` on.
+            #[cfg(target_os = "ios")]
+            {
+                builder =
+                    builder.portmapper_config(iroh_next::endpoint::PortmapperConfig::Disabled);
+            }
 
             #[cfg(not(target_family = "wasm"))]
             if iroh_enable_dht {
@@ -458,10 +479,23 @@ impl crate::Connector for IrohConnector {
                 source: Box::new(source),
                 url: url.to_owned(),
             })?;
-        let connection_override = self.connection_overrides.get(&node_id).cloned();
-        let _connection = self
-            .make_new_connection_stable(node_id, connection_override)
-            .await?;
+        // Iroh 1.x paths belong to a connection, not to the peer, so keep
+        // observing the open connection: a fresh one starts over on the relay
+        // and repeated probes would never see an earlier one go direct.
+        // Otherwise connect the way API requests do, so the report describes
+        // the stack that actually reaches the guardian. Hold that connection
+        // until the report is built: the connector retains only 1.x
+        // connections, and dropping the last handle of a 0.35 one closes it.
+        let connection = match self.live_next_connection(node_id) {
+            Some(_) => None,
+            None => Some(self.connect_guardian(url, None).await?),
+        };
+
+        if let Some(connection) = self.live_next_connection(node_id) {
+            return Ok(Some(
+                Self::iroh_peer_info_next(node_id, &connection, path_timeout).await,
+            ));
+        }
 
         let mut conn_type_watcher = self
             .stable
@@ -492,7 +526,11 @@ impl crate::Connector for IrohConnector {
             }
         }
 
-        Ok(Some(self.iroh_peer_info_from_conn_type(node_id, conn_type)))
+        let info = self.iroh_peer_info_from_conn_type(node_id, conn_type);
+
+        drop(connection);
+
+        Ok(Some(info))
     }
 }
 
@@ -505,33 +543,72 @@ impl IrohConnector {
     /// None of those mean "disconnected", which is what answering
     /// [`Connectivity::Unknown`] would tell callers.
     fn connectivity_next(&self, node_id: NodeId) -> Option<Connectivity> {
-        let connections = self
-            .next_connections
+        let connection = self.live_next_connection(node_id)?;
+
+        let paths = connection.paths();
+
+        // With nothing to classify, fall back to the stable stack rather than
+        // answering `Unknown`, which callers render as a disconnected peer —
+        // the very thing this lookup exists to avoid.
+        connectivity_from_next_paths(
+            paths.iter().any(|path| path.is_ip()),
+            paths.iter().any(|path| path.is_relay()),
+        )
+    }
+
+    /// The retained next-stack connection to `node_id`, if it is still open.
+    fn live_next_connection(&self, node_id: NodeId) -> Option<iroh_next::endpoint::Connection> {
+        self.next_connections
             .lock()
-            .expect("Next connection mutex is never held across a panic");
+            .expect("Next connection mutex is never held across a panic")
+            .get(&node_id)
+            .filter(|connection| connection.close_reason().is_none())
+            .cloned()
+    }
 
-        let connection = connections.get(&node_id)?;
+    /// Report the open paths of a next-stack connection, waiting up to
+    /// `path_timeout` for a direct one.
+    async fn iroh_peer_info_next(
+        node_id: NodeId,
+        connection: &iroh_next::endpoint::Connection,
+        path_timeout: Duration,
+    ) -> IrohPeerInfo {
+        wait_until(
+            || connection.paths().iter().any(|path| path.is_ip()),
+            connection.paths_stream(),
+            path_timeout,
+        )
+        .await;
 
-        if connection.close_reason().is_some() {
-            return None;
+        let paths = connection.paths();
+
+        let mut direct_addr = None;
+        let mut known_direct_addrs = BTreeSet::new();
+        let mut relay_url = None;
+
+        for path in &paths {
+            match path.remote_addr() {
+                iroh_next::TransportAddr::Ip(addr) => {
+                    if path.is_selected() || direct_addr.is_none() {
+                        direct_addr = Some(*addr);
+                    }
+                    known_direct_addrs.insert(*addr);
+                }
+                iroh_next::TransportAddr::Relay(url) => {
+                    relay_url = Some(url.to_string());
+                }
+                _ => {}
+            }
         }
 
-        // A path carries application data over either an IP or a relay
-        // address, so holding one of each is the next-stack spelling of the
-        // stable stack's `Mixed`.
-        let paths = connection.paths();
-        let direct = paths.iter().any(|path| path.is_ip());
-        let relay = paths.iter().any(|path| path.is_relay());
-
-        Some(match (direct, relay) {
-            (true, true) => Connectivity::Mixed,
-            (true, false) => Connectivity::Direct,
-            (false, true) => Connectivity::Relay,
-            // Nothing to classify. Fall back to the stable stack rather than
-            // answering `Unknown`, which callers render as a disconnected
-            // peer — the very thing this lookup exists to avoid.
-            (false, false) => return None,
-        })
+        IrohPeerInfo {
+            node_id: node_id.to_string(),
+            connectivity: connectivity_from_next_paths(direct_addr.is_some(), relay_url.is_some())
+                .unwrap_or(Connectivity::Unknown),
+            direct_addr,
+            known_direct_addrs: known_direct_addrs.into_iter().collect(),
+            relay_url,
+        }
     }
 
     fn iroh_peer_info_from_conn_type(
@@ -719,6 +796,71 @@ fn quic_transport_config_next() -> iroh_next::endpoint::QuicTransportConfig {
         ))
         .keep_alive_interval(IROH_KEEP_ALIVE_INTERVAL)
         .build()
+}
+
+/// Relay mode selecting the Fedimint-operated Iroh 1.0 relays.
+///
+/// `RelayMode::Default` would pick n0's public relays instead, so every
+/// `iroh_next` endpoint that has no operator-configured relay list uses this.
+/// Only the home-relay selection is constrained: iroh still dials peers via
+/// whatever relay URL their address record advertises, including relays absent
+/// from this map.
+pub fn default_iroh_v1_relay_mode() -> iroh_next::RelayMode {
+    iroh_next::RelayMode::Custom(
+        DEFAULT_IROH_V1_RELAYS
+            .into_iter()
+            .map(|url| {
+                iroh_next::RelayUrl::from_str(url).expect("default Iroh 1.0 relay URL is valid")
+            })
+            .collect(),
+    )
+}
+
+/// Wait until `done` holds, re-checking it on every update, and give up when
+/// `timeout` passes or the updates end. Returns whether `done` held.
+async fn wait_until<S: futures::Stream>(
+    mut done: impl FnMut() -> bool,
+    updates: S,
+    timeout: Duration,
+) -> bool {
+    if done() {
+        return true;
+    }
+
+    if timeout == Duration::ZERO {
+        return false;
+    }
+
+    let timeout = fedimint_core::runtime::sleep(timeout);
+    tokio::pin!(timeout);
+    tokio::pin!(updates);
+
+    loop {
+        tokio::select! {
+            () = &mut timeout => return done(),
+            update = updates.next() => {
+                if done() {
+                    return true;
+                }
+
+                if update.is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// Classify a next-stack connection by its open paths. A path carries data
+/// over either an IP or a relay address, so holding one of each is the
+/// next-stack spelling of the stable stack's `Mixed`.
+fn connectivity_from_next_paths(direct: bool, relay: bool) -> Option<Connectivity> {
+    match (direct, relay) {
+        (true, true) => Some(Connectivity::Mixed),
+        (true, false) => Some(Connectivity::Direct),
+        (false, true) => Some(Connectivity::Relay),
+        (false, false) => None,
+    }
 }
 
 fn connectivity_from_iroh_conn_type(conn_type: &iroh::endpoint::ConnectionType) -> Connectivity {

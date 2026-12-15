@@ -7,6 +7,8 @@
 #![allow(clippy::large_futures)]
 
 mod metrics;
+#[cfg(test)]
+mod secret_input_tests;
 
 use std::convert::Infallible;
 use std::env;
@@ -61,12 +63,7 @@ use fedimintd_envs::{
     FM_P2P_URL_ENV, FM_PASSWORD_API_ENV, FM_PASSWORD_UI_ENV, FM_SESSION_TIMEOUT_SECS_ENV,
 };
 use futures::FutureExt as _;
-#[cfg(all(
-    not(feature = "jemalloc"),
-    not(any(target_env = "msvc", target_os = "ios", target_os = "android"))
-))]
-use tracing::warn;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::metrics::APP_START_TS;
 
@@ -92,7 +89,7 @@ pub const SESSION_BOUNDARY_EXIT_CODE: i32 = 3;
     group(
         ArgGroup::new("bitcoind_password_auth")
            .args(["bitcoind_password", "bitcoind_url_password_file"])
-           .multiple(false)
+           .multiple(true)
     ),
     group(
         ArgGroup::new("bitcoind_auth")
@@ -116,15 +113,26 @@ struct ServerOpts {
     /// back to reading password.private from data-dir, and if neither is
     /// present the UI is served without a login form. Only safe when
     /// bind-ui stays on a trusted interface (the default 127.0.0.1).
-    #[arg(long, env = FM_PASSWORD_UI_ENV)]
+    /// Prefer --password-ui-file to keep the password out of process arguments.
+    #[arg(long, env = FM_PASSWORD_UI_ENV, hide_env_values = true)]
     password_ui: Option<String>,
+
+    /// Read the UI password from a UTF-8 file (not stdin).
+    #[arg(long)]
+    password_ui_file: Option<PathBuf>,
 
     /// Password gating admin RPCs on the public API (WebSocket on bind-api
     /// and iroh). Optional and never falls back to disk: when unset, admin
     /// RPCs return 401 unconditionally, since the public API is always
     /// network-reachable and must be enabled explicitly.
-    #[arg(long, env = FM_PASSWORD_API_ENV)]
+    /// Prefer --password-api-file to keep the password out of process
+    /// arguments.
+    #[arg(long, env = FM_PASSWORD_API_ENV, hide_env_values = true)]
     password_api: Option<String>,
+
+    /// Read the API password from a UTF-8 file (not stdin).
+    #[arg(long)]
+    password_api_file: Option<PathBuf>,
 
     /// The bitcoin network of the federation
     #[arg(long, env = FM_BITCOIN_NETWORK_ENV, default_value = "regtest")]
@@ -134,8 +142,8 @@ struct ServerOpts {
     #[arg(long, env = FM_BITCOIND_USERNAME_ENV)]
     bitcoind_username: Option<String>,
 
-    /// The password to use when connecting to bitcoind
-    #[arg(long, env = FM_BITCOIND_PASSWORD_ENV)]
+    /// The bitcoind password. Prefer --bitcoind-password-file.
+    #[arg(long, env = FM_BITCOIND_PASSWORD_ENV, hide_env_values = true)]
     bitcoind_password: Option<String>,
 
     /// Bitcoind RPC URL, e.g. <http://127.0.0.1:8332>
@@ -155,7 +163,7 @@ struct ServerOpts {
     /// e.g. SOPS, age, etc.
     ///
     /// Note this is not meant to handle bitcoind's cookie file.
-    #[arg(long, env = FM_BITCOIND_URL_PASSWORD_FILE_ENV)]
+    #[arg(long, visible_alias = "bitcoind-password-file", env = FM_BITCOIND_URL_PASSWORD_FILE_ENV)]
     bitcoind_url_password_file: Option<PathBuf>,
 
     /// Trusted Esplora HTTP base URL, e.g. <https://mempool.space/api>
@@ -222,7 +230,13 @@ struct ServerOpts {
     #[arg(long, env = FM_IROH_DNS_ENV, requires = "enable_iroh")]
     iroh_dns: Option<SafeUrl>,
 
-    /// Optional URLs of the Iroh relays to use for registering
+    /// Optional URLs of the Iroh relays the configured client API identity
+    /// registers on. They must serve the Iroh 1.x relay protocol; the default
+    /// relays are used when none are set. The transitional API listener always
+    /// uses the default relays.
+    ///
+    /// These API relay URLs are public. Do not include credentials, tokens, or
+    /// other secrets in any part of a URL.
     #[arg(long, env = FM_IROH_RELAY_ENV, requires = "enable_iroh", value_delimiter = ',')]
     iroh_relays: Vec<SafeUrl>,
 
@@ -237,12 +251,15 @@ struct ServerOpts {
     /// Exit the process if a consensus session is not completed within this
     /// many seconds, relying on the process supervisor to restart fedimintd.
     /// Restarting guardians has been observed to resolve stuck sessions.
+    /// An idle federation completes a session in about half an hour, so do
+    /// not set this below an hour.
     #[arg(long, env = FM_SESSION_TIMEOUT_SECS_ENV, default_value = "3600")]
     session_timeout_secs: u64,
 
-    /// Drop a p2p connection to a peer once it exceeds this age in seconds,
-    /// relying on the reconnection logic to re-establish it. Unset by
-    /// default, in which case connections are never dropped due to their age.
+    /// Request P2P connection retirement after this many seconds. The manager
+    /// checks the limit between sends, so it is not a timeout for stalled I/O.
+    /// Individual sends have a separate timeout. Unset by default, which
+    /// disables age-based retirement. See `SPEC-guardian-p2p-delivery`.
     #[arg(long, env = FM_P2P_MAX_CONNECTION_AGE_SECS_ENV)]
     p2p_max_connection_age_secs: Option<u64>,
 
@@ -272,8 +289,13 @@ struct ServerOpts {
     /// that the user might want to set via UI at runtime, etc.
     /// In the future, managing secrets might be possible via Admin UI
     /// and defaults will be provided via `FM_DEFAULT_API_SECRETS`.
-    #[arg(long, env = FM_FORCE_API_SECRETS_ENV, default_value = "")]
-    force_api_secrets: ApiSecrets,
+    /// Prefer --force-api-secrets-file to keep credentials out of arguments.
+    #[arg(long, env = FM_FORCE_API_SECRETS_ENV, hide_env_values = true)]
+    force_api_secrets: Option<String>,
+
+    /// Read comma-separated API secrets from a UTF-8 file (not stdin).
+    #[arg(long)]
+    force_api_secrets_file: Option<PathBuf>,
 
     /// Maximum number of concurrent Iroh API connections
     #[arg(long = "iroh-api-max-connections", env = FM_IROH_API_MAX_CONNECTIONS_ENV, default_value = "1000")]
@@ -283,47 +305,116 @@ struct ServerOpts {
     #[arg(long = "iroh-api-max-requests-per-connection", env = FM_IROH_API_MAX_REQUESTS_PER_CONNECTION_ENV, default_value = "50")]
     iroh_api_max_requests_per_connection: usize,
 
-    /// Enable the transitional Iroh 1.0 API endpoint alongside Iroh 0.35.
-    ///
-    /// For a federation configured with the legacy Iroh API, this is a runtime
-    /// setting independent of the DKG-only `--enable-iroh` option. It is
-    /// enabled by default. Once the endpoint is advertised, it must remain
-    /// enabled.
+    /// Bind address for the transitional Iroh API endpoint, which keeps
+    /// serving the separate Iroh API identity that earlier releases advertised
+    /// to clients until a later release removes it. Defaults to the API bind
+    /// port plus 10.
+    #[arg(long, env = FM_BIND_API_NEXT_ENV)]
+    bind_api_next: Option<SocketAddr>,
+
+    /// Deprecated and ignored: the transitional Iroh API listener always runs.
+    /// Still accepted so that existing configurations keep starting.
     #[arg(
         long,
         env = FM_IROH_NEXT_ENABLE_ENV,
-        default_value_t = true,
+        hide = true,
         action = clap::ArgAction::Set,
         num_args = 0..=1,
         default_missing_value = "true",
     )]
-    enable_iroh_next: bool,
-
-    /// Bind address for the transitional Iroh 1.0 API endpoint
-    #[arg(long, env = FM_BIND_API_NEXT_ENV)]
-    bind_api_next: Option<SocketAddr>,
+    enable_iroh_next: Option<bool>,
 }
 
 impl ServerOpts {
-    pub async fn get_bitcoind_url_and_password(&self) -> anyhow::Result<(SafeUrl, String)> {
+    /// Resolve every explicit secret before opening databases or listeners.
+    fn resolve_secrets(&mut self) -> anyhow::Result<ApiSecrets> {
+        for (direct, file) in [
+            (&self.password_ui, &self.password_ui_file),
+            (&self.password_api, &self.password_api_file),
+            (&self.bitcoind_password, &self.bitcoind_url_password_file),
+            (&self.force_api_secrets, &self.force_api_secrets_file),
+        ] {
+            anyhow::ensure!(
+                direct.is_none() || file.is_none(),
+                "secret argument/environment value conflicts with secret file"
+            );
+            anyhow::ensure!(
+                file.as_deref() != Some(std::path::Path::new("-")),
+                "daemon secret files cannot use stdin"
+            );
+        }
+        for (direct, file, non_empty_flag) in [
+            (
+                &mut self.password_ui,
+                &self.password_ui_file,
+                Some("--password-ui-file"),
+            ),
+            (
+                &mut self.password_api,
+                &self.password_api_file,
+                Some("--password-api-file"),
+            ),
+            (
+                &mut self.bitcoind_password,
+                &self.bitcoind_url_password_file,
+                None,
+            ),
+            (
+                &mut self.force_api_secrets,
+                &self.force_api_secrets_file,
+                Some("--force-api-secrets-file"),
+            ),
+        ] {
+            if let Some(path) = file {
+                let value = fedimint_core::util::read_secret_file(path, 1024 * 1024)?;
+                if let Some(flag) = non_empty_flag {
+                    anyhow::ensure!(!value.is_empty(), "{flag} must not be empty");
+                }
+                *direct = Some(value);
+            }
+        }
+        // Preserve the existing bitcoind password-file whitespace handling.
+        if self.bitcoind_url_password_file.is_some() {
+            self.bitcoind_password = self
+                .bitcoind_password
+                .take()
+                .map(|value| value.trim().to_owned());
+        }
+        self.force_api_secrets
+            .as_deref()
+            .unwrap_or_default()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid API secrets"))
+    }
+
+    /// Resolve the legacy fallback after explicit secret inputs have been
+    /// resolved.
+    fn resolve_ui_auth(&mut self) -> anyhow::Result<Option<ApiAuth>> {
+        if let Some(password) = self.password_ui.take() {
+            return Ok(Some(ApiAuth::new(password)));
+        }
+
+        let Ok(password) = std::fs::read_to_string(self.data_dir.join(PLAINTEXT_PASSWORD)) else {
+            return Ok(None);
+        };
+        let password = password.trim();
+        anyhow::ensure!(
+            !password.is_empty(),
+            "Guardian UI password file {PLAINTEXT_PASSWORD} must not be empty or whitespace-only"
+        );
+        Ok(Some(ApiAuth::new(password.to_owned())))
+    }
+
+    pub fn get_bitcoind_url_and_password(&self) -> anyhow::Result<(SafeUrl, String)> {
         let url = self
             .bitcoind_url
             .clone()
             .ok_or_else(|| anyhow::anyhow!("No bitcoind url set"))?;
-        if let Some(password_file) = self.bitcoind_url_password_file.as_ref() {
-            let password = tokio::fs::read_to_string(password_file)
-                .await
-                .context("Failed to read the password")?
-                .trim()
-                .to_owned();
-            Ok((url, password))
-        } else {
-            let password = self
-                .bitcoind_password
-                .clone()
-                .expect("FM_BITCOIND_URL is set but FM_BITCOIND_PASSWORD is not");
-            Ok((url, password))
-        }
+        let password = self
+            .bitcoind_password
+            .clone()
+            .expect("FM_BITCOIND_URL is set but FM_BITCOIND_PASSWORD is not");
+        Ok((url, password))
     }
 }
 
@@ -365,7 +456,7 @@ pub async fn run(
         .with_label_values(&[fedimint_version, code_version_hash])
         .set(fedimint_core::time::duration_since_epoch().as_secs() as i64);
 
-    let server_opts = {
+    let mut server_opts = {
         // Collect env vars from all registered modules and append them to the
         // long-help text so operators can discover them via `fedimintd --help`.
         let mut module_env_help = String::from("\nModule environment variables:\n");
@@ -380,6 +471,11 @@ pub async fn run(
         ServerOpts::from_arg_matches(&matches)
             .expect("clap arg matches must be valid after parsing")
     };
+    let force_api_secrets = server_opts.resolve_secrets()?;
+
+    // Without an explicit UI password, use the legacy on-disk password if
+    // available. With neither, the UI is passwordless.
+    let auth_ui = server_opts.resolve_ui_auth()?;
 
     let mut tracing_builder = TracingSetup::default();
 
@@ -388,6 +484,12 @@ pub async fn run(
         .with_jaeger(server_opts.with_jaeger);
 
     tracing_builder.init().map_err(anyhow::Error::from).unwrap();
+
+    // Must run before anything that may open a TLS connection (e.g. the
+    // hybrid bitcoind/Esplora backend checks chain IDs over HTTPS during
+    // construction). Without a process-level provider rustls panics, since
+    // both `ring` and `aws-lc-rs` are present in the dependency graph.
+    install_crypto_provider().await;
 
     info!("Starting fedimintd (version: {fedimint_version} version_hash: {code_version_hash})");
 
@@ -427,12 +529,23 @@ pub async fn run(
         fedimint_metrics::spawn_api_server(*bind_metrics, root_task_group.clone()).await?;
     }
 
-    let enable_iroh = server_opts.enable_iroh.unwrap_or(!is_running_in_test_env());
-    let iroh_next_api_settings = if server_opts.enable_iroh_next {
-        Some(IrohNextApiSettings::new(server_opts.bind_api_next))
-    } else {
-        None
-    };
+    let enable_iroh = server_opts
+        .enable_iroh
+        .unwrap_or(!is_running_in_test_env!());
+    // Clients that stored the identity, including ones that stayed offline
+    // through the migration, can only reach us and learn that it is no longer
+    // advertised through this listener, so it always runs for a federation
+    // configured with the Iroh API.
+    let iroh_next_api_settings = IrohNextApiSettings::new(server_opts.bind_api_next);
+
+    if let Some(enable_iroh_next) = server_opts.enable_iroh_next {
+        warn!(
+            target: LOG_SERVER,
+            enable_iroh_next,
+            "Ignoring the deprecated --enable-iroh-next / FM_IROH_NEXT_ENABLE setting: the \
+             transitional Iroh API listener always runs. Remove the setting."
+        );
+    }
 
     let settings = ConfigGenSettings {
         p2p_bind: server_opts.bind_p2p,
@@ -468,7 +581,6 @@ pub async fn run(
                 .expect("FM_BITCOIND_URL is set but FM_BITCOIND_USERNAME is not");
             let (bitcoind_url, bitcoind_password) = server_opts
                 .get_bitcoind_url_and_password()
-                .await
                 .expect("Failed to get bitcoind url");
             BitcoindClient::new(bitcoind_username, bitcoind_password, &bitcoind_url)
                 .unwrap()
@@ -482,7 +594,6 @@ pub async fn run(
                 .expect("FM_BITCOIND_URL is set but FM_BITCOIND_USERNAME is not");
             let (bitcoind_url, bitcoind_password) = server_opts
                 .get_bitcoind_url_and_password()
-                .await
                 .expect("Failed to get bitcoind url");
             BitcoindClientWithFallback::new(
                 bitcoind_username,
@@ -501,19 +612,8 @@ pub async fn run(
 
     root_task_group.install_kill_handler();
 
-    install_crypto_provider().await;
-
-    // The UI password falls back to the legacy password.private file on disk
-    // if its env var is not set, since the UI defaults to a loopback bind.
-    // The API password never falls back: the public admin API is always
-    // network-reachable, so it must be enabled explicitly via its env var or
-    // else admin RPCs return 401. Absence of a password for a given plane opts
-    // that plane into passwordless mode (UI) or disabled admin RPCs (API).
-    let password_file = std::fs::read_to_string(server_opts.data_dir.join(PLAINTEXT_PASSWORD))
-        .ok()
-        .map(|s| s.trim().to_owned());
-
-    let auth_ui = server_opts.password_ui.or(password_file).map(ApiAuth::new);
+    // Public admin RPCs require an explicit password and never fall back to
+    // disk. Without one they return 401.
     let auth_api = server_opts.password_api.map(ApiAuth::new);
 
     let task_group = root_task_group.clone();
@@ -525,7 +625,7 @@ pub async fn run(
             server_opts.data_dir,
             auth_ui,
             auth_api,
-            server_opts.force_api_secrets,
+            force_api_secrets,
             settings,
             db,
             code_version_str,

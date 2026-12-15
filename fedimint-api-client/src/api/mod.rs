@@ -595,7 +595,9 @@ pub trait IGlobalFederationApi: IRawFederationApi {
     async fn shutdown(&self, session: Option<u64>, auth: ApiAuth) -> FederationResult<()>;
 
     /// Ask the guardian to shut down once the session it is running
-    /// completes, without starting another one.
+    /// completes, without starting another one. While the federation is idle
+    /// a session takes up to about half an hour, so the shutdown may take as
+    /// long.
     async fn shutdown_after_current_session(&self, auth: ApiAuth) -> FederationResult<()>;
 
     /// Returns the fedimintd version a peer is running
@@ -603,6 +605,14 @@ pub trait IGlobalFederationApi: IRawFederationApi {
 
     /// Returns one guardian's view of the other guardians' availability
     async fn peer_availability(&self, peer_id: PeerId) -> ServerResult<PeerAvailability>;
+
+    /// Reset one peer's observations on the admin guardian. Every call clears
+    /// them again.
+    async fn reset_peer_availability(
+        &self,
+        request: fedimint_core::peer_availability::ResetPeerAvailabilityRequest,
+        auth: ApiAuth,
+    ) -> FederationResult<()>;
 
     /// Fetch the backup statistics from the federation (admin endpoint)
     async fn backup_statistics(&self, auth: ApiAuth) -> FederationResult<BackupStatistics>;

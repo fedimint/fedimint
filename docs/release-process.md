@@ -42,6 +42,11 @@
     - `.github/workflows/ci-backwards-compatibility.yml`
     - `.github/workflows/upgrade-tests.yml`
     - `justfile.fedimint.just`
+  - Bump the community StartOS packages to the new release
+    - Wait until CI has published the `fedimint/fedimintd:<tag>` and `fedimint/gatewayd:<tag>` images to Docker Hub, the packages build on top of them
+    - Open a PR against each repo, following its `UPDATING.md`
+      - [Start9-Community/fedimint-guardian-startos](https://github.com/Start9-Community/fedimint-guardian-startos)
+      - [Start9-Community/fedimint-gateway-startos](https://github.com/Start9-Community/fedimint-gateway-startos)
 - When a tag is pushed, the GH workflow will automatically publish a new release with this tag
 
 ### Back-Compat and Upgrade Tests

@@ -256,6 +256,7 @@ impl ServerModuleInit for LightningInit {
 
         Ok(Lightning {
             cfg: args.cfg().to_typed()?,
+            our_peer_id: args.our_peer_id(),
             db: args.db().clone(),
             server_bitcoin_rpc_monitor: args.server_bitcoin_rpc_monitor(),
         })
@@ -408,6 +409,7 @@ fn dealer_sk(polynomial: &[Scalar], peer: PeerId) -> SecretKeyShare {
 #[derive(Debug)]
 pub struct Lightning {
     cfg: LightningConfig,
+    our_peer_id: PeerId,
     db: Database,
     server_bitcoin_rpc_monitor: ServerBitcoinRpcMonitor,
 }
@@ -419,15 +421,24 @@ impl ServerModule for Lightning {
 
     async fn consensus_proposal(
         &self,
-        _dbtx: &mut DatabaseTransaction<'_>,
+        dbtx: &mut DatabaseTransaction<'_>,
     ) -> Vec<LightningConsensusItem> {
+        // We only propose a vote that our peers accept, mirroring the checks in
+        // process_consensus_item. Proposing a redundant vote every second would
+        // keep the atomic broadcast creating units on an idle federation.
+        let mut items = Vec::new();
+
         // We reduce the time granularity to deduplicate votes more often and not save
         // one consensus item every second.
-        let mut items = vec![LightningConsensusItem::UnixTimeVote(
-            60 * (duration_since_epoch().as_secs() / 60),
-        )];
+        let unix_time = 60 * (duration_since_epoch().as_secs() / 60);
 
-        if let Ok(block_count) = self.get_block_count() {
+        if unix_time > self.our_unix_time_vote(dbtx).await {
+            items.push(LightningConsensusItem::UnixTimeVote(unix_time));
+        }
+
+        if let Ok(block_count) = self.get_block_count()
+            && block_count > self.our_block_count_vote(dbtx).await
+        {
             trace!(target: LOG_MODULE_LNV2, ?block_count, "Proposing block count");
             items.push(LightningConsensusItem::BlockCountVote(block_count));
         }
@@ -773,6 +784,18 @@ impl Lightning {
             .context("Block count not available yet")
     }
 
+    async fn our_block_count_vote(&self, dbtx: &mut DatabaseTransaction<'_>) -> u64 {
+        dbtx.get_value(&BlockCountVoteKey(self.our_peer_id))
+            .await
+            .unwrap_or(0)
+    }
+
+    async fn our_unix_time_vote(&self, dbtx: &mut DatabaseTransaction<'_>) -> u64 {
+        dbtx.get_value(&UnixTimeVoteKey(self.our_peer_id))
+            .await
+            .unwrap_or(0)
+    }
+
     async fn consensus_block_count(&self, dbtx: &mut DatabaseTransaction<'_>) -> u64 {
         let num_peers = self.cfg.consensus.tpe_pks.to_num_peers();
 
@@ -826,12 +849,12 @@ impl Lightning {
         expiration: u64,
     ) -> Option<OutPoint> {
         loop {
-            timeout(
+            // A timeout just wakes the loop to recheck the contract and its expiration.
+            let _ = timeout(
                 Duration::from_secs(10),
                 db.wait_key_exists(&IncomingContractOutpointKey(contract_id)),
             )
-            .await
-            .ok();
+            .await;
 
             // to avoid race conditions we have to check for the contract and
             // its expiration in the same database transaction
@@ -857,12 +880,12 @@ impl Lightning {
         expiration: u64,
     ) -> Option<[u8; 32]> {
         loop {
-            timeout(
+            // A timeout just wakes the loop to recheck the preimage and expiration.
+            let _ = timeout(
                 Duration::from_secs(10),
                 db.wait_key_exists(&PreimageKey(outpoint)),
             )
-            .await
-            .ok();
+            .await;
 
             // to avoid race conditions we have to check for the preimage and
             // the contracts expiration in the same database transaction

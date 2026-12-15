@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bitcoin_hashes::Hash;
 use fedimint_client_module::error::TransactionSubmitError;
-use fedimint_core::core::OperationId;
+use fedimint_core::core::{Account, OperationId};
 use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::encoding::{Decodable, Encodable};
@@ -99,28 +99,24 @@ fn previous_input_states_decode_unchanged() {
 #[test]
 fn mixed_bundle_recovers_live_notes_without_retrying_spent_notes() {
     let original = input(vec![note(1), note(2)]);
-    let (parent, children) = original.refund_result(range(), RefundOutcome::Rejected);
+    let (parent, children) = original.refund_result(RefundOutcome::Rejected);
     assert_eq!(parent.state, InputSMState::RefundingPerNote);
     assert_eq!(children.len(), 2);
 
     // Model the federation rejecting the already-spent singleton and accepting
     // the live singleton. Neither result can construct another refund.
-    let (spent, retries) = children[0]
-        .clone()
-        .refund_result(range(), RefundOutcome::Rejected);
+    let (spent, retries) = children[0].clone().refund_result(RefundOutcome::Rejected);
     assert_eq!(spent.state, InputSMState::RefundRejected);
     assert!(retries.is_empty());
     assert_eq!(spent.common.spendable_notes, vec![note(1)]);
-    let (live, retries) = children[1]
-        .clone()
-        .refund_result(range(), RefundOutcome::Refunded);
+    let (live, retries) = children[1].clone().refund_result(RefundOutcome::Refunded);
     assert_eq!(live.state, InputSMState::Refunded);
     assert!(retries.is_empty());
 }
 
 #[test]
 fn invalid_singleton_is_not_resubmitted() {
-    let (state, retries) = input(vec![note(1)]).refund_result(range(), RefundOutcome::Rejected);
+    let (state, retries) = input(vec![note(1)]).refund_result(RefundOutcome::Rejected);
     assert_eq!(state.state, InputSMState::RefundRejected);
     assert!(retries.is_empty());
     assert_eq!(state.common.spendable_notes, vec![note(1)]);
@@ -129,11 +125,11 @@ fn invalid_singleton_is_not_resubmitted() {
 #[test]
 fn duplicate_notes_spawn_one_child_and_refund_attempts_are_bounded() {
     let (parent, children) =
-        input(vec![note(1), note(1), note(2)]).refund_result(range(), RefundOutcome::Rejected);
+        input(vec![note(1), note(1), note(2)]).refund_result(RefundOutcome::Rejected);
     assert_eq!(parent.state, InputSMState::RefundingPerNote);
     assert_eq!(children.len(), 2);
     for child in children {
-        let (_, retries) = child.refund_result(range(), RefundOutcome::Rejected);
+        let (_, retries) = child.refund_result(RefundOutcome::Rejected);
         assert!(retries.is_empty());
     }
 }
@@ -141,7 +137,7 @@ fn duplicate_notes_spawn_one_child_and_refund_attempts_are_bounded() {
 #[tokio::test]
 async fn accepted_refund_waits_for_output_storage() {
     let (send, receive) = tokio::sync::oneshot::channel::<()>();
-    let outcome = await_refund_outcome(async { Ok(()) }, async {
+    let outcome = await_refund_outcome(range(), async { Ok(()) }, async {
         receive.await.unwrap();
         Ok(())
     });
@@ -154,7 +150,7 @@ async fn accepted_refund_waits_for_output_storage() {
 #[tokio::test]
 async fn rejected_refund_does_not_wait_for_nonexistent_outputs() {
     assert_eq!(
-        await_refund_outcome(async { Err("spent".to_owned()) }, async {
+        await_refund_outcome(range(), async { Err("spent".to_owned()) }, async {
             panic!("Rejected transaction has no outputs")
         },)
         .await,
@@ -164,19 +160,28 @@ async fn rejected_refund_does_not_wait_for_nonexistent_outputs() {
 
 #[tokio::test]
 async fn failed_issuance_never_retries_consumed_inputs() {
-    let outcome = await_refund_outcome(async { Ok(()) }, async {
+    let outcome = await_refund_outcome(range(), async { Ok(()) }, async {
         Err(TransactionSubmitError::TransactionTooLarge { size: 2, max: 1 })
     })
     .await;
-    let (state, retries) = input(vec![note(1), note(2)]).refund_result(range(), outcome);
+    let (state, retries) = input(vec![note(1), note(2)]).refund_result(outcome);
     assert_eq!(state.state, InputSMState::RefundOutputFailed(range()));
+    assert!(retries.is_empty());
+}
+
+#[tokio::test]
+async fn accepted_legacy_refund_without_outputs_is_not_reported_as_refunded() {
+    let empty_range = OutPointRange::new(range().txid(), IdxRange::from(0..0));
+    let outcome = await_refund_outcome(empty_range, async { Ok(()) }, async { Ok(()) }).await;
+    let (state, retries) = input(vec![note(1)]).refund_result(outcome);
+    assert_eq!(state.state, InputSMState::RefundOutputFailed(empty_range));
     assert!(retries.is_empty());
 }
 
 #[tokio::test]
 async fn construction_failure_rolls_back_and_restart_reuses_submission() {
     let db = Database::new(MemDatabase::new(), ModuleDecoderRegistry::default());
-    let funding_note = SpendableNoteKey(note(1).into());
+    let funding_note = SpendableNoteKey(Account::Primary, note(1).into());
     let key = RefundAttemptKey(OperationId([42; 32]));
     let mut dbtx = db.begin_transaction().await;
     dbtx.insert_new_entry(&funding_note, &()).await;

@@ -172,3 +172,47 @@ async fn set_mnemonic_parse_failure_is_forwarded_unchanged() {
 
     assert_error_response(&responses, &cause.fmt_compact().to_string());
 }
+
+#[tokio::test]
+async fn invalid_client_names_return_errors() {
+    let state = new_state().await;
+    let collector = ResponseCollector::default();
+    let requests = [
+        RpcRequestKind::GenerateMnemonic,
+        RpcRequestKind::OpenClient {
+            client_name: "wallet1".to_owned(),
+        },
+        RpcRequestKind::JoinFederation {
+            invite_code: "unused".to_owned(),
+            force_recover: false,
+            client_name: "é".repeat(36),
+        },
+    ];
+    for (id, kind) in requests.into_iter().enumerate() {
+        let HandledRpc { task } = state.clone().handle_rpc(
+            RpcRequest {
+                request_id: id as u64,
+                kind,
+            },
+            collector.clone(),
+        );
+        if let Some(task) = task {
+            task.await;
+        }
+    }
+    let responses = collector.0.lock().expect("not poisoned");
+    for id in [1, 2] {
+        let response = responses
+            .iter()
+            .map(|r| serde_json::to_value(r).expect("serializes"))
+            .find(|r| r["request_id"] == id)
+            .expect("request answers");
+        assert_eq!(
+            response,
+            serde_json::json!({
+                "request_id": id, "type": "error",
+                "error": "Client name must be 36 bytes long (a hyphenated UUID)",
+            })
+        );
+    }
+}

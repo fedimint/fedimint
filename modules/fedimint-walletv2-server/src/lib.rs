@@ -14,6 +14,8 @@ pub mod db;
 pub mod envs;
 mod metrics;
 mod pending;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +62,7 @@ use fedimint_core::{
     InPoint, NumPeersExt, OutPoint, PeerId, apply, async_trait_maybe_send, push_db_pair_items, util,
 };
 use fedimint_logging::LOG_MODULE_WALLETV2;
+use fedimint_server_core::api::validate_page_range;
 use fedimint_server_core::bitcoin_rpc::ServerBitcoinRpcMonitor;
 use fedimint_server_core::config::{PeerHandleOps, PeerHandleOpsExt};
 use fedimint_server_core::migration::ServerModuleDbMigrationFn;
@@ -72,8 +75,9 @@ use fedimint_walletv2_common::config::{
 };
 use fedimint_walletv2_common::endpoint_constants::{
     CONSENSUS_BLOCK_COUNT_ENDPOINT, CONSENSUS_FEERATE_ENDPOINT, FEDERATION_WALLET_ENDPOINT,
-    OUTPUT_INFO_SLICE_ENDPOINT, PENDING_OUTPUTS_ENDPOINT, PENDING_TRANSACTION_CHAIN_ENDPOINT,
-    RECEIVE_FEE_ENDPOINT, SEND_FEE_ENDPOINT, TRANSACTION_CHAIN_ENDPOINT, TRANSACTION_ID_ENDPOINT,
+    OUTPUT_INFO_SLICE_ENDPOINT, OUTPUT_INFO_SLICE_SIZE, PENDING_OUTPUTS_ENDPOINT,
+    PENDING_TRANSACTION_CHAIN_ENDPOINT, RECEIVE_FEE_ENDPOINT, SEND_FEE_ENDPOINT,
+    TRANSACTION_CHAIN_ENDPOINT, TRANSACTION_ID_ENDPOINT,
 };
 /// Re-exported for existing callers; the constants live in the common crate so
 /// that the client can render peg-in confirmation progress against them.
@@ -112,6 +116,20 @@ const TEST_MAX_BLOCK_COUNT_INCREMENT: u64 = 100;
 /// Minimum fee rate vote of 1 sat/vB to ensure we never propose a fee rate
 /// below what Bitcoin Core will relay.
 const MIN_FEERATE_VOTE_SATS_PER_KVB: u64 = 1000;
+
+/// The fee rate item to propose given the vote our peers recorded for us, if
+/// any, and our current vote, where `None` retracts it. We only propose a vote
+/// that `process_consensus_item` accepts, i.e. one that differs from the
+/// recorded one, since proposing a redundant vote every second would keep the
+/// atomic broadcast creating units on an idle federation.
+// The recorded vote is itself optional, since a retraction is recorded too.
+#[allow(clippy::option_option)]
+fn feerate_proposal(
+    recorded_vote: Option<Option<u64>>,
+    vote: Option<u64>,
+) -> Option<WalletConsensusItem> {
+    (recorded_vote != Some(vote)).then_some(WalletConsensusItem::Feerate(vote))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Encodable, Decodable)]
 pub struct FederationTx {
@@ -315,6 +333,7 @@ impl ServerModuleInit for WalletInit {
 
         Ok(Wallet::new(
             args.cfg().to_typed()?,
+            args.our_peer_id(),
             args.db(),
             args.task_group(),
             args.server_bitcoin_rpc_monitor(),
@@ -457,7 +476,7 @@ impl ServerModule for Wallet {
 
             let consensus_block_count = self.consensus_block_count(dbtx).await;
 
-            let max_block_count_increment = if is_running_in_test_env() {
+            let max_block_count_increment = if is_running_in_test_env!() {
                 TEST_MAX_BLOCK_COUNT_INCREMENT
             } else {
                 MAX_BLOCK_COUNT_INCREMENT
@@ -470,7 +489,12 @@ impl ServerModule for Wallet {
 
             WALLET_BLOCK_COUNT.set(i64::try_from(block_count_vote).unwrap_or(i64::MAX));
 
-            items.push(WalletConsensusItem::BlockCount(block_count_vote));
+            // We only propose a vote that our peers accept, mirroring the checks in
+            // process_consensus_item. Proposing a redundant vote every second would
+            // keep the atomic broadcast creating units on an idle federation.
+            if block_count_vote > self.our_block_count_vote(dbtx).await {
+                items.push(WalletConsensusItem::BlockCount(block_count_vote));
+            }
 
             // `None` retracts our vote while the backend cannot estimate
             // fees yet, e.g. while it is still syncing.
@@ -478,10 +502,13 @@ impl ServerModule for Wallet {
                 .fee_rate
                 .map(|fee_rate| fee_rate.sats_per_kvb.max(MIN_FEERATE_VOTE_SATS_PER_KVB));
 
-            items.push(WalletConsensusItem::Feerate(feerate_vote));
+            items.extend(feerate_proposal(
+                self.our_feerate_vote(dbtx).await,
+                feerate_vote,
+            ));
         } else {
             // Bitcoin backend not connected, retract fee rate vote
-            items.push(WalletConsensusItem::Feerate(None));
+            items.extend(feerate_proposal(self.our_feerate_vote(dbtx).await, None));
         }
 
         items
@@ -891,6 +918,7 @@ impl ServerModule for Wallet {
                 OUTPUT_INFO_SLICE_ENDPOINT,
                 ApiVersion::new(0, 0),
                 async |module: &Wallet, context, params: (u64, u64)| -> Vec<OutputInfo> {
+                    validate_page_range(params, OUTPUT_INFO_SLICE_SIZE)?;
                     let db = context.db();
                     let mut dbtx = db.begin_transaction_nc().await;
                     Ok(module.get_outputs(&mut dbtx, params.0, params.1).await)
@@ -936,6 +964,7 @@ impl ServerModule for Wallet {
 #[derive(Debug)]
 pub struct Wallet {
     cfg: WalletConfig,
+    our_peer_id: PeerId,
     db: Database,
     btc_rpc: ServerBitcoinRpcMonitor,
     /// Local, non-consensus view of the receive outputs this guardian can see
@@ -954,6 +983,7 @@ pub struct Wallet {
 impl Wallet {
     fn new(
         cfg: WalletConfig,
+        our_peer_id: PeerId,
         db: &Database,
         task_group: &TaskGroup,
         btc_rpc: ServerBitcoinRpcMonitor,
@@ -971,6 +1001,7 @@ impl Wallet {
 
         Wallet {
             cfg,
+            our_peer_id,
             btc_rpc,
             db: db.clone(),
             pending_outputs,
@@ -1006,6 +1037,16 @@ impl Wallet {
                 sleep(common::sleep_duration()).await;
             }
         });
+    }
+
+    async fn our_block_count_vote(&self, dbtx: &mut DatabaseTransaction<'_>) -> u64 {
+        dbtx.get_value(&BlockCountVoteKey(self.our_peer_id))
+            .await
+            .unwrap_or(0)
+    }
+
+    async fn our_feerate_vote(&self, dbtx: &mut DatabaseTransaction<'_>) -> Option<Option<u64>> {
+        dbtx.get_value(&FeeRateVoteKey(self.our_peer_id)).await
     }
 
     async fn process_block_count(

@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 use std::io::Write as _;
 
@@ -37,10 +40,11 @@ pub struct AcceptedItem {
 /// Items ordered in a single session that have been accepted by Fedimint
 /// consensus.
 ///
-/// A running Federation produces a [`SessionOutcome`] every couple of minutes.
-/// Therefore, just like in Bitcoin, a [`SessionOutcome`] might be empty if no
-/// items are ordered in that time or all ordered items are discarded by
-/// Fedimint Consensus.
+/// A running Federation produces a [`SessionOutcome`] every couple of minutes
+/// while it orders items. While it is idle its guardians slow down to about two
+/// units per second, so a session then takes up to about half an hour. Just
+/// like in Bitcoin, a [`SessionOutcome`] might be empty if no items are ordered
+/// in that time or all ordered items are discarded by Fedimint Consensus.
 ///
 /// When session is closed it is signed over by the peers and produces a
 /// [`SignedSessionOutcome`].
@@ -104,7 +108,10 @@ impl SignedSessionOutcome {
             Message::from_digest(sha256::Hash::from_engine(engine).to_byte_array())
         };
 
-        let threshold = broadcast_public_keys.to_num_peers().threshold();
+        let Ok(num_peers) = broadcast_public_keys.try_num_peers() else {
+            return false;
+        };
+        let threshold = num_peers.threshold();
         if self.signatures.len() < threshold {
             return false;
         }

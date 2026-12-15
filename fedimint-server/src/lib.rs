@@ -34,7 +34,6 @@ use config::ServerConfig;
 use config::io::read_server_config;
 pub use connection_limits::ConnectionLimits;
 pub use consensus::engine::{ConsensusStop, ShutdownRequest};
-use fedimint_connectors::ConnectorRegistry;
 use fedimint_core::config::P2PMessage;
 use fedimint_core::db::{Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped as _};
 use fedimint_core::module::ApiAuth;
@@ -78,16 +77,18 @@ pub mod net;
 /// Fedimint toplevel config
 pub mod config;
 
-/// Requested settings for the transitional Iroh 1.0 API listener.
-#[derive(Debug, Clone)]
+/// Settings for the transitional Iroh API listener, which keeps serving the
+/// separate identity earlier releases advertised to clients. Every server
+/// whose federation uses the Iroh API runs it.
+#[derive(Debug, Clone, Default)]
 pub struct IrohNextApiSettings {
-    /// Optional explicit socket address on which to bind the Iroh 1.0 API
+    /// Optional explicit socket address on which to bind the transitional
     /// endpoint.
     bind: Option<SocketAddr>,
 }
 
 impl IrohNextApiSettings {
-    /// Request the transitional listener, optionally overriding its bind
+    /// Configure the transitional listener, optionally overriding its bind
     /// address.
     pub fn new(bind: Option<SocketAddr>) -> Self {
         Self { bind }
@@ -191,12 +192,13 @@ pub async fn run_with_iroh_p2p_relays(
         p2p_max_connection_age,
         iroh_api_limits,
         iroh_p2p_relays,
-        None,
+        IrohNextApiSettings::default(),
     )
     .await
 }
 
-/// Run a server with explicit guardian P2P relays and an optional Iroh 1.0 API.
+/// Run a server with explicit guardian P2P relays and transitional Iroh API
+/// settings.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_with_iroh_p2p_relays_and_next_api(
     data_dir: PathBuf,
@@ -217,7 +219,7 @@ pub async fn run_with_iroh_p2p_relays_and_next_api(
     p2p_max_connection_age: Option<Duration>,
     iroh_api_limits: ConnectionLimits,
     iroh_p2p_relays: Vec<SafeUrl>,
-    iroh_next_api_settings: Option<IrohNextApiSettings>,
+    iroh_next_api_settings: IrohNextApiSettings,
 ) -> anyhow::Result<ConsensusStop> {
     let (cfg, connections, p2p_status_receivers) = match get_config(&data_dir)? {
         Some(cfg) => {
@@ -294,7 +296,9 @@ pub async fn run_with_iroh_p2p_relays_and_next_api(
 
     info!(target: LOG_CONSENSUS, "Starting consensus...");
 
-    let connectors = ConnectorRegistry::build_from_server_defaults().bind().await;
+    let connectors = net::iroh::guardian_connector_registry_builder()
+        .bind()
+        .await;
 
     let stop = Box::pin(consensus::run(
         connectors,
@@ -319,7 +323,7 @@ pub async fn run_with_iroh_p2p_relays_and_next_api(
         db_checkpoint_retention,
         session_timeout,
         iroh_api_limits,
-        iroh_next_api_settings.as_ref(),
+        &iroh_next_api_settings,
     ))
     .await?;
 

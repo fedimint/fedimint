@@ -147,6 +147,8 @@ function nix_build_binary_for_version() {
   version="$2"
   max_attempts="${FM_NIX_BUILD_BINARY_ATTEMPTS:-4}"
   retry_delay="${FM_NIX_BUILD_BINARY_RETRY_DELAY:-60}"
+  gcroot_dir="${FM_NIX_BUILD_BINARY_GCROOT_DIR:-${RUNNER_TEMP:-$PWD}/nix-binary-gcroots}"
+  gcroot_name="${binary}-${version//[^a-zA-Z0-9._-]/_}"
   attempt=1
 
   while true; do
@@ -170,6 +172,11 @@ function nix_build_binary_for_version() {
     sleep "$retry_delay"
     attempt=$((attempt + 1))
   done
+
+  mkdir -p "$gcroot_dir"
+  if [ ! -L "$gcroot_dir/$gcroot_name" ]; then
+    nix-store --add-root "$gcroot_dir/$gcroot_name" --indirect --realise "$output_path" >/dev/null
+  fi
 
   echo "${output_path}/bin/${binary}"
 }
