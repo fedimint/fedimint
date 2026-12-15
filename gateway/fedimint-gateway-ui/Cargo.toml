@@ -40,5 +40,10 @@ serde_json = { workspace = true }
 tracing = { workspace = true, features = ["log"] }
 url = { workspace = true }
 
+[dev-dependencies]
+fedimint-lnv2-common = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { workspace = true, features = ["util"] }
+
 [lints]
 workspace = true

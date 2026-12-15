@@ -1,88 +1,86 @@
-use axum::Form;
-use axum::extract::{Query, State};
-use axum::response::{Html, IntoResponse, Redirect};
+use std::collections::HashSet;
+use std::fmt::Display;
+
+use axum::extract::State;
+use axum::response::{IntoResponse, Redirect};
 use bip39::Language;
 use fedimint_gateway_common::SetMnemonicPayload;
 use fedimint_ui_common::auth::UserAuth;
-use fedimint_ui_common::{ROOT_ROUTE, UiState, single_card_layout};
-use maud::{PreEscaped, html};
-use serde::Deserialize;
+use fedimint_ui_common::{ROOT_ROUTE, UiState};
+use maud::{Markup, PreEscaped, html};
 
-use crate::{
-    CREATE_WALLET_ROUTE, DashboardQuery, DynGatewayApi, RECOVER_WALLET_ROUTE, redirect_error,
-};
+use crate::components::{banner, error_card, field_error, submit_button};
+use crate::error::{FieldErrors, RawForm, UiError};
+use crate::layout::render_auth_shell;
+use crate::{CREATE_WALLET_ROUTE, DynGatewayApi, RECOVER_WALLET_ROUTE, icons};
 
-#[derive(Deserialize)]
-pub struct RecoverWalletForm {
-    pub word1: String,
-    pub word2: String,
-    pub word3: String,
-    pub word4: String,
-    pub word5: String,
-    pub word6: String,
-    pub word7: String,
-    pub word8: String,
-    pub word9: String,
-    pub word10: String,
-    pub word11: String,
-    pub word12: String,
-}
+fn render_setup_content(error: Option<&UiError>) -> Markup {
+    html! {
+        div class="stack" {
+            @if let Some(err) = error {
+                (error_card(err))
+            }
 
-/// Renders the main setup page with two options:
-/// - Create New Wallet
-/// - Recover Wallet
-pub async fn setup_view<E>(
-    State(_state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    Query(msg): Query<DashboardQuery>,
-) -> impl IntoResponse
-where
-    E: std::fmt::Display,
-{
-    let content = html! {
-        @if let Some(error) = msg.ui_error {
-            div class="alert alert-danger mb-3" { (error) }
-        }
-        @if let Some(success) = msg.success {
-            div class="alert alert-success mb-3" { (success) }
-        }
+            (banner(
+                "info",
+                Some("Initial wallet setup required"),
+                "Create a new 12-word recovery phrase or restore an existing one to start the gateway.",
+            ))
 
-        p class="text-muted mb-4" {
-            "Your gateway needs to be configured before use. "
-            "Choose an option below to set up your wallet."
-        }
+            form
+                action=(CREATE_WALLET_ROUTE)
+                method="post"
+                hx-disabled-elt="find button[type='submit']"
+            {
+                button type="submit" class="setup-option setup-option--primary" {
+                    div {
+                        div class="setup-option-title" { "Create New Wallet" }
+                        div class="setup-option-desc" {
+                            "Generate a fresh 12-word BIP39 recovery phrase for this gateway."
+                        }
+                    }
+                    span class="nav-icon" { (icons::chevron_right()) }
+                }
+            }
 
-        div class="d-grid gap-3" {
-            // Create New Wallet button
-            form action=(CREATE_WALLET_ROUTE) method="post" {
-                button type="submit" class="btn btn-primary btn-lg w-100" {
-                    div class="fw-bold" { "Create New Wallet" }
-                    small class="text-white" {
-                        "Generate a new 12-word recovery phrase"
+            a href=(RECOVER_WALLET_ROUTE) class="setup-option" {
+                div {
+                    div class="setup-option-title" { "Recover Existing Wallet" }
+                    div class="setup-option-desc" {
+                        "Restore from an existing 12-word BIP39 recovery phrase."
                     }
                 }
-            }
-
-            // Recover Wallet button
-            a href=(RECOVER_WALLET_ROUTE) class="btn btn-outline-secondary btn-lg w-100" {
-                div class="fw-bold" { "Recover Wallet" }
-                small class="text-secondary" {
-                    "Use an existing 12-word recovery phrase"
-                }
+                span class="nav-icon" { (icons::chevron_right()) }
             }
         }
-    };
-
-    Html(single_card_layout("Setup Gateway", content).into_string())
+    }
 }
 
-/// Handler for creating a new wallet (generates new mnemonic)
-pub async fn create_wallet_handler<E>(
+/// Renders the initial unconfigured setup chooser (Create New vs Recover).
+pub(crate) async fn setup_view<E>(
     State(state): State<UiState<DynGatewayApi<E>>>,
     _auth: UserAuth,
 ) -> impl IntoResponse
 where
-    E: std::fmt::Display,
+    E: Display,
+{
+    let version = state.api.gatewayd_version();
+    render_auth_shell(
+        "Set Up Gateway",
+        "Configure your gateway's wallet before accepting payments.",
+        false,
+        &version,
+        render_setup_content(None),
+    )
+}
+
+/// Generates a new mnemonic and initializes the gateway.
+pub(crate) async fn create_wallet_handler<E>(
+    State(state): State<UiState<DynGatewayApi<E>>>,
+    _auth: UserAuth,
+) -> impl IntoResponse
+where
+    E: Display,
 {
     match state
         .api
@@ -90,128 +88,180 @@ where
         .await
     {
         Ok(()) => Redirect::to(ROOT_ROUTE).into_response(),
-        Err(err) => redirect_error(format!("Failed to create wallet: {err}")).into_response(),
+        Err(err) => {
+            let ui_err =
+                UiError::from_gateway_error("Failed to create wallet", CREATE_WALLET_ROUTE, err);
+            let version = state.api.gatewayd_version();
+            render_auth_shell(
+                "Set Up Gateway",
+                "Configure your gateway's wallet before accepting payments.",
+                false,
+                &version,
+                render_setup_content(Some(&ui_err)),
+            )
+            .into_response()
+        }
     }
 }
 
-/// Renders the recovery form where user can enter their 12 words
-pub async fn recover_wallet_form<E>(
-    State(_state): State<UiState<DynGatewayApi<E>>>,
-    _auth: UserAuth,
-    Query(msg): Query<DashboardQuery>,
-) -> impl IntoResponse
-where
-    E: std::fmt::Display,
-{
-    let content = html! {
-        @if let Some(error) = msg.ui_error {
-            div class="alert alert-danger mb-3" { (error) }
-        }
+fn render_recover_content(
+    words: &[String; 12],
+    field_errors: &FieldErrors,
+    top_error: Option<&UiError>,
+) -> Markup {
+    let wordlist_json = serde_json::to_string(&Language::English.word_list().to_vec())
+        .expect("English BIP39 word list serializes to JSON");
 
-        p class="text-muted mb-3" {
-            "Enter your 12-word recovery phrase to restore your wallet."
-        }
+    html! {
+        div class="stack" {
+            @if let Some(err) = top_error {
+                (error_card(err))
+            }
 
-        div class="alert alert-warning mb-3" {
-            strong { "Note: " }
-            "After recovery, you will need to re-join the federations you were previously connected to in order to recover your ecash."
-        }
+            (banner(
+                "warning",
+                Some("Re-join federations after recovery"),
+                "After restoring your phrase, re-join your previous federations (individually or from a gateway-invite-codes.json backup) to recover ecash.",
+            ))
 
-        form action=(RECOVER_WALLET_ROUTE) method="post" {
-            div class="d-flex flex-column flex-wrap gap-2 mb-3" style="height: 19.5rem;" {
-                @for i in 1..=12 {
-                    div style="width: calc(50% - 0.25rem);" {
-                        div class="input-group" {
-                            span class="input-group-text" style="min-width: 3rem; justify-content: center;" {
-                                (i)
+            p class="field-hint" style="margin: 0;" {
+                "Tip: You can paste all 12 words at once into Word 1 and they will fill automatically."
+            }
+
+            form
+                id="recover-wallet-form"
+                class="form-stack"
+                action=(RECOVER_WALLET_ROUTE)
+                method="post"
+                novalidate
+            {
+                div class="mnemonic-grid" {
+                    @for i in 1..=12usize {
+                        @let key = format!("word{i}");
+                        @let val = &words[i - 1];
+                        @let has_err = field_errors.get(&key).is_some();
+                        div class=(if has_err { "field field--invalid" } else { "field" }) {
+                            div class="input-group" {
+                                span class="input-group-prefix num" { (i) }
+                                input
+                                    type="text"
+                                    class="input mono"
+                                    id=(key)
+                                    name=(key)
+                                    value=(val)
+                                    placeholder=(format!("Word {i}"))
+                                    required
+                                    autocomplete="off"
+                                    autocapitalize="none"
+                                    spellcheck="false";
                             }
-                            input
-                                type="text"
-                                class="form-control"
-                                id=(format!("word{}", i))
-                                name=(format!("word{}", i))
-                                placeholder=(format!("Word {}", i))
-                                required
-                                autocomplete="off"
-                                autocapitalize="none"
-                                spellcheck="false";
+                            (field_error(field_errors, &key))
                         }
                     }
                 }
-            }
 
-            div class="d-flex gap-2" {
-                a href=(ROOT_ROUTE) class="btn btn-outline-secondary" { "Cancel" }
-                button type="submit" class="btn btn-primary flex-grow-1" {
-                    "Recover Wallet"
+                div class="row-between" {
+                    a href=(ROOT_ROUTE) class="btn" { "Back" }
+                    (submit_button("Recover Wallet", "btn--accent btn--lg"))
                 }
             }
+
+            script {
+                (PreEscaped(format!("window.FM_BIP39_WORDS = {wordlist_json};")))
+            }
         }
-
-        // Embed BIP39 word list and validation script
-        script {
-            (PreEscaped(format!(
-                "const BIP39_WORDS = {};",
-                serde_json::to_string(&Language::English.word_list().to_vec()).expect("Failed to serialize BIP39 word list")
-            )))
-            (PreEscaped(r#"
-                const wordSet = new Set(BIP39_WORDS.map(w => w.toLowerCase()));
-
-                document.querySelectorAll('input[id^="word"]').forEach(input => {
-                    input.addEventListener('input', function() {
-                        const value = this.value.trim().toLowerCase();
-                        this.classList.remove('is-valid', 'is-invalid');
-                        if (value.length > 0) {
-                            if (wordSet.has(value)) {
-                                this.classList.add('is-valid');
-                            } else {
-                                this.classList.add('is-invalid');
-                            }
-                        }
-                    });
-                });
-            "#))
-        }
-    };
-
-    Html(single_card_layout("Recover Wallet", content).into_string())
+    }
 }
 
-/// Handler for recovering a wallet with provided mnemonic words
-pub async fn recover_wallet_handler<E>(
+/// Renders the 12-word recovery form.
+pub(crate) async fn recover_wallet_form<E>(
     State(state): State<UiState<DynGatewayApi<E>>>,
     _auth: UserAuth,
-    Form(form): Form<RecoverWalletForm>,
 ) -> impl IntoResponse
 where
-    E: std::fmt::Display,
+    E: Display,
 {
-    // Collect and normalize the 12 words into a single space-separated string
-    let words = [
-        &form.word1,
-        &form.word2,
-        &form.word3,
-        &form.word4,
-        &form.word5,
-        &form.word6,
-        &form.word7,
-        &form.word8,
-        &form.word9,
-        &form.word10,
-        &form.word11,
-        &form.word12,
-    ]
-    .iter()
-    .map(|w| w.trim())
-    .collect::<Vec<_>>()
-    .join(" ");
+    let version = state.api.gatewayd_version();
+    let empty_words: [String; 12] = std::array::from_fn(|_| String::new());
+    render_auth_shell(
+        "Recover Wallet",
+        "Enter your 12-word English BIP39 recovery phrase.",
+        true,
+        &version,
+        render_recover_content(&empty_words, &FieldErrors::default(), None),
+    )
+}
 
+/// Validates and submits the 12 recovery words, preserving every entered word
+/// when validation or backend recovery fails.
+pub(crate) async fn recover_wallet_handler<E>(
+    State(state): State<UiState<DynGatewayApi<E>>>,
+    _auth: UserAuth,
+    form: RawForm,
+) -> impl IntoResponse
+where
+    E: Display,
+{
+    let words: [String; 12] = std::array::from_fn(|idx| {
+        let key = format!("word{}", idx + 1);
+        form.get(&key).to_ascii_lowercase()
+    });
+
+    let valid_wordlist: HashSet<&'static str> =
+        Language::English.word_list().iter().copied().collect();
+    let mut field_errors = FieldErrors::default();
+
+    for (idx, word) in words.iter().enumerate() {
+        let key = format!("word{}", idx + 1);
+        if word.is_empty() {
+            field_errors.insert(key, format!("Word {} is required.", idx + 1));
+        } else if !valid_wordlist.contains(word.as_str()) {
+            field_errors.insert(
+                key,
+                format!("'{word}' is not in the English BIP39 wordlist."),
+            );
+        }
+    }
+
+    if !field_errors.is_empty() {
+        let count = field_errors.iter().count();
+        let top_err = UiError::validation(
+            "Invalid recovery phrase",
+            RECOVER_WALLET_ROUTE,
+            format!("{count} word(s) need attention before recovery can proceed."),
+        );
+        let version = state.api.gatewayd_version();
+        return render_auth_shell(
+            "Recover Wallet",
+            "Enter your 12-word English BIP39 recovery phrase.",
+            true,
+            &version,
+            render_recover_content(&words, &field_errors, Some(&top_err)),
+        )
+        .into_response();
+    }
+
+    let phrase = words.join(" ");
     match state
         .api
-        .handle_set_mnemonic_msg(SetMnemonicPayload { words: Some(words) })
+        .handle_set_mnemonic_msg(SetMnemonicPayload {
+            words: Some(phrase),
+        })
         .await
     {
         Ok(()) => Redirect::to(ROOT_ROUTE).into_response(),
-        Err(err) => redirect_error(format!("Failed to recover wallet: {err}")).into_response(),
+        Err(err) => {
+            let ui_err =
+                UiError::from_gateway_error("Failed to recover wallet", RECOVER_WALLET_ROUTE, err);
+            let version = state.api.gatewayd_version();
+            render_auth_shell(
+                "Recover Wallet",
+                "Enter your 12-word English BIP39 recovery phrase.",
+                true,
+                &version,
+                render_recover_content(&words, &FieldErrors::default(), Some(&ui_err)),
+            )
+            .into_response()
+        }
     }
 }

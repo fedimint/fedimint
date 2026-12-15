@@ -3809,6 +3809,7 @@ dependencies = [
  "fedimint-gateway-common",
  "fedimint-gwv2-client",
  "fedimint-ln-common",
+ "fedimint-lnv2-common",
  "fedimint-logging",
  "fedimint-mint-client",
  "fedimint-mintv2-client",
@@ -3820,6 +3821,8 @@ dependencies = [
  "qrcode",
  "serde",
  "serde_json",
+ "tokio",
+ "tower 0.4.13",
  "tracing",
  "url",
 ]

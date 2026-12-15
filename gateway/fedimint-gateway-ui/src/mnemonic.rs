@@ -19,6 +19,7 @@ pub struct RevealMnemonicForm {
 /// The mnemonic is only displayed after re-authentication, and the form
 /// submits directly to a sandboxed iframe so the mnemonic never passes
 /// through parent page JavaScript.
+#[allow(dead_code)]
 pub fn render() -> Markup {
     html! {
         div class="card h-100" {
