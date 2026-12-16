@@ -101,14 +101,17 @@ pub struct DevJitFed {
 
 impl DevJitFed {
     pub fn new(process_mgr: &ProcessManager, skip_setup: bool, pre_dkg: bool) -> Result<DevJitFed> {
-        Self::new_with_pre_restore(process_mgr, skip_setup, pre_dkg, false)
+        Self::new_with_pre_restore(process_mgr, skip_setup, pre_dkg, false, None)
     }
 
+    /// If `federation_name` is set, it is published through the Meta module
+    /// before any gateway joins the federation.
     pub fn new_with_pre_restore(
         process_mgr: &ProcessManager,
         skip_setup: bool,
         pre_dkg: bool,
         pre_restore: bool,
+        federation_name: Option<&'static str>,
     ) -> Result<DevJitFed> {
         let fed_size = process_mgr.globals.FM_FED_SIZE;
         let offline_nodes = process_mgr.globals.FM_OFFLINE_NODES;
@@ -182,6 +185,22 @@ impl DevJitFed {
             }
         });
 
+        // Clients fetch metadata when they join and then only every 10 minutes, so
+        // a gateway that joins before the name is in consensus would show the
+        // federation as unnamed until the next refresh.
+        let federation_named: JitArc<()> = JitTry::new_try({
+            let fed = fed.clone();
+            move || async move {
+                if let Some(name) = federation_name {
+                    let fed = fed.get_try().await?.deref();
+                    let start_time = fedimint_core::time::now();
+                    fed.set_meta_federation_name(name).await?;
+                    info!(target: LOG_DEVIMINT, elapsed_ms = %start_time.elapsed()?.as_millis(), %name, "Set federation name");
+                }
+                Ok(Arc::new(()))
+            }
+        });
+
         let gw_lnd = JitTry::new_try({
             let process_mgr = process_mgr.to_owned();
             let lnd = lnd.clone();
@@ -197,9 +216,11 @@ impl DevJitFed {
         let gw_lnd_registered = JitTry::new_try({
             let gw_lnd = gw_lnd.clone();
             let fed = fed.clone();
+            let federation_named = federation_named.clone();
             move || async move {
                 let gw_lnd = gw_lnd.get_try().await?.deref();
                 let fed = fed.get_try().await?.deref();
+                federation_named.get_try().await?;
                 debug!(target: LOG_DEVIMINT, "Registering lnd gateway...");
                 let start_time = fedimint_core::time::now();
                 if !skip_setup && !pre_dkg {
@@ -258,10 +279,12 @@ impl DevJitFed {
         let gw_ldk_connected = JitTry::new_try({
             let gw_ldk = gw_ldk.clone();
             let fed = fed.clone();
+            let federation_named = federation_named.clone();
             move || async move {
                 let gw_ldk = gw_ldk.get_try().await?.deref();
                 if supports_lnv2() {
                     let fed = fed.get_try().await?.deref();
+                    federation_named.get_try().await?;
                     let start_time = fedimint_core::time::now();
                     if !skip_setup && !pre_dkg {
                         debug!(target: LOG_DEVIMINT, "Registering ldk gateway...");
@@ -278,10 +301,12 @@ impl DevJitFed {
         let gw_ldk_second_connected = JitTry::new_try({
             let gw_ldk_second = gw_ldk_second.clone();
             let fed = fed.clone();
+            let federation_named = federation_named.clone();
             move || async move {
                 let gw_ldk2 = gw_ldk_second.get_try().await?.deref();
                 if supports_lnv2() {
                     let fed = fed.get_try().await?.deref();
+                    federation_named.get_try().await?;
                     debug!(target: LOG_DEVIMINT, "Registering ldk gateway 2...");
                     let start_time = fedimint_core::time::now();
                     if !skip_setup && !pre_dkg {

@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use std::{env, fs};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use fedimint_api_client::api::{ClientConfigDownloadError, DynGlobalApi};
 use fedimint_api_client::try_download_client_config;
 use fedimint_client_module::module::ClientModule;
@@ -748,6 +748,40 @@ impl Federation {
         let client = Client::create(name).await?;
         client.join_federation(self.invite_code()?).await?;
         Ok(client)
+    }
+
+    /// Set the federation name through the Meta module and wait until it is in
+    /// consensus.
+    pub async fn set_meta_federation_name(&self, name: &str) -> Result<()> {
+        let client = self.internal_client().await?;
+        let meta_value = serde_json::json!({ "federation_name": name }).to_string();
+
+        for peer_id in self.members.keys() {
+            cmd!(
+                client,
+                "--our-id",
+                peer_id.to_string(),
+                "--password",
+                API_AUTH.as_str(),
+                "module",
+                "meta",
+                "submit",
+                &meta_value,
+            )
+            .run()
+            .await?;
+        }
+
+        poll_simple("awaiting federation name consensus", || async {
+            self.bitcoind.mine_blocks_no_wait(1).await?;
+            let consensus = cmd!(client, "module", "meta", "get").out_json().await?;
+            ensure!(
+                consensus["value"]["federation_name"].as_str() == Some(name),
+                "Federation name not yet in consensus: {consensus}"
+            );
+            Ok(())
+        })
+        .await
     }
 
     /// Add a gateway to every guardian's list of lnv2 gateways.

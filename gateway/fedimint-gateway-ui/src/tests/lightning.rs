@@ -152,7 +152,7 @@ async fn channels_multi_channel_same_peer_has_unique_ids_and_actions_work() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(
         resp.headers()
-            .get("hx-trigger")
+            .get("hx-trigger-after-swap")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("gw:close-drawer"))
     );
@@ -181,6 +181,9 @@ async fn channels_multi_channel_same_peer_has_unique_ids_and_actions_work() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
+    // Closing the drawer before the swap would drop the refreshed table.
+    assert!(resp.headers().get("hx-trigger").is_none());
+    assert!(resp.headers().get("hx-trigger-after-swap").is_some());
     let body = body_string(resp).await;
     assert!(body.contains("Routing fees updated"));
     let fees = api

@@ -30,6 +30,23 @@ use crate::{
     icons,
 };
 
+/// Response header that closes the action drawer and shows a toast.
+///
+/// It must fire after the swap: closing the drawer detaches the submitting
+/// form, and htmx resolves out-of-band targets from that form's root, so
+/// closing it first (`HX-Trigger`) silently drops the page updates.
+fn close_drawer_and_toast(kind: &str, title: &str, message: &str) -> [(&'static str, String); 1] {
+    let events = serde_json::json!({
+        "gw:close-drawer": true,
+        "gw:toast": {
+            "kind": kind,
+            "title": title,
+            "message": message,
+        }
+    });
+    [("HX-Trigger-After-Swap", events.to_string())]
+}
+
 /// Loads `GatewayInfo` and chain `Network` for any Lightning workspace page,
 /// returning either `(GatewayInfo, Network, ShellContext)` or a rendered error
 /// page.

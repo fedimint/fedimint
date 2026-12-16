@@ -22,8 +22,8 @@ use crate::components::{amount_span, banner, error_card, field_error, submit_but
 use crate::error::{FieldErrors, RawForm, UiError, hx_error_trigger, render_qr_svg};
 use crate::format::abbreviate_middle;
 use crate::layout::{ActiveNav, render_page};
-use crate::lightning::load_lightning_shell;
 use crate::lightning::transactions::render_transaction_row;
+use crate::lightning::{close_drawer_and_toast, load_lightning_shell};
 use crate::{
     DynGatewayApi, LIGHTNING_TXS_VIEW_ROUTE, LIGHTNING_WALLET_VIEW_ROUTE, LN_ONCHAIN_ADDRESS_ROUTE,
     SEND_ONCHAIN_ROUTE, WALLET_FRAGMENT_ROUTE, icons,
@@ -36,18 +36,6 @@ struct SendOnchainFormState {
     fee_rate: String,
     field_errors: FieldErrors,
     top_error: Option<UiError>,
-}
-
-fn close_drawer_and_toast(kind: &str, title: &str, message: &str) -> String {
-    serde_json::json!({
-        "gw:close-drawer": true,
-        "gw:toast": {
-            "kind": kind,
-            "title": title,
-            "message": message,
-        }
-    })
-    .to_string()
 }
 
 async fn fetch_recent_onchain_txs<E>(api: &DynGatewayApi<E>) -> Result<Vec<PaymentDetails>, E> {
@@ -548,7 +536,7 @@ pub(crate) async fn send_onchain_handler<E: Display>(
                 (oob_wallet)
                 (banner("success", Some("On-Chain Transaction Broadcast"), &format!("TxID: {txid_str}")))
             };
-            ([("HX-Trigger", trigger)], Html(body.into_string())).into_response()
+            (trigger, Html(body.into_string())).into_response()
         }
         Err(err) => {
             let ui_err = UiError::from_gateway_error(

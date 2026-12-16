@@ -22,7 +22,7 @@ use crate::components::{
 use crate::error::{FieldErrors, RawForm, UiError, hx_error_trigger};
 use crate::format::{abbreviate_middle, format_with_commas};
 use crate::layout::{ActiveNav, render_page};
-use crate::lightning::{load_lightning_shell, render_connect_peer_drawer};
+use crate::lightning::{close_drawer_and_toast, load_lightning_shell, render_connect_peer_drawer};
 use crate::{
     CHANNEL_FRAGMENT_ROUTE, CLOSE_CHANNEL_ROUTE, DynGatewayApi, LIGHTNING_CHANNELS_VIEW_ROUTE,
     OPEN_CHANNEL_ROUTE, SET_CHANNEL_FEES_ROUTE, icons,
@@ -53,18 +53,6 @@ struct CloseChannelFormValues {
     force: bool,
     sats_per_vbyte: String,
     peer_label: String,
-}
-
-fn close_drawer_and_toast(kind: &str, title: &str, message: &str) -> String {
-    serde_json::json!({
-        "gw:close-drawer": true,
-        "gw:toast": {
-            "kind": kind,
-            "title": title,
-            "message": message,
-        }
-    })
-    .to_string()
 }
 
 /// Renders the Lightning -> Channels workspace (`/ui/lightning/channels`).
@@ -973,7 +961,7 @@ pub(crate) async fn open_channel_handler<E: Display>(
                 (oob_channels)
                 (banner("success", Some("Channel open initiated"), &format!("Funding TxID: {txid_str}")))
             };
-            ([("HX-Trigger", trigger)], Html(body.into_string())).into_response()
+            (trigger, Html(body.into_string())).into_response()
         }
         Err(err) => {
             let ui_err =
@@ -1072,7 +1060,7 @@ pub(crate) async fn set_channel_fees_handler<E: Display>(
                 (oob_channels)
                 (banner("success", Some("Routing fees updated"), &msg))
             };
-            ([("HX-Trigger", trigger)], Html(body.into_string())).into_response()
+            (trigger, Html(body.into_string())).into_response()
         }
         Err(err) => {
             let ui_err = UiError::from_gateway_error(
@@ -1173,7 +1161,7 @@ pub(crate) async fn close_channel_handler<E: Display>(
                 (oob_channels)
                 (banner("success", Some("Channel close initiated"), &msg))
             };
-            ([("HX-Trigger", trigger)], Html(body.into_string())).into_response()
+            (trigger, Html(body.into_string())).into_response()
         }
         Err(err) => {
             let ui_err =
