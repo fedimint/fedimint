@@ -14,7 +14,7 @@ use fedimint_core::util::{FmtCompact, SafeUrl};
 use fedimint_core::{Amount, BitcoinAmountOrAll, crit};
 use fedimint_gateway_common::{
     ChainSource, ConnectPeerRequest, GetInvoiceRequest, GetInvoiceResponse,
-    ListTransactionsResponse, NodeAddress, SetChannelFeesRequest,
+    ListTransactionsResponse, NodeAddress, PendingOpen, SetChannelFeesRequest,
 };
 use fedimint_ln_common::contracts::Preimage;
 use fedimint_logging::{LOG_LIGHTNING, LOG_LIGHTNING_LDK};
@@ -1091,6 +1091,11 @@ impl ILnRpcClient for GatewayLdkClient {
                         .config
                         .forwarding_fee_proportional_millionths,
                 )),
+                pending_open: pending_open(
+                    channel_details.is_channel_ready,
+                    channel_details.confirmations,
+                    channel_details.confirmations_required,
+                ),
             });
         }
 
@@ -1479,6 +1484,25 @@ fn channel_push_amount_msats(push_amount_sats: u64) -> Result<Option<u64>, Light
                 "push_amount_sats {push_amount_sats} overflows u64 millisatoshis (LDK limit)"
             ),
         }
+    })
+}
+
+/// Returns the opening progress of a channel whose funding transaction is not
+/// sufficiently confirmed.
+///
+/// LDK also reports `is_channel_ready == false` while a channel shuts down, so
+/// that flag alone would present a closing channel as an opening one.
+fn pending_open(
+    is_channel_ready: bool,
+    confirmations: Option<u32>,
+    confirmations_required: Option<u32>,
+) -> Option<PendingOpen> {
+    let is_confirmed = confirmations_required
+        .is_some_and(|required| required <= confirmations.unwrap_or_default());
+
+    (!is_channel_ready && !is_confirmed).then_some(PendingOpen {
+        confirmations,
+        confirmations_required,
     })
 }
 

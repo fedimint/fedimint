@@ -7,7 +7,7 @@ use axum::response::{Html, IntoResponse};
 use bitcoin::OutPoint;
 use bitcoin::secp256k1::PublicKey;
 use fedimint_gateway_common::{
-    ChannelInfo, CloseChannelsWithPeerRequest, LightningMode, OpenChannelRequest,
+    ChannelInfo, CloseChannelsWithPeerRequest, LightningMode, OpenChannelRequest, PendingOpen,
     SetChannelFeesRequest,
 };
 use fedimint_logging::LOG_GATEWAY_UI;
@@ -146,11 +146,19 @@ fn channels_fragment_markup<E: Display>(
     is_lnd: bool,
     oob: bool,
 ) -> Markup {
+    let has_opening = channels_result
+        .as_ref()
+        .is_ok_and(|channels| channels.iter().any(|ch| ch.pending_open.is_some()));
+
     html! {
         div
             id="channels-container"
             class="stack"
             hx-swap-oob=[if oob { Some("outerHTML:#channels-container") } else { None }]
+            // Poll only while a channel is opening, so it turns active by itself.
+            hx-get=[has_opening.then_some(CHANNEL_FRAGMENT_ROUTE)]
+            hx-trigger=[has_opening.then_some("every 5s")]
+            hx-swap=[has_opening.then_some("outerHTML")]
         {
             @if let Some(banner_markup) = notice {
                 (banner_markup)
@@ -166,13 +174,16 @@ fn channels_fragment_markup<E: Display>(
                     (error_card(&ui_err))
                 }
                 Ok(channels) => {
-                    @let total_outbound_sats: u64 = channels
+                    @let (opening, open): (Vec<&ChannelInfo>, Vec<&ChannelInfo>) =
+                        channels.iter().partition(|ch| ch.pending_open.is_some());
+                    // Liquidity of opening channels cannot be used yet.
+                    @let total_outbound_sats: u64 = open
                         .iter()
                         .fold(0u64, |acc, ch| acc.saturating_add(ch.outbound_liquidity_sats));
-                    @let total_inbound_sats: u64 = channels
+                    @let total_inbound_sats: u64 = open
                         .iter()
                         .fold(0u64, |acc, ch| acc.saturating_add(ch.inbound_liquidity_sats));
-                    @let active_count = channels.iter().filter(|ch| ch.is_active).count();
+                    @let active_count = open.iter().filter(|ch| ch.is_active).count();
                     @let total_cap_sats = total_outbound_sats.saturating_add(total_inbound_sats);
                     @let denom = total_cap_sats.max(1) as f64;
                     @let out_pct = (total_outbound_sats as f64 / denom) * 100.0;
@@ -184,7 +195,10 @@ fn channels_fragment_markup<E: Display>(
                                 div class="treasury-label" { "Channels" }
                                 div class="rail-value num" { (channels.len()) }
                                 div class="rail-meta" {
-                                    (format!("{active_count} active · {} inactive", channels.len().saturating_sub(active_count)))
+                                    (format!("{active_count} active · {} inactive", open.len().saturating_sub(active_count)))
+                                    @if !opening.is_empty() {
+                                        (format!(" · {} opening", opening.len()))
+                                    }
                                 }
                             }
                         }
@@ -272,7 +286,7 @@ fn channels_fragment_markup<E: Display>(
                                         }
                                     }
                                     tbody {
-                                        @for (idx, ch) in channels.iter().enumerate() {
+                                        @for (idx, ch) in opening.iter().chain(&open).enumerate() {
                                             (render_channel_row(idx, ch))
                                         }
                                     }
@@ -281,7 +295,7 @@ fn channels_fragment_markup<E: Display>(
                         }
 
                         // Per-channel slide-over action drawer templates keyed by unique row index
-                        @for (idx, ch) in channels.iter().enumerate() {
+                        @for (idx, ch) in opening.iter().chain(&open).enumerate() {
                             (render_channel_row_templates(idx, ch, is_lnd))
                         }
                     }
@@ -312,6 +326,15 @@ fn channel_unique_key(idx: usize, ch: &ChannelInfo) -> String {
             format!("{idx}-{sanitized}")
         }
         None => format!("{idx}-{}", ch.remote_pubkey),
+    }
+}
+
+fn opening_progress(pending: &PendingOpen) -> String {
+    match (pending.confirmations, pending.confirmations_required) {
+        (Some(confirmations), Some(required)) => {
+            format!("{confirmations} of {required} confirmations")
+        }
+        _ => "Awaiting confirmations".to_owned(),
     }
 }
 
@@ -364,7 +387,13 @@ fn render_channel_row(idx: usize, ch: &ChannelInfo) -> Markup {
                 strong { (amount_span(ch.channel_size_sats.saturating_mul(1_000))) }
             }
             td {
-                @if ch.is_active {
+                @if let Some(pending) = &ch.pending_open {
+                    span class="pill pill--warning" {
+                        span class="dot dot--warning" {}
+                        "Opening"
+                    }
+                    div class="list-row-meta" { (opening_progress(pending)) }
+                } @else if ch.is_active {
                     span class="pill pill--success" {
                         span class="dot dot--success" {}
                         "Active"
@@ -424,7 +453,7 @@ fn render_channel_row(idx: usize, ch: &ChannelInfo) -> Markup {
                         (icons::plus())
                         "Open"
                     }
-                    @if ch.funding_outpoint.is_some() {
+                    @if ch.funding_outpoint.is_some() && ch.pending_open.is_none() {
                         button
                             type="button"
                             class="btn btn--sm"
@@ -435,14 +464,16 @@ fn render_channel_row(idx: usize, ch: &ChannelInfo) -> Markup {
                             "Fees"
                         }
                     }
-                    button
-                        type="button"
-                        class="btn btn--sm btn--danger-outline"
-                        title=(format!("Close channels with {peer_title}"))
-                        data-open-drawer-template=(close_tpl_id)
-                        data-drawer-title=(format!("Close Channels — {peer_title}"))
-                    {
-                        "Close"
+                    @if ch.pending_open.is_none() {
+                        button
+                            type="button"
+                            class="btn btn--sm btn--danger-outline"
+                            title=(format!("Close channels with {peer_title}"))
+                            data-open-drawer-template=(close_tpl_id)
+                            data-drawer-title=(format!("Close Channels — {peer_title}"))
+                        {
+                            "Close"
+                        }
                     }
                 }
             }

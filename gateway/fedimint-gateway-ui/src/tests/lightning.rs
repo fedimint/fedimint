@@ -8,7 +8,7 @@ use bitcoin::{Address, Network, OutPoint, Txid};
 use fedimint_core::{Amount, BitcoinAmountOrAll};
 use fedimint_gateway_common::{
     ChannelInfo, ListTransactionsResponse, PaymentDetails, PaymentDirection, PaymentKind,
-    PaymentStatus,
+    PaymentStatus, PendingOpen,
 };
 
 use super::{
@@ -16,7 +16,7 @@ use super::{
     sample_bolt12_offer, send_req, test_app,
 };
 use crate::{
-    CLOSE_CHANNEL_ROUTE, CONNECT_PEER_ROUTE, CREATE_RECEIVE_INVOICE_ROUTE,
+    CHANNEL_FRAGMENT_ROUTE, CLOSE_CHANNEL_ROUTE, CONNECT_PEER_ROUTE, CREATE_RECEIVE_INVOICE_ROUTE,
     DETECT_PAYMENT_TYPE_ROUTE, LIGHTNING_CHANNELS_VIEW_ROUTE, LIGHTNING_NODE_VIEW_ROUTE,
     LIGHTNING_PAYMENTS_VIEW_ROUTE, LIGHTNING_TXS_VIEW_ROUTE, LIGHTNING_WALLET_VIEW_ROUTE,
     LN_ONCHAIN_ADDRESS_ROUTE, OPEN_CHANNEL_ROUTE, PAY_UNIFIED_ROUTE, SEND_ONCHAIN_ROUTE,
@@ -100,6 +100,7 @@ async fn channels_multi_channel_same_peer_has_unique_ids_and_actions_work() {
             remote_address: Some("10.0.0.1:9735".to_owned()),
             base_fee_msat: Some(1_000),
             parts_per_million: Some(250),
+            pending_open: None,
         },
         ChannelInfo {
             remote_pubkey: peer_pk,
@@ -112,6 +113,7 @@ async fn channels_multi_channel_same_peer_has_unique_ids_and_actions_work() {
             remote_address: Some("10.0.0.1:9735".to_owned()),
             base_fee_msat: Some(2_000),
             parts_per_million: Some(500),
+            pending_open: None,
         },
     ]);
 
@@ -549,4 +551,67 @@ async fn transactions_workspace_presets_and_custom_utc_range() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_string(resp).await;
     assert!(body.contains("Invalid date range"));
+}
+
+#[tokio::test]
+async fn channels_show_opening_channels_and_poll_until_open() {
+    let api = MockGatewayApi::new(true);
+    let remote_pubkey =
+        PublicKey::from_str("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .expect("pubkey");
+    let txid = Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
+        .expect("txid");
+    let open = ChannelInfo {
+        remote_pubkey,
+        channel_size_sats: 1_000_000,
+        outbound_liquidity_sats: 600_000,
+        inbound_liquidity_sats: 400_000,
+        is_active: true,
+        funding_outpoint: Some(OutPoint::new(txid, 0)),
+        remote_node_alias: None,
+        remote_address: None,
+        base_fee_msat: None,
+        parts_per_million: None,
+        pending_open: None,
+    };
+    let opening = |vout, confirmations, confirmations_required| ChannelInfo {
+        outbound_liquidity_sats: 77_000,
+        is_active: false,
+        funding_outpoint: Some(OutPoint::new(txid, vout)),
+        pending_open: Some(PendingOpen {
+            confirmations,
+            confirmations_required,
+        }),
+        ..open.clone()
+    };
+    let app = test_app(api.clone());
+    let cookie = login_cookie(&app).await;
+    let fragment = async |channels: Vec<ChannelInfo>| {
+        api.state.lock().expect("lock").channels = Ok(channels);
+        let req = Request::get(CHANNEL_FRAGMENT_ROUTE)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("req");
+        body_string(send_req(&app, req).await).await
+    };
+
+    let body = fragment(vec![
+        open.clone(),
+        opening(1, Some(1), Some(3)),
+        opening(2, None, None),
+    ])
+    .await;
+    assert!(body.contains("1 active · 0 inactive · 2 opening"));
+    assert!(body.contains("1 of 3 confirmations"));
+    assert!(body.contains("Awaiting confirmations"));
+    assert!(body.contains("every 5s"));
+    // Only the open channel counts towards the totals and can be managed.
+    assert!(body.contains("data-msats=\"600000000\""));
+    assert!(!body.contains("data-msats=\"754000000\""));
+    assert_eq!(body.matches("Edit channel routing fees").count(), 1);
+    assert_eq!(body.matches("title=\"Close channels with").count(), 1);
+
+    let body = fragment(vec![open.clone()]).await;
+    assert!(!body.contains("opening"));
+    assert!(!body.contains("every 5s"));
 }
