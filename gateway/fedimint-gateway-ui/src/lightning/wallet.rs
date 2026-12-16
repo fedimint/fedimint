@@ -377,13 +377,7 @@ fn render_send_onchain_drawer_form(state: &SendOnchainFormState) -> Markup {
                         name="fee_rate_sats_per_vbyte"
                         value=(state.fee_rate)
                         min="1"
-                        placeholder="e.g. 5"
                         required;
-                    div class="quick-chips" {
-                        button type="button" class="chip-btn" data-fill-target="onchain-feerate" data-fill-value="2" { "Economy · 2 sat/vB" }
-                        button type="button" class="chip-btn" data-fill-target="onchain-feerate" data-fill-value="5" { "Normal · 5 sat/vB" }
-                        button type="button" class="chip-btn" data-fill-target="onchain-feerate" data-fill-value="15" { "Priority · 15 sat/vB" }
-                    }
                     (field_error(&state.field_errors, "fee_rate_sats_per_vbyte"))
                 }
 

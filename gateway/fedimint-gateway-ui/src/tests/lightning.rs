@@ -667,3 +667,17 @@ async fn onchain_send_refreshes_recent_activity_newest_first() {
         .expect("transactions were listed");
     assert!(before < payload.end_secs);
 }
+
+#[tokio::test]
+async fn onchain_send_form_does_not_suggest_fee_rates() {
+    let api = MockGatewayApi::new(true);
+    let app = test_app(api.clone());
+    let cookie = login_cookie(&app).await;
+    let req = Request::get(LIGHTNING_WALLET_VIEW_ROUTE)
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .expect("req");
+    let body = body_string(send_req(&app, req).await).await;
+    assert!(body.contains("id=\"onchain-feerate\""));
+    assert!(!body.contains("data-fill-target=\"onchain-feerate\""));
+}

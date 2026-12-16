@@ -802,8 +802,7 @@ fn render_close_channel_form(
                             value=(values.sats_per_vbyte)
                             min="1"
                             step="1"
-                            disabled[values.force]
-                            placeholder="e.g. 5";
+                            disabled[values.force];
                         span class="field-hint" {
                             "Required by LND for cooperative channel close; ignored when Force Close is selected."
                         }
