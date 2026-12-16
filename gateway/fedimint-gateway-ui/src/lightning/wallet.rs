@@ -1,6 +1,5 @@
 use std::fmt::Display;
 use std::str::FromStr as _;
-use std::time::{Duration, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -8,10 +7,7 @@ use axum::response::{Html, IntoResponse};
 use bitcoin::Address;
 use bitcoin::address::NetworkUnchecked;
 use fedimint_core::BitcoinAmountOrAll;
-use fedimint_core::time::now;
-use fedimint_gateway_common::{
-    GatewayBalances, ListTransactionsPayload, PaymentDetails, PaymentKind, SendOnchainRequest,
-};
+use fedimint_gateway_common::{GatewayBalances, PaymentDetails, PaymentKind, SendOnchainRequest};
 use fedimint_logging::LOG_GATEWAY_UI;
 use fedimint_ui_common::UiState;
 use fedimint_ui_common::auth::UserAuth;
@@ -22,7 +18,7 @@ use crate::components::{amount_span, banner, error_card, field_error, submit_but
 use crate::error::{FieldErrors, RawForm, UiError, hx_error_trigger, render_qr_svg};
 use crate::format::abbreviate_middle;
 use crate::layout::{ActiveNav, render_page};
-use crate::lightning::transactions::render_transaction_row;
+use crate::lightning::transactions::{SECS_30D, fetch_recent_transactions, render_transaction_row};
 use crate::lightning::{close_drawer_and_toast, load_lightning_shell};
 use crate::{
     DynGatewayApi, LIGHTNING_TXS_VIEW_ROUTE, LIGHTNING_WALLET_VIEW_ROUTE, LN_ONCHAIN_ADDRESS_ROUTE,
@@ -39,30 +35,10 @@ struct SendOnchainFormState {
 }
 
 async fn fetch_recent_onchain_txs<E>(api: &DynGatewayApi<E>) -> Result<Vec<PaymentDetails>, E> {
-    let now_ts = now();
-    let end_secs = now_ts
-        .duration_since(UNIX_EPOCH)
-        .expect("System time is after UNIX_EPOCH")
-        .as_secs();
-    let start_secs = now_ts
-        .checked_sub(Duration::from_secs(60 * 60 * 24 * 30))
-        .unwrap_or(UNIX_EPOCH)
-        .duration_since(UNIX_EPOCH)
-        .expect("Start time is after UNIX_EPOCH")
-        .as_secs();
-
-    api.handle_list_transactions_msg(ListTransactionsPayload {
-        start_secs,
-        end_secs,
+    fetch_recent_transactions(api, SECS_30D, 8, |tx| {
+        tx.payment_kind == PaymentKind::Onchain
     })
     .await
-    .map(|resp| {
-        resp.transactions
-            .into_iter()
-            .filter(|tx| tx.payment_kind == PaymentKind::Onchain)
-            .take(8)
-            .collect()
-    })
 }
 
 /// Renders the Lightning -> On-Chain Wallet workspace (`/ui/lightning/wallet`).

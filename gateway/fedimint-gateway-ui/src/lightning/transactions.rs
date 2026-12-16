@@ -26,8 +26,8 @@ use crate::lightning::load_lightning_shell;
 use crate::{DynGatewayApi, LIGHTNING_TXS_VIEW_ROUTE, TRANSACTIONS_FRAGMENT_ROUTE, icons};
 
 const SECS_24H: u64 = 60 * 60 * 24;
-const SECS_7D: u64 = SECS_24H * 7;
-const SECS_30D: u64 = SECS_24H * 30;
+pub(crate) const SECS_7D: u64 = SECS_24H * 7;
+pub(crate) const SECS_30D: u64 = SECS_24H * 30;
 
 fn parse_utc_datetime_local(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
@@ -64,7 +64,45 @@ fn default_range_secs(window_secs: u64) -> (u64, u64) {
         .duration_since(UNIX_EPOCH)
         .expect("Start time is after UNIX_EPOCH")
         .as_secs();
-    (start_secs, end_secs)
+    // The end of the range is exclusive, so shift the window to include payments
+    // made this second.
+    (start_secs + 1, end_secs + 1)
+}
+
+/// Lists transactions within the time range, newest first.
+async fn fetch_transactions<E>(
+    api: &DynGatewayApi<E>,
+    start_secs: u64,
+    end_secs: u64,
+) -> Result<ListTransactionsResponse, E> {
+    let mut response = api
+        .handle_list_transactions_msg(ListTransactionsPayload {
+            start_secs,
+            end_secs,
+        })
+        .await?;
+    response
+        .transactions
+        .sort_by_key(|tx| std::cmp::Reverse(tx.timestamp_secs));
+    Ok(response)
+}
+
+/// Lists the newest `limit` transactions within the last `window_secs` that
+/// match `filter`.
+pub(crate) async fn fetch_recent_transactions<E>(
+    api: &DynGatewayApi<E>,
+    window_secs: u64,
+    limit: usize,
+    filter: impl Fn(&PaymentDetails) -> bool,
+) -> Result<Vec<PaymentDetails>, E> {
+    let (start_secs, end_secs) = default_range_secs(window_secs);
+    let response = fetch_transactions(api, start_secs, end_secs).await?;
+    Ok(response
+        .transactions
+        .into_iter()
+        .filter(filter)
+        .take(limit)
+        .collect())
 }
 
 /// Renders the Lightning -> Transactions workspace
@@ -89,13 +127,7 @@ pub(crate) async fn transactions_view_handler<E: Display>(
     };
 
     let (start_secs, end_secs) = default_range_secs(SECS_24H);
-    let transactions_result = state
-        .api
-        .handle_list_transactions_msg(ListTransactionsPayload {
-            start_secs,
-            end_secs,
-        })
-        .await;
+    let transactions_result = fetch_transactions(&state.api, start_secs, end_secs).await;
 
     let content = html! {
         div class="stack" {
@@ -168,13 +200,7 @@ pub(crate) async fn transactions_fragment_handler<E: Display>(
         );
     }
 
-    let transactions_result = state
-        .api
-        .handle_list_transactions_msg(ListTransactionsPayload {
-            start_secs,
-            end_secs,
-        })
-        .await;
+    let transactions_result = fetch_transactions(&state.api, start_secs, end_secs).await;
 
     Html(
         render_transactions_container(
@@ -344,6 +370,14 @@ pub(crate) fn render_transaction_row(tx: &PaymentDetails) -> Markup {
                     span class="pill pill--info" { (kind_label) }
                     span { (dir_label) }
                     (status_pill)
+                }
+
+                @if let Some(txid) = &tx.txid {
+                    @let txid_str = txid.to_string();
+                    div class="row-gap" style="margin-top: 0.2rem; font-size: 0.78rem;" {
+                        span class="muted" { "TxID:" }
+                        (copyable_inline(&txid_str, &abbreviate_middle(&txid_str, 8, 8)))
+                    }
                 }
 
                 @if tx.payment_hash.is_some() || tx.preimage.is_some() {

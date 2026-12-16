@@ -36,11 +36,11 @@ use tonic_lnd::lnrpc::pending_channels_response::PendingChannel;
 use tonic_lnd::lnrpc::policy_update_request::Scope as PolicyUpdateScope;
 use tonic_lnd::lnrpc::{
     ChanInfoRequest, ChannelBalanceRequest, ChannelPoint, CloseChannelRequest,
-    ConnectPeerRequest as LndConnectPeerRequest, FeeReportRequest, GetInfoRequest, Invoice,
-    InvoiceHtlc, InvoiceHtlcState, InvoiceSubscription, LightningAddress, ListChannelsRequest,
-    ListInvoiceRequest, ListPaymentsRequest, ListPeersRequest, NodeInfoRequest, OpenChannelRequest,
-    PendingChannelsRequest, PolicyUpdateRequest, SendCoinsRequest, UpdateFailure,
-    WalletBalanceRequest,
+    ConnectPeerRequest as LndConnectPeerRequest, FeeReportRequest, GetInfoRequest,
+    GetTransactionsRequest, Invoice, InvoiceHtlc, InvoiceHtlcState, InvoiceSubscription,
+    LightningAddress, ListChannelsRequest, ListInvoiceRequest, ListPaymentsRequest,
+    ListPeersRequest, NodeInfoRequest, OpenChannelRequest, PendingChannelsRequest,
+    PolicyUpdateRequest, SendCoinsRequest, Transaction, UpdateFailure, WalletBalanceRequest,
 };
 use tonic_lnd::routerrpc::{
     CircuitKey, ForwardHtlcInterceptResponse, ResolveHoldForwardAction, SendPaymentRequest,
@@ -2292,6 +2292,7 @@ impl ILnRpcClient for GatewayLndClient {
                     direction: PaymentDirection::Outbound,
                     status,
                     timestamp_secs,
+                    txid: None,
                 })
             })
             .collect::<Vec<_>>();
@@ -2335,11 +2336,32 @@ impl ILnRpcClient for GatewayLndClient {
                     direction: PaymentDirection::Inbound,
                     status,
                     timestamp_secs,
+                    txid: None,
                 })
             })
             .collect::<Vec<_>>();
 
         payments.append(&mut incoming_payments);
+
+        let onchain_transactions = client
+            .lightning()
+            .get_transactions(GetTransactionsRequest {
+                // Include unconfirmed transactions
+                end_height: -1,
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| LightningRpcError::FailedToListTransactions {
+                failure_reason: err.to_string(),
+            })?
+            .into_inner()
+            .transactions;
+        payments.extend(
+            onchain_transactions
+                .iter()
+                .filter_map(onchain_payment_details)
+                .filter(|payment| (start_secs..end_secs).contains(&payment.timestamp_secs)),
+        );
         payments.sort_by_key(|p| p.timestamp_secs);
 
         Ok(ListTransactionsResponse {
@@ -2470,6 +2492,38 @@ fn opening_channel_info(
             confirmations: None,
             confirmations_required: None,
         }),
+    })
+}
+
+/// Converts a transaction of LND's on-chain wallet. Returns `None` if LND
+/// returned an unparsable transaction id.
+fn onchain_payment_details(transaction: &Transaction) -> Option<PaymentDetails> {
+    // LND reports the net change of the wallet balance, so for an outgoing
+    // transaction it is negative and includes the fee.
+    let (direction, amount_sats) = if transaction.amount < 0 {
+        let fee_sats = u64::try_from(transaction.total_fees).unwrap_or_default();
+        (
+            PaymentDirection::Outbound,
+            transaction.amount.unsigned_abs().saturating_sub(fee_sats),
+        )
+    } else {
+        (PaymentDirection::Inbound, transaction.amount.unsigned_abs())
+    };
+    let status = if 0 < transaction.num_confirmations {
+        fedimint_gateway_common::PaymentStatus::Succeeded
+    } else {
+        fedimint_gateway_common::PaymentStatus::Pending
+    };
+
+    Some(PaymentDetails {
+        payment_hash: None,
+        preimage: None,
+        payment_kind: PaymentKind::Onchain,
+        amount: Amount::from_sats(amount_sats),
+        direction,
+        status,
+        timestamp_secs: u64::try_from(transaction.time_stamp).unwrap_or_default(),
+        txid: Some(bitcoin::Txid::from_str(&transaction.tx_hash).ok()?),
     })
 }
 

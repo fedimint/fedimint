@@ -682,6 +682,9 @@ pub struct PaymentDetails {
     pub direction: PaymentDirection,
     pub status: PaymentStatus,
     pub timestamp_secs: u64,
+    /// The transaction id of an on-chain payment.
+    #[serde(default)]
+    pub txid: Option<bitcoin::Txid>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]

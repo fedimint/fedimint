@@ -476,6 +476,7 @@ async fn transactions_workspace_presets_and_custom_utc_range() {
                 direction: PaymentDirection::Outbound,
                 status: PaymentStatus::Succeeded,
                 timestamp_secs: 1_735_689_600, // 2025-01-01 00:00:00 UTC
+                txid: None,
             },
             PaymentDetails {
                 payment_hash: None,
@@ -485,6 +486,7 @@ async fn transactions_workspace_presets_and_custom_utc_range() {
                 direction: PaymentDirection::Inbound,
                 status: PaymentStatus::Pending,
                 timestamp_secs: 1_735_776_000, // 2025-01-02 00:00:00 UTC
+                txid: None,
             },
         ],
     });
@@ -614,4 +616,54 @@ async fn channels_show_opening_channels_and_poll_until_open() {
     let body = fragment(vec![open.clone()]).await;
     assert!(!body.contains("opening"));
     assert!(!body.contains("every 5s"));
+}
+
+#[tokio::test]
+async fn onchain_send_refreshes_recent_activity_newest_first() {
+    let api = MockGatewayApi::new(true);
+    let txid = Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
+        .expect("txid");
+    let onchain = |sats, timestamp_secs, txid| PaymentDetails {
+        payment_hash: None,
+        preimage: None,
+        payment_kind: PaymentKind::Onchain,
+        amount: Amount::from_sats(sats),
+        direction: PaymentDirection::Outbound,
+        status: PaymentStatus::Pending,
+        timestamp_secs,
+        txid,
+    };
+    // Backends may list the newest transaction last, beyond the card's limit.
+    let mut transactions: Vec<_> = (1..=20).map(|i| onchain(1_000 + i, i, None)).collect();
+    transactions.push(onchain(77_777, 1_000, Some(txid)));
+    api.state.lock().expect("lock").transactions_result =
+        Ok(ListTransactionsResponse { transactions });
+    let app = test_app(api.clone());
+    let cookie = login_cookie(&app).await;
+
+    let before = fedimint_core::time::duration_since_epoch().as_secs();
+    let dest = Address::p2wsh(bitcoin::Script::new(), Network::Regtest).to_string();
+    let resp = send_req(
+        &app,
+        post_form(
+            SEND_ONCHAIN_ROUTE,
+            &cookie,
+            &format!("address={dest}&amount=77777&fee_rate_sats_per_vbyte=5"),
+        ),
+    )
+    .await;
+    let body = body_string(resp).await;
+    assert!(body.contains("77,777 sats"));
+    assert!(body.contains(&txid.to_string()));
+    assert!(!body.contains("1,001 sats"));
+
+    // The exclusive end of the range must cover a payment made just now.
+    let payload = api
+        .state
+        .lock()
+        .expect("lock")
+        .last_transactions_payload
+        .clone()
+        .expect("transactions were listed");
+    assert!(before < payload.end_secs);
 }
