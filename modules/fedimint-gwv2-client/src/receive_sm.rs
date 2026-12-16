@@ -1,6 +1,7 @@
 use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use fedimint_api_client::api::{FederationApiExt, ServerError};
 use fedimint_api_client::query::FilterMapThreshold;
@@ -11,6 +12,7 @@ use fedimint_core::core::OperationId;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::{Amounts, ApiRequestErased};
 use fedimint_core::secp256k1::Keypair;
+use fedimint_core::time::now;
 use fedimint_core::util::FmtCompact;
 use fedimint_core::{NumPeersExt, OutPoint, PeerId, runtime};
 use fedimint_lnv2_common::contracts::IncomingContract;
@@ -22,7 +24,7 @@ use tpe::{
     AggregateDecryptionKey, AggregatePublicKey, DecryptionKeyShare, PublicKeyShare,
     aggregate_dk_shares,
 };
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 use super::events::{IncomingPaymentFailed, IncomingPaymentSucceeded};
 use crate::GatewayClientContextV2;
@@ -31,6 +33,11 @@ use crate::GatewayClientContextV2;
 pub struct ReceiveStateMachine {
     pub common: ReceiveSMCommon,
     pub state: ReceiveSMState,
+}
+
+/// Milliseconds since `since`, for the receive timing log lines.
+fn elapsed_ms(since: SystemTime) -> u128 {
+    now().duration_since(since).unwrap_or_default().as_millis()
 }
 
 impl ReceiveStateMachine {
@@ -167,6 +174,15 @@ impl ReceiveStateMachine {
         let module_api = global_context.module_api();
         let tpe_pks = Arc::new(tpe_pks);
         let contract = Arc::new(contract);
+        let started = now();
+        let payment_image = contract.commitment.payment_image.clone();
+
+        info!(
+            target: LOG_CLIENT_MODULE_GW,
+            ?payment_image,
+            %outpoint,
+            "Awaiting decryption key shares"
+        );
 
         // The decryption key share endpoint long-polls until the share exists, which
         // happens atomically when the funding transaction is accepted. We can therefore
@@ -178,10 +194,12 @@ impl ReceiveStateMachine {
                 {
                     let tpe_pks = tpe_pks.clone();
                     let contract = contract.clone();
+                    let payment_image = payment_image.clone();
 
                     move |peer_id, share: DecryptionKeyShare| {
                         let tpe_pks = tpe_pks.clone();
                         let contract = contract.clone();
+                        let payment_image = payment_image.clone();
 
                         // Four pairings per share; keep them off the async workers.
                         runtime::spawn_blocking(move || {
@@ -197,6 +215,14 @@ impl ReceiveStateMachine {
                                     "Invalid decryption share".to_string(),
                                 ));
                             }
+
+                            debug!(
+                                target: LOG_CLIENT_MODULE_GW,
+                                ?payment_image,
+                                %peer_id,
+                                elapsed_ms = elapsed_ms(started),
+                                "Received decryption key share"
+                            );
 
                             Ok(share)
                         })
@@ -219,9 +245,26 @@ impl ReceiveStateMachine {
                     return DecryptionOutcome::Rejected(error);
                 }
 
+                info!(
+                    target: LOG_CLIENT_MODULE_GW,
+                    ?payment_image,
+                    elapsed_ms = elapsed_ms(started),
+                    "Funding transaction accepted"
+                );
+
                 decryption_shares.await
             }
         };
+
+        // The threshold is met by the fastest responders, so the peers missing
+        // here are the ones that were lagging or unreachable.
+        info!(
+            target: LOG_CLIENT_MODULE_GW,
+            ?payment_image,
+            elapsed_ms = elapsed_ms(started),
+            peers = ?decryption_shares.keys().collect::<Vec<_>>(),
+            "Decryption key shares reached threshold"
+        );
 
         // Aggregating the shares and verifying the key is four more pairings.
         runtime::spawn_blocking(move || {
@@ -257,8 +300,9 @@ impl ReceiveStateMachine {
                 client_ctx
                     .module
                     .client_ctx
-                    .log_event(
+                    .log_event_for_operation(
                         &mut dbtx.module_tx(),
+                        old_state.common.operation_id,
                         IncomingPaymentFailed {
                             payment_image,
                             error: error.clone(),
@@ -274,8 +318,9 @@ impl ReceiveStateMachine {
                 client_ctx
                     .module
                     .client_ctx
-                    .log_event(
+                    .log_event_for_operation(
                         &mut dbtx.module_tx(),
+                        old_state.common.operation_id,
                         IncomingPaymentFailed {
                             payment_image,
                             error: "Client config's public keys are inconsistent".to_string(),
@@ -291,12 +336,22 @@ impl ReceiveStateMachine {
         };
 
         if let Some(preimage) = preimage {
+            info!(
+                target: LOG_CLIENT_MODULE_GW,
+                ?payment_image,
+                "Decrypted preimage"
+            );
+
             client_ctx
                 .module
                 .client_ctx
-                .log_event(
+                .log_event_for_operation(
                     &mut dbtx.module_tx(),
-                    IncomingPaymentSucceeded { payment_image },
+                    old_state.common.operation_id,
+                    IncomingPaymentSucceeded {
+                        payment_image,
+                        preimage: Some(preimage),
+                    },
                 )
                 .await;
 
@@ -337,8 +392,9 @@ impl ReceiveStateMachine {
                 client_ctx
                     .module
                     .client_ctx
-                    .log_event(
+                    .log_event_for_operation(
                         &mut dbtx.module_tx(),
+                        old_state.common.operation_id,
                         IncomingPaymentFailed {
                             payment_image: old_state
                                 .common
@@ -358,8 +414,9 @@ impl ReceiveStateMachine {
         client_ctx
             .module
             .client_ctx
-            .log_event(
+            .log_event_for_operation(
                 &mut dbtx.module_tx(),
+                old_state.common.operation_id,
                 IncomingPaymentFailed {
                     payment_image: old_state.common.contract.commitment.payment_image.clone(),
                     error: "Failed to decrypt preimage".to_string(),

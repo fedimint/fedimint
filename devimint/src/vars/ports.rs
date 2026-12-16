@@ -6,7 +6,7 @@ use fedimint_portalloc::port_alloc;
 ///
 /// Keep in sync with the `ports.take(..)` calls in [`super::Global`]. A value
 /// that is too small makes devimint fail on startup.
-pub const GLOBAL_PORTS: u16 = 24;
+pub const GLOBAL_PORTS: u16 = 28;
 
 /// A contiguous range of ports reserved with a single [`port_alloc`] call and
 /// handed out one by one.

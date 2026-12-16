@@ -182,7 +182,7 @@ impl SendStateMachine {
         // waiting for the federation to answer. Every rail below needs the
         // lightning node, so wait for it first: a budget measured before an
         // outage would go stale for as long as the outage lasts.
-        context.gateway.await_lightning_connected().await;
+        context.gateway().await_lightning_connected().await;
         let fresh_max_delay = context
             .module
             .await_outgoing_contract_max_delay(outpoint)
@@ -205,9 +205,9 @@ impl SendStateMachine {
         // the LNv1 protocol and if the gateway supports the target federation.
         // If it does, we can fund an LNv1 incoming contract to satisfy the LNv2
         // outgoing payment.
-        if let Some(client) = context.gateway.is_lnv1_invoice(&invoice).await {
+        if let Some(client) = context.gateway().is_lnv1_invoice(&invoice).await {
             let final_state = context
-                .gateway
+                .gateway()
                 .relay_lnv1_swap(client.value(), &invoice, fresh_dispatch_refusal.is_none())
                 .await;
             return match final_state {
@@ -227,7 +227,7 @@ impl SendStateMachine {
         }
 
         match context
-            .gateway
+            .gateway()
             .is_direct_swap(&invoice)
             .await
             .map_err(|e| Cancelled::RegistrationError(e.fmt_compact().to_string()))?
@@ -265,7 +265,7 @@ impl SendStateMachine {
                 // verdict only refuses a dispatch that never happened.
                 if let Some(refusal) = fresh_dispatch_refusal
                     && !context
-                        .gateway
+                        .gateway()
                         .outbound_payment_exists(*invoice.payment_hash())
                         .await
                 {
@@ -273,7 +273,7 @@ impl SendStateMachine {
                 }
 
                 let preimage = context
-                    .gateway
+                    .gateway()
                     .pay(invoice, fresh_max_delay, max_fee)
                     .await
                     .map_err(|e| Cancelled::LightningRpcError(e.to_string()))?;
@@ -302,6 +302,10 @@ impl SendStateMachine {
                         OutgoingPaymentSucceeded {
                             payment_image: old_state.common.contract.payment_image.clone(),
                             target_federation: payment_response.target_federation,
+                            // `IGatewayClientV2::pay` only surfaces the preimage,
+                            // so the realized routing fee is unknown on this path.
+                            preimage: Some(payment_response.preimage),
+                            ln_fee: None,
                         },
                     )
                     .await;
@@ -335,6 +339,7 @@ impl SendStateMachine {
                         OutgoingPaymentFailed {
                             payment_image: old_state.common.contract.payment_image.clone(),
                             error: e.clone(),
+                            forfeit_signature: None,
                         },
                     )
                     .await;
