@@ -17,6 +17,7 @@ members = [
     "fedimint-client-module",
     "fedimint-client-rpc",
     "fedimint-client-wasm",
+    "fedimint-closure-statement-tool",
     "fedimint-connectors",
     "fedimint-core",
     "fedimint-cursed-redb",
