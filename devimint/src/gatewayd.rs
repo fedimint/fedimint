@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::process::Output;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
@@ -28,6 +31,7 @@ use fedimint_logging::LOG_DEVIMINT;
 use fedimint_testing_core::node_type::LightningNodeType;
 use semver::Version;
 use serde_json::Value;
+use tokio::net::TcpStream;
 use tracing::info;
 
 use crate::cmd;
@@ -70,17 +74,89 @@ fn parse_lightning_pubkey(info: &Value) -> Result<Option<PublicKey>> {
     Ok(Some(key))
 }
 
+async fn is_transient_gateway_info_failure(
+    output: &Output,
+    http_socket: Option<SocketAddr>,
+    recheck_http_once: &mut bool,
+) -> bool {
+    fn is_http_send_error(message: &str) -> bool {
+        message
+            .strip_prefix("Unspecified server error: ")
+            .unwrap_or(message)
+            .starts_with("error sending request for url (")
+    }
+
+    let status = output.status.code();
+    let response = serde_json::from_slice::<Value>(&output.stdout);
+    let (send_error, diagnostic) = if let Ok(error) = &response {
+        let code = error["code"].as_str();
+        if matches!(
+            (status, code),
+            (Some(2), Some("connection_failed")) | (Some(6), Some("timeout"))
+        ) {
+            return true;
+        }
+        let diagnostic = error["error"].as_str().unwrap_or_default();
+        (
+            code == Some("internal") && is_http_send_error(diagnostic),
+            diagnostic,
+        )
+    } else {
+        // Legacy gateway-cli writes a human-readable report to stderr.
+        let diagnostic = std::str::from_utf8(&output.stderr).unwrap_or_default();
+        let send_error = output.stdout.is_empty()
+            && diagnostic
+                .lines()
+                .filter_map(|line| line.strip_prefix("Error: "))
+                .any(is_http_send_error);
+        (send_error, diagnostic)
+    };
+
+    // HTTP connection refusal is not a structured transport error. Some CLI
+    // releases include the refusal, others omit the underlying I/O cause.
+    // Probe only the managed HTTP socket, and only for an HTTP send failure.
+    let Some(socket) = http_socket.filter(|_| status == Some(1) && send_error) else {
+        return false;
+    };
+    if diagnostic.contains("Connection refused (os error ") {
+        return true;
+    }
+    match TcpStream::connect(socket).await {
+        Err(error) => error.kind() == io::ErrorKind::ConnectionRefused,
+        // The listener may have started since the CLI attempt. Recheck once
+        // rather than treating a listening socket as proof of a permanent fault.
+        Ok(_) => std::mem::take(recheck_http_once),
+    }
+}
+
 async fn wait_for_lightning_pubkey<Fut>(
     readiness_timeout: Duration,
+    http_socket: Option<SocketAddr>,
     get_info: impl Fn() -> Fut,
 ) -> Result<PublicKey>
 where
-    Fut: Future<Output = Result<Value>>,
+    Fut: Future<Output = io::Result<Output>>,
 {
     timeout(readiness_timeout, async {
+        let mut recheck_http_once = true;
         loop {
-            if let Some(key) = parse_lightning_pubkey(&get_info().await?)? {
-                return Ok(key);
+            let output = get_info()
+                .await
+                .map_err(|_| anyhow!("Could not run gateway-cli info for Lightning readiness"))?;
+            if output.status.success() {
+                let info = serde_json::from_slice(&output.stdout).map_err(|_| {
+                    anyhow!("Gateway CLI returned invalid JSON for Lightning readiness")
+                })?;
+                if let Some(key) = parse_lightning_pubkey(&info)? {
+                    return Ok(key);
+                }
+            } else {
+                anyhow::ensure!(
+                    is_transient_gateway_info_failure(&output, http_socket, &mut recheck_http_once)
+                        .await,
+                    "gateway-cli info exited with {} during Lightning readiness",
+                    output.status
+                );
             }
             sleep(Duration::from_millis(250)).await;
         }
@@ -96,6 +172,7 @@ where
 #[derive(Debug, Clone)]
 pub struct GatewayClient {
     http_address: String,
+    http_port: u16,
     iroh_node_id: iroh_base::NodeId,
     password: Option<String>,
     use_iroh: bool,
@@ -105,6 +182,7 @@ impl<'a> GatewayClient {
     pub fn new(gw: &'a Gatewayd) -> Self {
         Self {
             http_address: gw.addr.clone(),
+            http_port: gw.gw_port,
             iroh_node_id: gw.node_id,
             password: None,
             use_iroh: false,
@@ -173,21 +251,20 @@ impl<'a> GatewayClient {
     }
 
     pub async fn lightning_pubkey(&self) -> Result<PublicKey> {
-        wait_for_lightning_pubkey(Duration::from_secs(60), || async {
+        self.lightning_pubkey_with_timeout(Duration::from_secs(60))
+            .await
+    }
+
+    pub(crate) async fn lightning_pubkey_with_timeout(
+        &self,
+        readiness_timeout: Duration,
+    ) -> Result<PublicKey> {
+        let http_socket = (!self.use_iroh).then(|| (Ipv4Addr::LOCALHOST, self.http_port).into());
+        wait_for_lightning_pubkey(readiness_timeout, http_socket, || async {
             // The readiness deadline covers each command as well as the sleeps.
             // `cmd!` kills the child on cancellation. Capture output directly
             // so readiness errors never include command arguments or output.
-            let output =
-                cmd!(self, "info").cmd.output().await.map_err(|_| {
-                    anyhow!("Could not run gateway-cli info for Lightning readiness")
-                })?;
-            anyhow::ensure!(
-                output.status.success(),
-                "gateway-cli info exited with {} during Lightning readiness",
-                output.status
-            );
-            serde_json::from_slice(&output.stdout)
-                .map_err(|_| anyhow!("Gateway CLI returned invalid JSON for Lightning readiness"))
+            cmd!(self, "info").cmd.output().await
         })
         .await
     }
