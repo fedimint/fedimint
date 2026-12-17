@@ -26,6 +26,9 @@ use crate::util::{ProcessManager, poll};
 use crate::vars::mkdir;
 use crate::{external_daemons, vars};
 
+/// Name given to the federation started by the `dev-fed` command.
+const DEV_FEDERATION_NAME: &str = "Devimint Federation";
+
 fn random_test_dir_suffix() -> String {
     rand::thread_rng()
         .sample_iter(&Alphanumeric)
@@ -330,7 +333,14 @@ async fn handle_dev_fed_command(
         "dev-fed-pre-restore cannot be combined with skip-setup or pre-dkg"
     );
     let (process_mgr, task_group) = setup(common_args).await?;
-    let dev_fed = DevJitFed::new_with_pre_restore(&process_mgr, skip_setup, pre_dkg, pre_restore)?;
+    let federation_name = (!skip_setup && !pre_dkg && !pre_restore).then_some(DEV_FEDERATION_NAME);
+    let dev_fed = DevJitFed::new_with_pre_restore(
+        &process_mgr,
+        skip_setup,
+        pre_dkg,
+        pre_restore,
+        federation_name,
+    )?;
     let main = {
         let task_group = task_group.clone();
         let dev_fed = dev_fed.clone();

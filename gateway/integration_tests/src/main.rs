@@ -430,17 +430,27 @@ async fn liquidity_test() -> anyhow::Result<()> {
             let start = now() - Duration::from_mins(5);
             let end = now() + Duration::from_mins(5);
             info!(target: LOG_TEST, "Verifying list of transactions");
-            let lnd_transactions = gw_lnd.client().list_transactions(start, end).await?;
+            // On-chain transactions are listed as well, e.g. channel fundings
+            let lightning_only = |transactions: Vec<PaymentDetails>| {
+                transactions
+                    .into_iter()
+                    .filter(|details| details.payment_kind != PaymentKind::Onchain)
+                    .collect::<Vec<_>>()
+            };
+            let lnd_transactions =
+                lightning_only(gw_lnd.client().list_transactions(start, end).await?);
             // One inbound and one outbound transaction
             assert_eq!(lnd_transactions.len(), 2);
 
-            let ldk_transactions = gw_ldk.client().list_transactions(start, end).await?;
+            let ldk_transactions =
+                lightning_only(gw_ldk.client().list_transactions(start, end).await?);
             assert_eq!(ldk_transactions.len(), 2);
 
             // Verify that transactions are filtered by time
             let start = now() - Duration::from_mins(10);
             let end = now() - Duration::from_mins(5);
-            let lnd_transactions = gw_lnd.client().list_transactions(start, end).await?;
+            let lnd_transactions =
+                lightning_only(gw_lnd.client().list_transactions(start, end).await?);
             assert_eq!(lnd_transactions.len(), 0);
 
             info!(target: LOG_TEST, "Testing paying Bolt12 Offers...");

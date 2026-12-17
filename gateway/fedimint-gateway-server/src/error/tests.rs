@@ -2,7 +2,37 @@ use axum::body::to_bytes;
 use axum::response::IntoResponse as _;
 use reqwest::StatusCode;
 
-use super::PublicGatewayError;
+use super::{AdminGatewayError, PublicGatewayError};
+
+#[tokio::test]
+async fn client_creation_error_includes_inner_cause() {
+    let error = AdminGatewayError::ClientCreationError(anyhow::anyhow!(
+        "Federation has already been registered"
+    ));
+    let displayed = error.to_string();
+    assert!(
+        displayed.contains("Failed to create a federation client"),
+        "missing outer message: {displayed}"
+    );
+    assert!(
+        displayed.contains("Federation has already been registered"),
+        "missing inner cause: {displayed}"
+    );
+
+    let response = error.into_response();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body reads")
+            .to_vec(),
+    )
+    .expect("valid utf8 body");
+    assert!(
+        body.contains("Federation has already been registered"),
+        "response body missing inner cause: {body}"
+    );
+}
 
 #[tokio::test]
 async fn invariant_errors_return_a_sanitized_internal_error() {

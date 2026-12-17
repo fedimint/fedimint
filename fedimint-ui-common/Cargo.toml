@@ -21,5 +21,8 @@ serde = { workspace = true }
 subtle = { workspace = true }
 tokio = { workspace = true, features = ["net", "time"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [lints]
 workspace = true

@@ -143,7 +143,7 @@ mod tests;
 /// error details are returned to the admin client for debugging purposes.
 #[derive(Debug, Error)]
 pub enum AdminGatewayError {
-    #[error("Failed to create a federation client")]
+    #[error("Failed to create a federation client: {}", .0.fmt_compact())]
     ClientCreationError(anyhow::Error),
     #[error("Failed to remove a federation client: {0}")]
     ClientRemovalError(String),

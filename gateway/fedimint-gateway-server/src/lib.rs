@@ -46,7 +46,7 @@ pub use config::GatewayParameters;
 use config::{DatabaseBackend, GatewayOpts};
 use envs::FM_GATEWAY_SKIP_WAIT_FOR_SYNC_ENV;
 use error::FederationNotConnected;
-use events::ALL_GATEWAY_EVENTS;
+use events::{ALL_GATEWAY_EVENTS, collect_newest_events};
 use federation_manager::FederationManager;
 use fedimint_bip39::{Bip39RootSecretStrategy, Language, Mnemonic};
 use fedimint_bitcoind::bitcoincore::BitcoindClient;
@@ -73,7 +73,7 @@ use fedimint_core::{
     Amount, BitcoinAmountOrAll, PeerId, TieredCounts, crit, fedimint_build_code_version_env,
     get_network_for_address,
 };
-use fedimint_eventlog::{DBTransactionEventLogExt, EventLogId, StructuredPaymentEvents};
+use fedimint_eventlog::StructuredPaymentEvents;
 use fedimint_gateway_common::{
     BackupPayload, ChainSource, CloseChannelsWithPeerRequest, CloseChannelsWithPeerResponse,
     ConnectFedPayload, ConnectPeerRequest, ConnectorType, CreateInvoiceForOperatorPayload,
@@ -2426,22 +2426,6 @@ impl IAdminGateway for Gateway {
     /// Returns information about the Gateway back to the client when requested
     /// via the webserver.
     async fn handle_get_info(&self) -> AdminResult<GatewayInfo> {
-        let GatewayState::Running { lightning_context } = self.get_state().await else {
-            return Ok(GatewayInfo {
-                federations: vec![],
-                federation_fake_scids: None,
-                version_hash: fedimint_build_code_version_env!().to_string(),
-                gateway_state: self.state.read().await.to_string(),
-                lightning_info: LightningInfo::NotConnected,
-                lightning_mode: self.lightning_mode.clone(),
-                registrations: self
-                    .registrations
-                    .iter()
-                    .map(|(k, v)| (k.clone(), (v.endpoint_url.clone(), v.keypair.public_key())))
-                    .collect(),
-            });
-        };
-
         let dbtx = self.gateway_db.begin_transaction_nc().await;
         let federations = self
             .federation_manager
@@ -2460,7 +2444,14 @@ impl IAdminGateway for Gateway {
             })
             .collect();
 
-        let lightning_info = lightning_context.lnrpc.parsed_node_info().await;
+        // Federations stay connected while the Lightning node is unreachable, so only
+        // the Lightning info depends on the gateway running.
+        let lightning_info = match self.get_state().await {
+            GatewayState::Running { lightning_context } => {
+                lightning_context.lnrpc.parsed_node_info().await
+            }
+            _ => LightningInfo::NotConnected,
+        };
 
         Ok(GatewayInfo {
             federations,
@@ -3443,10 +3434,11 @@ impl IAdminGateway for Gateway {
     /// Returns a paginated list of gateway payment-related events, ordered from
     /// newest to oldest.
     ///
-    /// If `event_kinds` is empty, only events matching `ALL_GATEWAY_EVENTS`
-    /// are returned — this is **not** equivalent to "all events". Other
-    /// internal events (e.g. `tx-created`, `NoteCreated`) share the same event
-    /// log and consume IDs, so returned event IDs may be non-contiguous.
+    /// If both `event_kinds` and `module_events` are empty, only events
+    /// matching `ALL_GATEWAY_EVENTS` are returned — this is **not**
+    /// equivalent to "all events". Other internal events (e.g.
+    /// `tx-created`, `NoteCreated`) share the same event log and consume
+    /// IDs, so returned event IDs may be non-contiguous.
     ///
     /// Pagination works backwards from `end_position` (or the log tip if
     /// `None`), returning at most `pagination_size` matching events.
@@ -3457,6 +3449,7 @@ impl IAdminGateway for Gateway {
             pagination_size,
             federation_id,
             event_kinds,
+            module_events,
         }: PaymentLogPayload,
     ) -> AdminResult<PaymentLogResponse> {
         const BATCH_SIZE: u64 = 10_000;
@@ -3468,45 +3461,32 @@ impl IAdminGateway for Gateway {
             })?
             .value();
 
-        // An empty `event_kinds` defaults to gateway payment-related events, not
+        // An empty filter defaults to gateway payment-related events, not
         // "all events". This means returned event IDs may be non-contiguous since
         // other internal events share the same ID space.
-        let event_kinds = if event_kinds.is_empty() {
+        let event_kinds = if event_kinds.is_empty() && module_events.is_empty() {
             ALL_GATEWAY_EVENTS.to_vec()
         } else {
             event_kinds
         };
 
-        let end_position = if let Some(position) = end_position {
-            position
-        } else {
-            let mut dbtx = client.db().begin_transaction_nc().await;
-            dbtx.get_next_event_log_id().await
-        };
+        // `end_position` is inclusive, while the next event log id is just past the
+        // end of the log
+        let log_end = client.get_next_event_log_id().await;
+        let log_end =
+            end_position.map_or(log_end, |position| position.saturating_add(1).min(log_end));
 
-        let mut start_position = end_position.saturating_sub(BATCH_SIZE);
-
-        let mut payment_log = Vec::new();
-
-        while payment_log.len() < pagination_size {
-            let batch = client.get_event_log(Some(start_position), BATCH_SIZE).await;
-            let mut filtered_batch = batch
-                .into_iter()
-                .filter(|e| e.id() <= end_position && event_kinds.contains(&e.as_raw().kind))
-                .collect::<Vec<_>>();
-            filtered_batch.reverse();
-            payment_log.extend(filtered_batch);
-
-            // Compute the start position for the next batch query
-            start_position = start_position.saturating_sub(BATCH_SIZE);
-
-            if start_position == EventLogId::LOG_START {
-                break;
-            }
-        }
-
-        // Truncate the payment log to the expected pagination size
-        payment_log.truncate(pagination_size);
+        let payment_log = collect_newest_events(
+            log_end,
+            pagination_size,
+            BATCH_SIZE,
+            |start, limit| client.get_event_log(Some(start), limit),
+            |entry| {
+                event_kinds.contains(&entry.as_raw().kind)
+                    || module_events.iter().any(|event| event.matches(entry))
+            },
+        )
+        .await;
 
         Ok(PaymentLogResponse(payment_log))
     }

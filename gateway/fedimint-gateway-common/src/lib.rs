@@ -13,6 +13,7 @@ use envs::{
     FM_LND_TIME_PREF_ENV, FM_LND_TLS_CERT_ENV, FM_PORT_LDK,
 };
 use fedimint_core::config::{FederationId, JsonClientConfig};
+use fedimint_core::core::ModuleKind;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::util::{SafeUrl, get_average, get_median};
@@ -377,6 +378,29 @@ pub struct PaymentLogPayload {
     /// events (e.g. `tx-created`, `NoteCreated`) share the same ID space but
     /// are filtered out.
     pub event_kinds: Vec<EventKind>,
+
+    /// Events to return in addition to `event_kinds`, matched on the module
+    /// that logged them as well as on their kind. Several modules log events
+    /// of the same kind (e.g. `payment-send`), which `event_kinds` cannot tell
+    /// apart.
+    ///
+    /// The `ALL_GATEWAY_EVENTS` default only applies if this is empty too.
+    #[serde(default)]
+    pub module_events: Vec<ModuleEvent>,
+}
+
+/// An event kind, as logged by one specific kind of module.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct ModuleEvent {
+    pub module: ModuleKind,
+    pub kind: EventKind,
+}
+
+impl ModuleEvent {
+    pub fn matches(&self, entry: &PersistedLogEntry) -> bool {
+        let entry = entry.as_raw();
+        entry.kind == self.kind && entry.module_kind() == Some(&self.module)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -436,6 +460,21 @@ pub struct ChannelInfo {
     /// fee policy.
     #[serde(default)]
     pub parts_per_million: Option<u64>,
+    /// Set while the channel's funding transaction is awaiting confirmations.
+    /// Such a channel is never `is_active` and its liquidity is not usable yet.
+    #[serde(default)]
+    pub pending_open: Option<PendingOpen>,
+}
+
+/// Progress of a channel that is still opening.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PendingOpen {
+    /// Confirmations of the funding transaction so far. `None` if the backend
+    /// does not report it.
+    pub confirmations: Option<u32>,
+    /// Confirmations needed before the channel can be used. `None` if the
+    /// backend does not report it.
+    pub confirmations_required: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -667,6 +706,9 @@ pub struct PaymentDetails {
     pub direction: PaymentDirection,
     pub status: PaymentStatus,
     pub timestamp_secs: u64,
+    /// The transaction id of an on-chain payment.
+    #[serde(default)]
+    pub txid: Option<bitcoin::Txid>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]

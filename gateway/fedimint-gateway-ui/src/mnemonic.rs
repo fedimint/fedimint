@@ -1,201 +1,319 @@
-use axum::Form;
-use axum::extract::State;
+use std::collections::HashMap;
+use std::fmt::Display;
+
+use axum::extract::{Query, State};
 use axum::http::header;
 use axum::response::{Html, IntoResponse};
+use fedimint_core::config::FederationId;
 use fedimint_ui_common::UiState;
 use fedimint_ui_common::auth::UserAuth;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
-use serde::Deserialize;
 
+use crate::error::RawForm;
 use crate::{DynGatewayApi, MNEMONIC_IFRAME_ROUTE};
 
-/// Form data for revealing the mnemonic
-#[derive(Deserialize)]
-pub struct RevealMnemonicForm {
-    pub password: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IframeTheme {
+    Light,
+    Dark,
 }
 
-/// Renders the mnemonic card with password-protected reveal.
-/// The mnemonic is only displayed after re-authentication, and the form
-/// submits directly to a sandboxed iframe so the mnemonic never passes
-/// through parent page JavaScript.
-pub fn render() -> Markup {
+impl IframeTheme {
+    fn from_opt(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("dark") => Self::Dark,
+            _ => Self::Light,
+        }
+    }
+}
+
+/// Renders the Gateway Secret Phrase card with password-protected reveal.
+/// The form submits directly to a strict `sandbox=""` iframe so the mnemonic
+/// never passes through parent page JavaScript.
+pub(crate) fn render_card() -> Markup {
     html! {
-        div class="card h-100" {
-            div class="card-header dashboard-header" {
-                span { "Gateway Secret Phrase" }
+        section class="card" {
+            div class="card-header" {
+                h3 class="card-title" { "Gateway Secret Phrase" }
+                span class="pill pill--warning" { "Sandboxed" }
             }
 
-            div class="card-body" {
-                // Password form that submits directly to the iframe
+            div class="card-body stack" {
+                p class="secondary" style="margin: 0;" {
+                    "Re-enter your gateway password to reveal your 12-word recovery phrase inside an isolated, script-disabled frame."
+                }
+
                 form
                     id="mnemonic-reveal-form"
                     method="post"
                     action=(MNEMONIC_IFRAME_ROUTE)
                     target="mnemonic-iframe"
-                    class="mb-3"
+                    class="stack"
+                    style="gap: 0.65rem;"
                 {
+                    input type="hidden" id="mnemonic-theme-input" name="theme" value="light";
                     div class="input-group" {
                         input
                             type="password"
+                            id="mnemonic-password-input"
                             name="password"
-                            class="form-control"
+                            class="input"
                             placeholder="Enter password to reveal"
                             autocomplete="current-password"
                             required;
-                        button type="submit" class="btn btn-secondary" {
+                        button type="submit" class="btn btn--primary" {
                             "Show"
                         }
                         button
                             type="button"
-                            class="btn btn-outline-secondary"
-                            onclick="hideMnemonic()"
+                            class="btn"
+                            data-hide-mnemonic="true"
                         {
                             "Hide"
                         }
                     }
                 }
 
-                // Sandboxed iframe - form submits here, scripts disabled
-                // The sandbox attribute with allow-forms is needed to accept form submissions
-                // but scripts remain disabled
+                // Strictly sandboxed iframe: scripts are completely disabled
+                // and the parent page never receives the mnemonic bytes.
                 iframe
                     name="mnemonic-iframe"
                     id="mnemonic-iframe"
                     src=(MNEMONIC_IFRAME_ROUTE)
                     sandbox=""
-                    style="width: 100%; height: 240px; border: 1px solid #dee2e6; border-radius: 0.375rem; background: #fff;"
+                    class="mnemonic-iframe"
                     title="Gateway Secret Phrase"
                 {}
             }
         }
-
-        script {
-            (PreEscaped(r#"
-                function hideMnemonic() {
-                    document.getElementById("mnemonic-iframe").src = "/ui/mnemonic/iframe";
-                    document.querySelector("input[name=password]").value = "";
-                }
-            "#))
-        }
     }
 }
 
-/// Common styles for iframe content
-fn iframe_styles() -> Markup {
-    html! {
-        style {
-            (PreEscaped(r#"
+/// Theme-matched inline styles for the isolated sandboxed iframe.
+fn iframe_styles(theme: IframeTheme) -> Markup {
+    let css = match theme {
+        IframeTheme::Dark => {
+            r#"
+                * { box-sizing: border-box; }
                 body {
                     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
                     margin: 0;
-                    padding: 1rem;
-                    background-color: #fff;
+                    padding: 0.9rem 1rem;
+                    background-color: #0e1219;
+                    color: #f1f6fc;
+                    font-size: 14px;
+                    line-height: 1.45;
                 }
                 ol {
-                    column-count: 2;
+                    display: grid;
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
                     column-gap: 2rem;
-                    font-size: 1.1rem;
-                    padding-left: 1.4rem;
+                    font-size: 0.98rem;
+                    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+                    padding-left: 1.6rem;
                     margin: 0;
                 }
                 li {
-                    margin-bottom: 0.25rem;
+                    margin-bottom: 0.3rem;
+                    color: #f1f6fc;
                 }
+                li::marker { color: #667b99; }
                 .placeholder {
-                    color: #6c757d;
-                    font-style: italic;
+                    color: #98abc4;
+                    font-size: 0.88rem;
                     display: flex;
                     align-items: center;
                     justify-content: center;
-                    height: 100%;
-                    min-height: 200px;
+                    text-align: center;
+                    min-height: 205px;
                 }
                 .error {
-                    color: #dc3545;
-                    padding: 0.75rem;
-                    background-color: #f8d7da;
-                    border: 1px solid #f5c6cb;
-                    border-radius: 0.375rem;
+                    color: #fecaca;
+                    padding: 0.75rem 0.85rem;
+                    background-color: rgba(248, 113, 113, 0.14);
+                    border: 1px solid rgba(248, 113, 113, 0.35);
+                    border-radius: 8px;
+                    font-size: 0.86rem;
                 }
                 .warning {
-                    color: #856404;
-                    padding: 0.75rem;
-                    background-color: #fff3cd;
-                    border: 1px solid #ffeeba;
-                    border-radius: 0.375rem;
-                    margin-bottom: 1rem;
-                    font-size: 0.9rem;
+                    color: #fde68a;
+                    padding: 0.65rem 0.8rem;
+                    background-color: rgba(251, 191, 36, 0.12);
+                    border: 1px solid rgba(251, 191, 36, 0.32);
+                    border-radius: 8px;
+                    margin-bottom: 0.85rem;
+                    font-size: 0.82rem;
                 }
-            "#))
-        }
-    }
-}
-
-/// Renders the initial iframe content (placeholder prompting for password)
-fn render_iframe_initial() -> Markup {
-    html! {
-        (DOCTYPE)
-        html {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1.0";
-                (iframe_styles())
-            }
-            body {
-                div class="placeholder" {
-                    "Enter your password to reveal the secret phrase"
+                .legacy {
+                    margin-top: 0.9rem;
+                    color: #fde68a;
+                    padding: 0.65rem 0.8rem;
+                    background-color: rgba(251, 191, 36, 0.12);
+                    border: 1px solid rgba(251, 191, 36, 0.35);
+                    border-radius: 8px;
+                    font-size: 0.8rem;
                 }
-            }
+                .legacy ul {
+                    margin: 0.4rem 0 0;
+                    padding-left: 1.15rem;
+                    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+                    font-size: 0.74rem;
+                    word-break: break-all;
+                }
+            "#
         }
-    }
-}
-
-/// Renders the iframe content with the revealed mnemonic
-fn render_iframe_revealed(mnemonic: &[String]) -> Markup {
-    html! {
-        (DOCTYPE)
-        html {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1.0";
-                (iframe_styles())
-            }
-            body {
-                div class="warning" {
-                    "⚠ Never share these words with anyone. Store them securely offline."
+        IframeTheme::Light => {
+            r#"
+                * { box-sizing: border-box; }
+                body {
+                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                    margin: 0;
+                    padding: 0.9rem 1rem;
+                    background-color: #ffffff;
+                    color: #0c1424;
+                    font-size: 14px;
+                    line-height: 1.45;
                 }
                 ol {
-                    @for word in mnemonic {
-                        li { (word) }
+                    display: grid;
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                    column-gap: 2rem;
+                    font-size: 0.98rem;
+                    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+                    padding-left: 1.6rem;
+                    margin: 0;
+                }
+                li {
+                    margin-bottom: 0.3rem;
+                    color: #0c1424;
+                }
+                li::marker { color: #627794; }
+                .placeholder {
+                    color: #627794;
+                    font-size: 0.88rem;
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    text-align: center;
+                    min-height: 205px;
+                }
+                .error {
+                    color: #991b1b;
+                    padding: 0.75rem 0.85rem;
+                    background-color: #fef2f2;
+                    border: 1px solid #fecaca;
+                    border-radius: 8px;
+                    font-size: 0.86rem;
+                }
+                .warning {
+                    color: #92400e;
+                    padding: 0.65rem 0.8rem;
+                    background-color: #fffbeb;
+                    border: 1px solid #fde68a;
+                    border-radius: 8px;
+                    margin-bottom: 0.85rem;
+                    font-size: 0.82rem;
+                }
+                .legacy {
+                    margin-top: 0.9rem;
+                    color: #92400e;
+                    padding: 0.65rem 0.8rem;
+                    background-color: #fffbeb;
+                    border: 1px solid #fcd34d;
+                    border-radius: 8px;
+                    font-size: 0.8rem;
+                }
+                .legacy ul {
+                    margin: 0.4rem 0 0;
+                    padding-left: 1.15rem;
+                    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+                    font-size: 0.74rem;
+                    word-break: break-all;
+                }
+            "#
+        }
+    };
+
+    html! {
+        style {
+            (PreEscaped(css))
+        }
+    }
+}
+
+fn render_iframe_doc(theme: IframeTheme, body: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1.0";
+                (iframe_styles(theme))
+            }
+            body {
+                (body)
+            }
+        }
+    }
+}
+
+fn render_iframe_initial(theme: IframeTheme) -> Markup {
+    render_iframe_doc(
+        theme,
+        html! {
+            div class="placeholder" {
+                "Enter your password above to reveal the 12-word secret phrase."
+            }
+        },
+    )
+}
+
+fn render_iframe_revealed(
+    theme: IframeTheme,
+    mnemonic: &[String],
+    legacy_federations: &[FederationId],
+) -> Markup {
+    render_iframe_doc(
+        theme,
+        html! {
+            div class="warning" {
+                "Never share these words with anyone. Store them securely offline."
+            }
+            // Reads left to right, like the form for entering the words when
+            // recovering a wallet.
+            ol {
+                @for word in mnemonic {
+                    li { (word) }
+                }
+            }
+            @if !legacy_federations.is_empty() {
+                div class="legacy" {
+                    strong { "Legacy Federations Notice: " }
+                    "The following pre-v0.5.0 federation(s) do not derive their secrets from this 12-word mnemonic and cannot be recovered from it alone. Back up their separate database directories or migrate funds out:"
+                    ul {
+                        @for fed_id in legacy_federations {
+                            li { (fed_id.to_string()) }
+                        }
                     }
                 }
             }
-        }
-    }
+        },
+    )
 }
 
-/// Renders the iframe content with an error message
-fn render_iframe_error(message: &str) -> Markup {
-    html! {
-        (DOCTYPE)
-        html {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1.0";
-                (iframe_styles())
+fn render_iframe_error(theme: IframeTheme, message: &str) -> Markup {
+    render_iframe_doc(
+        theme,
+        html! {
+            div class="error" {
+                strong { "Error: " }
+                (message)
             }
-            body {
-                div class="error" {
-                    strong { "Error: " }
-                    (message)
-                }
-            }
-        }
-    }
+        },
+    )
 }
 
-/// Security headers for iframe responses
+/// Security headers for mnemonic iframe responses.
 fn iframe_security_headers() -> [(header::HeaderName, &'static str); 4] {
     [
         (
@@ -211,46 +329,48 @@ fn iframe_security_headers() -> [(header::HeaderName, &'static str); 4] {
     ]
 }
 
-/// Handler for the initial iframe content (GET request).
-/// Returns a placeholder prompting the user to enter their password.
+/// Handler for the initial iframe content (`GET /ui/mnemonic/iframe`).
 pub async fn mnemonic_iframe_handler<E>(
     _state: State<UiState<DynGatewayApi<E>>>,
     _auth: UserAuth,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse
 where
-    E: std::fmt::Display + Send + Sync + 'static,
+    E: Display + Send + Sync + 'static,
 {
-    let markup = render_iframe_initial();
+    let theme = IframeTheme::from_opt(params.get("theme").map(String::as_str));
+    let markup = render_iframe_initial(theme);
     (iframe_security_headers(), Html(markup.into_string())).into_response()
 }
 
-/// Handler for revealing the mnemonic (POST request with password).
-/// Verifies the password and returns the mnemonic if valid.
-pub async fn mnemonic_reveal_handler<E>(
+/// Handler for revealing the mnemonic (`POST /ui/mnemonic/iframe`).
+/// Verifies the password and renders the 12-word mnemonic plus any
+/// `legacy_federations` warning inside the sandboxed frame.
+pub(crate) async fn mnemonic_reveal_handler<E>(
     State(state): State<UiState<DynGatewayApi<E>>>,
     _auth: UserAuth,
-    Form(form): Form<RevealMnemonicForm>,
+    form: RawForm,
 ) -> impl IntoResponse
 where
-    E: std::fmt::Display + Send + Sync + 'static,
+    E: Display + Send + Sync + 'static,
 {
-    // Verify password
-    let password_valid =
-        bcrypt::verify(&form.password, &state.api.get_password_hash()).unwrap_or(false);
+    let theme = IframeTheme::from_opt(form.get_non_empty("theme"));
+    let password = form.get_raw("password");
 
+    let password_valid = bcrypt::verify(password, &state.api.get_password_hash()).unwrap_or(false);
     if !password_valid {
-        let markup = render_iframe_error("Invalid password");
+        let markup = render_iframe_error(theme, "Invalid password. Please try again.");
         return (iframe_security_headers(), Html(markup.into_string())).into_response();
     }
 
-    // Password valid, fetch and display mnemonic
     match state.api.handle_mnemonic_msg().await {
         Ok(response) => {
-            let markup = render_iframe_revealed(&response.mnemonic);
+            let markup =
+                render_iframe_revealed(theme, &response.mnemonic, &response.legacy_federations);
             (iframe_security_headers(), Html(markup.into_string())).into_response()
         }
-        Err(e) => {
-            let markup = render_iframe_error(&format!("Failed to fetch mnemonic: {e}"));
+        Err(err) => {
+            let markup = render_iframe_error(theme, &format!("Failed to fetch mnemonic: {err}"));
             (iframe_security_headers(), Html(markup.into_string())).into_response()
         }
     }

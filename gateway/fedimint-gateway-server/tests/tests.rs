@@ -31,7 +31,9 @@ use fedimint_core::{
 use fedimint_dummy_client::{DummyClientInit, DummyClientModule};
 use fedimint_dummy_server::DummyInit;
 use fedimint_eventlog::{Event, EventLogIdPrefixAll, UnorderedEventLogIdPrefixAll};
-use fedimint_gateway_common::{PaymentLogPayload, SetFeesPayload, SetPaymentPolicyPayload};
+use fedimint_gateway_common::{
+    LightningInfo, PaymentLogPayload, SetFeesPayload, SetPaymentPolicyPayload,
+};
 use fedimint_gateway_server::{Gateway, GatewayState};
 use fedimint_gateway_ui::IAdminGateway;
 use fedimint_gw_client::pay::{
@@ -293,6 +295,28 @@ async fn test_gateway_client_pay_valid_invoice() -> anyhow::Result<()> {
             Ok(())
         },
     )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_info_lists_federations_while_lightning_is_disconnected() -> anyhow::Result<()> {
+    single_federation_test(|gateway, _, fed, _, _| async move {
+        gateway
+            .set_gateway_state_out_of_band(GatewayState::Disconnected)
+            .await;
+
+        let info = gateway.handle_get_info().await?;
+        assert_eq!(info.gateway_state, "Disconnected");
+        assert_matches!(info.lightning_info, LightningInfo::NotConnected);
+        assert_eq!(
+            info.federations
+                .iter()
+                .map(|federation| federation.federation_id)
+                .collect::<Vec<_>>(),
+            vec![fed.id()]
+        );
+        Ok(())
+    })
     .await
 }
 
@@ -3071,6 +3095,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
                     pagination_size: 20,
                     federation_id: fed1.id(),
                     event_kinds: vec![],
+                    module_events: vec![],
                 })
                 .await?;
             if transactions.0.len() == 20 {
@@ -3092,6 +3117,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
             pagination_size: 10,
             federation_id: fed1.id(),
             event_kinds: vec![],
+            module_events: vec![],
         })
         .await?;
     assert_eq!(transactions.0.len(), 10);
@@ -3119,6 +3145,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
             pagination_size: 20,
             federation_id: fed1.id(),
             event_kinds: vec![],
+            module_events: vec![],
         })
         .await?;
     assert_eq!(transactions.0.len(), 10);
@@ -3137,6 +3164,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
                         IncomingPaymentSucceeded::KIND,
                         CompleteLightningPaymentSucceeded::KIND,
                     ],
+                    module_events: vec![],
                 })
                 .await?;
             if transactions.0.len() == 2 {

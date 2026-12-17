@@ -392,7 +392,7 @@ impl ServerModule for Lightning {
             .unwrap_or(0);
 
         if let Ok(block_count_vote) = self.get_block_count()
-            && block_count_vote > our_block_count_vote
+            && our_block_count_vote < block_count_vote
         {
             trace!(target: LOG_MODULE_LN, ?block_count_vote, "Proposing block count");
             items.push(LightningConsensusItem::BlockCount(block_count_vote));
