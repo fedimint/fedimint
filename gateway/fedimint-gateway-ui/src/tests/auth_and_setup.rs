@@ -385,6 +385,8 @@ async fn overview_surfaces_treasury_spendable_onchain_version_hash_and_partial_h
     let body = body_string(resp).await;
     assert!(body.contains("Running"));
     assert!(body.contains("#891420"));
+    // app.js relies on this to log Lightning outages in Diagnostics
+    assert!(body.contains("data-gateway-state=\"Running\""));
 
     // When balances fail, Overview still renders federation ecash + structured
     // error card

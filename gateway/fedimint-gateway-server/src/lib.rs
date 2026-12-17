@@ -2426,22 +2426,6 @@ impl IAdminGateway for Gateway {
     /// Returns information about the Gateway back to the client when requested
     /// via the webserver.
     async fn handle_get_info(&self) -> AdminResult<GatewayInfo> {
-        let GatewayState::Running { lightning_context } = self.get_state().await else {
-            return Ok(GatewayInfo {
-                federations: vec![],
-                federation_fake_scids: None,
-                version_hash: fedimint_build_code_version_env!().to_string(),
-                gateway_state: self.state.read().await.to_string(),
-                lightning_info: LightningInfo::NotConnected,
-                lightning_mode: self.lightning_mode.clone(),
-                registrations: self
-                    .registrations
-                    .iter()
-                    .map(|(k, v)| (k.clone(), (v.endpoint_url.clone(), v.keypair.public_key())))
-                    .collect(),
-            });
-        };
-
         let dbtx = self.gateway_db.begin_transaction_nc().await;
         let federations = self
             .federation_manager
@@ -2460,7 +2444,14 @@ impl IAdminGateway for Gateway {
             })
             .collect();
 
-        let lightning_info = lightning_context.lnrpc.parsed_node_info().await;
+        // Federations stay connected while the Lightning node is unreachable, so only
+        // the Lightning info depends on the gateway running.
+        let lightning_info = match self.get_state().await {
+            GatewayState::Running { lightning_context } => {
+                lightning_context.lnrpc.parsed_node_info().await
+            }
+            _ => LightningInfo::NotConnected,
+        };
 
         Ok(GatewayInfo {
             federations,

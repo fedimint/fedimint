@@ -9,9 +9,14 @@
   const THEME_KEY = "fm-gw-theme";
   const UNIT_KEY = "fm-gw-unit";
   const MAX_DIAGNOSTICS = 50;
+  // An error that stays on screen is re-rendered by polling. It is only logged
+  // again if it wasn't seen for this long.
+  const REPEATED_ERROR_MS = 60 * 1000;
 
   const state = {
     diagnostics: [],
+    errorsLastSeen: new Map(),
+    gatewayState: null,
     drawerLocked: false,
     pendingConfirm: null,
   };
@@ -622,6 +627,49 @@
     }
   }
 
+  function markErrorSeen(entry) {
+    const key = JSON.stringify([entry.title, entry.endpoint, entry.details]);
+    const last = state.errorsLastSeen.get(key);
+    const now = Date.now();
+    state.errorsLastSeen.set(key, now);
+    return last !== undefined && now - last < REPEATED_ERROR_MS;
+  }
+
+  /* Logs the error cards within a page or fragment. */
+  function recordErrorCards(root) {
+    const cards = Array.from(root.querySelectorAll("[data-diagnostic]"));
+    if (root.matches && root.matches("[data-diagnostic]")) cards.push(root);
+    cards.forEach(function (card) {
+      let entry;
+      try {
+        entry = JSON.parse(card.getAttribute("data-diagnostic"));
+      } catch (_) {
+        return;
+      }
+      if (!markErrorSeen(entry)) recordError(entry);
+    });
+  }
+
+  /* Logs the loss of the Lightning connection once per outage. */
+  function checkGatewayState() {
+    const strip = document.getElementById("health-status");
+    const current = strip && strip.getAttribute("data-gateway-state");
+    if (!current || current === state.gatewayState) return;
+    const previous = state.gatewayState;
+    state.gatewayState = current;
+    if (current !== "Disconnected") return;
+    recordError({
+      title: "Lightning node disconnected",
+      summary: "The gateway is not connected to its Lightning node.",
+      hint: "Check that the Lightning node is running and reachable. The gateway keeps trying to reconnect.",
+      details: previous
+        ? "Gateway state changed from " + previous + " to " + current
+        : "Gateway state was " + current + " when the page was loaded",
+      endpoint: "/ui/health",
+      silentToast: !previous,
+    });
+  }
+
   function clearDiagnostics() {
     state.diagnostics = [];
     renderDiagnostics();
@@ -1163,6 +1211,8 @@
       syncMnemonicTheme(getTheme());
       syncSendSubmitState(evt.target);
       initInteractiveHelpers(evt.target);
+      recordErrorCards(evt.target);
+      checkGatewayState();
       // Close mobile sidebar after navigating to a new workspace
       if (evt.target && evt.target.id === "app-main") {
         toggleSidebar(false);
@@ -1175,7 +1225,10 @@
     });
 
     document.body.addEventListener("gw:error", function (evt) {
-      if (evt.detail) recordError(evt.detail);
+      if (!evt.detail) return;
+      // The response usually renders this error as a card too
+      markErrorSeen(evt.detail);
+      recordError(evt.detail);
     });
 
     document.body.addEventListener("gw:close-drawer", function () {
@@ -1561,6 +1614,8 @@
     initBip39Validation(document);
     initInteractiveHelpers(document);
     renderDiagnostics();
+    recordErrorCards(document);
+    checkGatewayState();
     wireDelegatedEvents();
     wireHtmxListeners();
   }

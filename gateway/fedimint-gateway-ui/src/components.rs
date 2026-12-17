@@ -2,7 +2,7 @@ use fedimint_gateway_common::LightningInfo;
 use maud::{Markup, PreEscaped, html};
 
 use crate::assets::GATEWAY_ICON_ROUTE;
-use crate::error::{FieldErrors, UiError};
+use crate::error::{FieldErrors, UiError, diagnostics_entry_json};
 use crate::format::format_msats_default;
 use crate::icons;
 
@@ -81,7 +81,7 @@ pub(crate) fn lightning_sync_pill(gateway_state: &str, info: &LightningInfo) -> 
 pub(crate) fn error_card(err: &UiError) -> Markup {
     let diag_text = err.diagnostic_text();
     html! {
-        div class="err-card" role="alert" {
+        div class="err-card" role="alert" data-diagnostic=(diagnostics_entry_json(err)) {
             div class="err-card-head" {
                 div class="err-card-title" {
                     (icons::alert_triangle())

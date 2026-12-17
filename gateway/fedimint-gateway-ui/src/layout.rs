@@ -151,6 +151,8 @@ pub(crate) fn render_health_strip(gateway_state: &str, lightning_info: &Lightnin
             hx-get=(HEALTH_FRAGMENT_ROUTE)
             hx-trigger="every 30s, gw:poll from:body"
             hx-swap="outerHTML"
+            // Lets app.js notice when the Lightning connection is lost
+            data-gateway-state=(gateway_state)
         {
             (gateway_status_pill(gateway_state))
             (lightning_sync_pill(gateway_state, lightning_info))

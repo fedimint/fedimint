@@ -379,3 +379,37 @@ async fn lightning_activity_and_settings_forms_never_return_bare_axum_422() {
     let body = body_string(resp).await;
     assert!(body.contains("Invalid password"));
 }
+
+#[tokio::test]
+async fn error_cards_carry_their_diagnostics_entry() {
+    let api = MockGatewayApi::new(true);
+    api.state.lock().expect("lock").payment_log_result = Err("log <unavailable>".to_owned());
+    let app = test_app(api);
+    let cookie = login_cookie(&app).await;
+
+    let url = format!("/ui/federations/{}", FederationId::dummy());
+    let req = Request::get(url)
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .expect("req");
+    let resp = send_req(&app, req).await;
+    assert!(resp.headers().get("hx-trigger").is_none());
+    let body = body_string(resp).await;
+
+    let attr = body
+        .split_once("data-diagnostic=\"")
+        .expect("error card has a diagnostics entry")
+        .1
+        .split_once('"')
+        .expect("attribute is closed")
+        .0;
+    let json = attr
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let entry: serde_json::Value = serde_json::from_str(&json).expect("entry is valid JSON");
+    assert_eq!(entry["title"], "Could not load recent events");
+    assert_eq!(entry["details"], "log <unavailable>");
+    assert_eq!(entry["silentToast"], true);
+}

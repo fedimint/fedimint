@@ -280,11 +280,9 @@ struct ErrorTriggerPayload<'a> {
     silent_toast: bool,
 }
 
-/// Builds an `HX-Trigger` JSON header value that logs a server-rendered inline
-/// error into the client Diagnostics drawer without popping a duplicate toast.
-pub(crate) fn hx_error_trigger(err: &UiError) -> String {
-    serde_json::json!({
-        "gw:error": ErrorTriggerPayload {
+impl<'a> ErrorTriggerPayload<'a> {
+    fn new(err: &'a UiError) -> Self {
+        Self {
             title: &err.title,
             summary: &err.summary,
             hint: err.hint.as_deref().unwrap_or(""),
@@ -292,6 +290,20 @@ pub(crate) fn hx_error_trigger(err: &UiError) -> String {
             endpoint: &err.endpoint,
             silent_toast: true,
         }
+    }
+}
+
+/// Diagnostics drawer entry for `err` as JSON. Error cards carry it so that
+/// app.js can log cards which are part of a page, where no `HX-Trigger` fires.
+pub(crate) fn diagnostics_entry_json(err: &UiError) -> String {
+    serde_json::json!(ErrorTriggerPayload::new(err)).to_string()
+}
+
+/// Builds an `HX-Trigger` JSON header value that logs a server-rendered inline
+/// error into the client Diagnostics drawer without popping a duplicate toast.
+pub(crate) fn hx_error_trigger(err: &UiError) -> String {
+    serde_json::json!({
+        "gw:error": ErrorTriggerPayload::new(err)
     })
     .to_string()
 }
