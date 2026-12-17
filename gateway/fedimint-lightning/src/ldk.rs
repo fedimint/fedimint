@@ -22,7 +22,9 @@ use ldk_node::config::ChannelConfig;
 use ldk_node::lightning::ln::msgs::SocketAddress;
 use ldk_node::lightning::routing::gossip::{NodeAlias, NodeId};
 use ldk_node::logger::{LogLevel, LogRecord, LogWriter};
-use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
+use ldk_node::payment::{
+    ConfirmationStatus, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::offers::offer::{Offer, OfferId};
 use lightning::routing::router::RouteParametersConfig;
@@ -141,6 +143,10 @@ pub struct GatewayLdkClient {
     /// actual result is still read from `node.payment()` after the wakeup; this
     /// map only signals that a terminal event has arrived.
     pending_payments: Arc<RwLock<HashMap<PaymentId, oneshot::Sender<()>>>>,
+
+    /// On-chain payments sent by this process that LDK does not list yet. LDK
+    /// only records them once it processes the next block or wallet sync.
+    unlisted_onchain_sends: Arc<RwLock<Vec<fedimint_gateway_common::PaymentDetails>>>,
 }
 
 /// Sends a channel's funding outpoint once the channel is pending, or the
@@ -292,6 +298,7 @@ impl GatewayLdkClient {
             outbound_offer_lock_pool: lockable::LockPool::new(),
             pending_channels,
             pending_payments,
+            unlisted_onchain_sends: Arc::new(RwLock::new(Vec::new())),
         })
     }
 
@@ -893,6 +900,23 @@ impl ILnRpcClient for GatewayLdkClient {
             failure_reason: e.to_string(),
         })?;
 
+        // When sending everything the amount is only known once LDK lists the
+        // transaction, since it depends on the fee.
+        if let BitcoinAmountOrAll::Amount(amount) = amount {
+            self.unlisted_onchain_sends.write().await.push(
+                fedimint_gateway_common::PaymentDetails {
+                    payment_hash: None,
+                    preimage: None,
+                    payment_kind: fedimint_gateway_common::PaymentKind::Onchain,
+                    amount: Amount::from_sats(amount.to_sat()),
+                    direction: fedimint_gateway_common::PaymentDirection::Outbound,
+                    status: fedimint_gateway_common::PaymentStatus::Pending,
+                    timestamp_secs: fedimint_core::time::duration_since_epoch().as_secs(),
+                    txid: Some(txid),
+                },
+            );
+        }
+
         Ok(SendOnchainResponse {
             txid: txid.to_string(),
         })
@@ -1216,12 +1240,19 @@ impl ILnRpcClient for GatewayLdkClient {
         start_secs: u64,
         end_secs: u64,
     ) -> Result<ListTransactionsResponse, LightningRpcError> {
-        let transactions = self
+        let mut unlisted_sends = self.unlisted_onchain_sends.write().await;
+        unlisted_sends.retain(|send| {
+            send.txid.is_some_and(|txid| {
+                self.node
+                    .payment(&PaymentId(txid.to_byte_array()))
+                    .is_none()
+            })
+        });
+
+        let mut transactions = self
             .node
             .list_payments_with_filter(|details| {
-                !matches!(details.kind, PaymentKind::Onchain { .. })
-                    && details.latest_update_timestamp >= start_secs
-                    && details.latest_update_timestamp < end_secs
+                (start_secs..end_secs).contains(&details.latest_update_timestamp)
             })
             .iter()
             .map(|details| {
@@ -1233,7 +1264,16 @@ impl ILnRpcClient for GatewayLdkClient {
                     }
                     PaymentDirection::Inbound => fedimint_gateway_common::PaymentDirection::Inbound,
                 };
+                let txid = match &details.kind {
+                    PaymentKind::Onchain { txid, .. } => Some(*txid),
+                    _ => None,
+                };
                 let status = match details.status {
+                    // LDK reports on-chain payments as pending until they are
+                    // beyond reorg depth, LND only until they confirm.
+                    _ if is_confirmed_onchain(&details.kind) => {
+                        fedimint_gateway_common::PaymentStatus::Succeeded
+                    }
                     PaymentStatus::Failed => fedimint_gateway_common::PaymentStatus::Failed,
                     PaymentStatus::Succeeded => fedimint_gateway_common::PaymentStatus::Succeeded,
                     PaymentStatus::Pending => fedimint_gateway_common::PaymentStatus::Pending,
@@ -1250,9 +1290,16 @@ impl ILnRpcClient for GatewayLdkClient {
                     direction,
                     status,
                     timestamp_secs: details.latest_update_timestamp,
+                    txid,
                 }
             })
             .collect::<Vec<_>>();
+        transactions.extend(
+            unlisted_sends
+                .iter()
+                .filter(|send| (start_secs..end_secs).contains(&send.timestamp_secs))
+                .cloned(),
+        );
         Ok(ListTransactionsResponse { transactions })
     }
 
@@ -1480,6 +1527,16 @@ fn channel_push_amount_msats(push_amount_sats: u64) -> Result<Option<u64>, Light
             ),
         }
     })
+}
+
+fn is_confirmed_onchain(kind: &PaymentKind) -> bool {
+    matches!(
+        kind,
+        PaymentKind::Onchain {
+            status: ConfirmationStatus::Confirmed { .. },
+            ..
+        }
+    )
 }
 
 #[cfg(test)]
