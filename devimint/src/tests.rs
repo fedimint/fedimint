@@ -1789,7 +1789,13 @@ pub async fn lightning_gw_reconnect_test(
     let new_lnd = Lnd::new(process_mgr, bitcoind.clone()).await?;
     gw_lnd.set_lightning_node(LightningNode::Lnd(new_lnd.clone()));
 
-    tracing::info!("Retrying info...");
+    // The gateway waits 60 seconds after unannouncing from the federation
+    // before reconnecting to LND. Allow time for both, with one deadline.
+    gw_lnd
+        .client()
+        .lightning_pubkey_with_timeout(Duration::from_secs(90))
+        .await?;
+
     const MAX_RETRIES: usize = 30;
     const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -1927,19 +1933,6 @@ pub async fn do_try_create_and_pay_invoice(
     client: &Client,
     gw_ldk: &Gatewayd,
 ) -> anyhow::Result<()> {
-    // Verify that after the lightning node has restarted, the gateway
-    // automatically reconnects and can query the lightning node
-    // info again.
-    poll("Waiting for info to succeed after restart", || async {
-        gw_lnd
-            .client()
-            .lightning_pubkey()
-            .await
-            .map_err(ControlFlow::Continue)?;
-        Ok(())
-    })
-    .await?;
-
     tracing::info!("Creating invoice....");
     let invoice = ln_invoice(
         client,

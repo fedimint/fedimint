@@ -1,6 +1,10 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::process::Output;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
@@ -11,6 +15,7 @@ use chrono::{DateTime, Utc};
 use esplora_client::Txid;
 use fedimint_core::config::FederationId;
 use fedimint_core::envs::is_env_var_set;
+use fedimint_core::runtime::{sleep, timeout};
 use fedimint_core::secp256k1::PublicKey;
 use fedimint_core::util::{backoff_util, retry};
 use fedimint_core::{Amount, BitcoinAmountOrAll, BitcoinHash};
@@ -25,6 +30,8 @@ use fedimint_lnv2_common::gateway_api::PaymentFee;
 use fedimint_logging::LOG_DEVIMINT;
 use fedimint_testing_core::node_type::LightningNodeType;
 use semver::Version;
+use serde_json::Value;
+use tokio::net::TcpStream;
 use tracing::info;
 
 use crate::cmd;
@@ -39,9 +46,133 @@ use crate::util::{Command, ProcessHandle, ProcessManager, poll, poll_with_timeou
 use crate::vars::utf8;
 use crate::version_constants::{VERSION_0_10_0_ALPHA, VERSION_0_11_0_ALPHA};
 
+#[cfg(test)]
+mod tests;
+
+fn parse_lightning_pubkey(info: &Value) -> Result<Option<PublicKey>> {
+    // Inspect the response rather than inferring its shape from the CLI binary:
+    // mixed-version tests can use a CLI and a gateway from different releases.
+    let (key, field) = match info.get("lightning_info") {
+        Some(state) if state.as_str() == Some("not_connected") => return Ok(None),
+        Some(state) => (
+            state
+                .get("connected")
+                .and_then(|info| info.get("public_key")),
+            "lightning_info.connected.public_key",
+        ),
+        None => match info.get("lightning_pub_key") {
+            Some(Value::Null) => return Ok(None),
+            key => (key, "lightning_pub_key"),
+        },
+    };
+    let key = key
+        .and_then(Value::as_str)
+        .with_context(|| format!("Gateway info must contain a string at {field}"))?;
+    let key = key
+        .parse()
+        .map_err(|_| anyhow!("Gateway info contains an invalid public key at {field}"))?;
+    Ok(Some(key))
+}
+
+async fn is_transient_gateway_info_failure(
+    output: &Output,
+    http_socket: Option<SocketAddr>,
+    recheck_http_once: &mut bool,
+) -> bool {
+    fn is_http_send_error(message: &str) -> bool {
+        message
+            .strip_prefix("Unspecified server error: ")
+            .unwrap_or(message)
+            .starts_with("error sending request for url (")
+    }
+
+    let status = output.status.code();
+    let response = serde_json::from_slice::<Value>(&output.stdout);
+    let (send_error, diagnostic) = if let Ok(error) = &response {
+        let code = error["code"].as_str();
+        if matches!(
+            (status, code),
+            (Some(2), Some("connection_failed")) | (Some(6), Some("timeout"))
+        ) {
+            return true;
+        }
+        let diagnostic = error["error"].as_str().unwrap_or_default();
+        (
+            code == Some("internal") && is_http_send_error(diagnostic),
+            diagnostic,
+        )
+    } else {
+        // Legacy gateway-cli writes a human-readable report to stderr.
+        let diagnostic = std::str::from_utf8(&output.stderr).unwrap_or_default();
+        let send_error = output.stdout.is_empty()
+            && diagnostic
+                .lines()
+                .filter_map(|line| line.strip_prefix("Error: "))
+                .any(is_http_send_error);
+        (send_error, diagnostic)
+    };
+
+    // HTTP connection refusal is not a structured transport error. Some CLI
+    // releases include the refusal, others omit the underlying I/O cause.
+    // Probe only the managed HTTP socket, and only for an HTTP send failure.
+    let Some(socket) = http_socket.filter(|_| status == Some(1) && send_error) else {
+        return false;
+    };
+    if diagnostic.contains("Connection refused (os error ") {
+        return true;
+    }
+    match TcpStream::connect(socket).await {
+        Err(error) => error.kind() == io::ErrorKind::ConnectionRefused,
+        // The listener may have started since the CLI attempt. Recheck once
+        // rather than treating a listening socket as proof of a permanent fault.
+        Ok(_) => std::mem::take(recheck_http_once),
+    }
+}
+
+async fn wait_for_lightning_pubkey<Fut>(
+    readiness_timeout: Duration,
+    http_socket: Option<SocketAddr>,
+    get_info: impl Fn() -> Fut,
+) -> Result<PublicKey>
+where
+    Fut: Future<Output = io::Result<Output>>,
+{
+    timeout(readiness_timeout, async {
+        let mut recheck_http_once = true;
+        loop {
+            let output = get_info()
+                .await
+                .map_err(|_| anyhow!("Could not run gateway-cli info for Lightning readiness"))?;
+            if output.status.success() {
+                let info = serde_json::from_slice(&output.stdout).map_err(|_| {
+                    anyhow!("Gateway CLI returned invalid JSON for Lightning readiness")
+                })?;
+                if let Some(key) = parse_lightning_pubkey(&info)? {
+                    return Ok(key);
+                }
+            } else {
+                anyhow::ensure!(
+                    is_transient_gateway_info_failure(&output, http_socket, &mut recheck_http_once)
+                        .await,
+                    "gateway-cli info exited with {} during Lightning readiness",
+                    output.status
+                );
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "Timed out after {readiness_timeout:?} waiting for the gateway Lightning public key"
+        )
+    })?
+}
+
 #[derive(Debug, Clone)]
 pub struct GatewayClient {
     http_address: String,
+    http_port: u16,
     iroh_node_id: iroh_base::NodeId,
     password: Option<String>,
     use_iroh: bool,
@@ -51,6 +182,7 @@ impl<'a> GatewayClient {
     pub fn new(gw: &'a Gatewayd) -> Self {
         Self {
             http_address: gw.addr.clone(),
+            http_port: gw.gw_port,
             iroh_node_id: gw.node_id,
             password: None,
             use_iroh: false,
@@ -119,21 +251,22 @@ impl<'a> GatewayClient {
     }
 
     pub async fn lightning_pubkey(&self) -> Result<PublicKey> {
-        let info = self.get_info().await?;
-        let gateway_cli_version = crate::util::GatewayCli::version_or_default().await;
-        let lightning_pub_key = if gateway_cli_version < *VERSION_0_10_0_ALPHA {
-            info["lightning_pub_key"]
-                .as_str()
-                .context("lightning_pub_key must be a string")?
-                .to_owned()
-        } else {
-            info["lightning_info"]["connected"]["public_key"]
-                .as_str()
-                .context("lightning_pub_key must be a string")?
-                .to_owned()
-        };
+        self.lightning_pubkey_with_timeout(Duration::from_secs(60))
+            .await
+    }
 
-        Ok(lightning_pub_key.parse()?)
+    pub(crate) async fn lightning_pubkey_with_timeout(
+        &self,
+        readiness_timeout: Duration,
+    ) -> Result<PublicKey> {
+        let http_socket = (!self.use_iroh).then(|| (Ipv4Addr::LOCALHOST, self.http_port).into());
+        wait_for_lightning_pubkey(readiness_timeout, http_socket, || async {
+            // The readiness deadline covers each command as well as the sleeps.
+            // `cmd!` kills the child on cancellation. Capture output directly
+            // so readiness errors never include command arguments or output.
+            cmd!(self, "info").cmd.output().await
+        })
+        .await
     }
 
     pub async fn connect_fed(&self, invite_code: String) -> Result<serde_json::Value> {
