@@ -20,7 +20,7 @@ use crate::{
     DETECT_PAYMENT_TYPE_ROUTE, LIGHTNING_CHANNELS_VIEW_ROUTE, LIGHTNING_NODE_VIEW_ROUTE,
     LIGHTNING_PAYMENTS_VIEW_ROUTE, LIGHTNING_TXS_VIEW_ROUTE, LIGHTNING_WALLET_VIEW_ROUTE,
     LN_ONCHAIN_ADDRESS_ROUTE, OPEN_CHANNEL_ROUTE, PAY_UNIFIED_ROUTE, SEND_ONCHAIN_ROUTE,
-    SET_CHANNEL_FEES_ROUTE, TRANSACTIONS_FRAGMENT_ROUTE,
+    SET_CHANNEL_FEES_ROUTE, TRANSACTIONS_FRAGMENT_ROUTE, WALLET_FRAGMENT_ROUTE,
 };
 
 #[tokio::test]
@@ -680,4 +680,53 @@ async fn onchain_send_form_does_not_suggest_fee_rates() {
     let body = body_string(send_req(&app, req).await).await;
     assert!(body.contains("id=\"onchain-feerate\""));
     assert!(!body.contains("data-fill-target=\"onchain-feerate\""));
+}
+
+#[tokio::test]
+async fn onchain_wallet_polls_until_transactions_confirm() {
+    let api = MockGatewayApi::new(true);
+    let txid = Txid::from_str("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
+        .expect("txid");
+    let app = test_app(api.clone());
+    let cookie = login_cookie(&app).await;
+    let fragment = async |query: &str, status: Option<PaymentStatus>| {
+        let transactions = status
+            .map(|status| PaymentDetails {
+                payment_hash: None,
+                preimage: None,
+                payment_kind: PaymentKind::Onchain,
+                amount: Amount::from_sats(77_777),
+                direction: PaymentDirection::Outbound,
+                status,
+                timestamp_secs: 1_000,
+                txid: Some(txid),
+            })
+            .into_iter()
+            .collect();
+        api.state.lock().expect("lock").transactions_result =
+            Ok(ListTransactionsResponse { transactions });
+        let req = Request::get(format!("{WALLET_FRAGMENT_ROUTE}{query}"))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("req");
+        let resp = send_req(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        body_string(resp).await
+    };
+
+    assert!(!fragment("", None).await.contains("every 5s"));
+    let pending = fragment("", Some(PaymentStatus::Pending)).await;
+    assert!(pending.contains("every 5s"));
+    let succeeded = fragment("", Some(PaymentStatus::Succeeded)).await;
+    assert!(!succeeded.contains("every 5s"));
+
+    // A sent transaction keeps its receipt, and is polled for until it is
+    // listed and confirmed.
+    let receipt = format!("?receipt_txid={txid}");
+    let unlisted = fragment(&receipt, None).await;
+    assert!(unlisted.contains("On-Chain Transaction Broadcast"));
+    assert!(unlisted.contains(&format!("hx-get=\"{WALLET_FRAGMENT_ROUTE}{receipt}\"")));
+    let confirmed = fragment(&receipt, Some(PaymentStatus::Succeeded)).await;
+    assert!(confirmed.contains("On-Chain Transaction Broadcast"));
+    assert!(!confirmed.contains("every 5s"));
 }

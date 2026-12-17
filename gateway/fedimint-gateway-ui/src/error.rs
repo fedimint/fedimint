@@ -296,6 +296,27 @@ pub(crate) fn hx_error_trigger(err: &UiError) -> String {
     .to_string()
 }
 
+/// Response header that closes the action drawer and shows a toast.
+///
+/// It must fire after the swap: closing the drawer detaches the submitting
+/// form, and htmx resolves out-of-band targets from that form's root, so
+/// closing it first (`HX-Trigger`) silently drops the page updates.
+pub(crate) fn close_drawer_and_toast(
+    kind: &str,
+    title: &str,
+    message: &str,
+) -> [(&'static str, String); 1] {
+    let events = serde_json::json!({
+        "gw:close-drawer": true,
+        "gw:toast": {
+            "kind": kind,
+            "title": title,
+            "message": message,
+        }
+    });
+    [("HX-Trigger-After-Swap", events.to_string())]
+}
+
 /// Builds an `HX-Trigger` JSON header value to display a floating toast.
 pub(crate) fn hx_toast_trigger(kind: &str, title: &str, message: &str) -> String {
     serde_json::json!({

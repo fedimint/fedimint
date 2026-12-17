@@ -1,25 +1,30 @@
 use std::fmt::Display;
 use std::str::FromStr as _;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse};
-use bitcoin::Address;
 use bitcoin::address::NetworkUnchecked;
+use bitcoin::{Address, Txid};
 use fedimint_core::BitcoinAmountOrAll;
-use fedimint_gateway_common::{GatewayBalances, PaymentDetails, PaymentKind, SendOnchainRequest};
+use fedimint_gateway_common::{
+    GatewayBalances, PaymentDetails, PaymentKind, PaymentStatus, SendOnchainRequest,
+};
 use fedimint_logging::LOG_GATEWAY_UI;
 use fedimint_ui_common::UiState;
 use fedimint_ui_common::auth::UserAuth;
 use maud::{Markup, PreEscaped, html};
+use serde::Deserialize;
 use tracing::debug;
 
 use crate::components::{amount_span, banner, error_card, field_error, submit_button};
-use crate::error::{FieldErrors, RawForm, UiError, hx_error_trigger, render_qr_svg};
+use crate::error::{
+    FieldErrors, RawForm, UiError, close_drawer_and_toast, hx_error_trigger, render_qr_svg,
+};
 use crate::format::abbreviate_middle;
 use crate::layout::{ActiveNav, render_page};
+use crate::lightning::load_lightning_shell;
 use crate::lightning::transactions::{SECS_30D, fetch_recent_transactions, render_transaction_row};
-use crate::lightning::{close_drawer_and_toast, load_lightning_shell};
 use crate::{
     DynGatewayApi, LIGHTNING_TXS_VIEW_ROUTE, LIGHTNING_WALLET_VIEW_ROUTE, LN_ONCHAIN_ADDRESS_ROUTE,
     SEND_ONCHAIN_ROUTE, WALLET_FRAGMENT_ROUTE, icons,
@@ -94,28 +99,53 @@ pub(crate) async fn wallet_view_handler<E: Display>(
     render_page(&headers, &ctx, content).into_response()
 }
 
+#[derive(Deserialize)]
+pub(crate) struct WalletFragmentParams {
+    /// Transaction whose broadcast receipt should stay visible.
+    receipt_txid: Option<Txid>,
+}
+
 /// Refreshes the on-chain wallet hero and recent activity (`GET
 /// /ui/wallet/fragment`).
 pub(crate) async fn wallet_fragment_handler<E: Display>(
     State(state): State<UiState<DynGatewayApi<E>>>,
     _auth: UserAuth,
+    Query(params): Query<WalletFragmentParams>,
 ) -> Html<String> {
     let balances_result = state.api.handle_get_balances_msg().await;
     let recent_txs = fetch_recent_onchain_txs(&state.api).await;
-    Html(render_wallet_container(&balances_result, &recent_txs, None, false).into_string())
+    Html(
+        render_wallet_container(&balances_result, &recent_txs, params.receipt_txid, false)
+            .into_string(),
+    )
 }
 
 fn render_wallet_container<E: Display>(
     balances_result: &Result<GatewayBalances, E>,
     recent_txs: &Result<Vec<PaymentDetails>, E>,
-    receipt_txid: Option<&str>,
+    receipt_txid: Option<Txid>,
     oob: bool,
 ) -> Markup {
+    let awaits_confirmation = recent_txs.as_ref().is_ok_and(|txs| {
+        // A transaction that was just sent may not be listed yet.
+        let receipt_unlisted =
+            receipt_txid.is_some_and(|txid| txs.iter().all(|tx| tx.txid != Some(txid)));
+        receipt_unlisted || txs.iter().any(|tx| tx.status == PaymentStatus::Pending)
+    });
+    let poll_route = match receipt_txid {
+        Some(txid) => format!("{WALLET_FRAGMENT_ROUTE}?receipt_txid={txid}"),
+        None => WALLET_FRAGMENT_ROUTE.to_owned(),
+    };
+
     html! {
         div
             id="wallet-container"
             class="stack"
             hx-swap-oob=[if oob { Some("outerHTML:#wallet-container") } else { None }]
+            // Poll only while a transaction is unconfirmed.
+            hx-get=[awaits_confirmation.then_some(poll_route)]
+            hx-trigger=[awaits_confirmation.then_some("every 5s")]
+            hx-swap=[awaits_confirmation.then_some("outerHTML")]
         {
             @if let Some(txid) = receipt_txid {
                 div class="receipt-card" role="status" {
@@ -501,7 +531,7 @@ pub(crate) async fn send_onchain_handler<E: Display>(
                 "On-chain transaction sent",
                 &format!("TxID: {}", abbreviate_middle(&txid_str, 10, 10)),
             );
-            let oob_wallet = render_wallet_container(&balances, &recent_txs, Some(&txid_str), true);
+            let oob_wallet = render_wallet_container(&balances, &recent_txs, Some(txid), true);
             let body = html! {
                 (oob_wallet)
                 (banner("success", Some("On-Chain Transaction Broadcast"), &format!("TxID: {txid_str}")))

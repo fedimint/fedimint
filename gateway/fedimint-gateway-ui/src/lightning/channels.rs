@@ -19,10 +19,10 @@ use tracing::debug;
 use crate::components::{
     amount_span, banner, copyable_inline, error_card, field_error, submit_button,
 };
-use crate::error::{FieldErrors, RawForm, UiError, hx_error_trigger};
+use crate::error::{FieldErrors, RawForm, UiError, close_drawer_and_toast, hx_error_trigger};
 use crate::format::{abbreviate_middle, format_with_commas};
 use crate::layout::{ActiveNav, render_page};
-use crate::lightning::{close_drawer_and_toast, load_lightning_shell, render_connect_peer_drawer};
+use crate::lightning::{load_lightning_shell, render_connect_peer_drawer};
 use crate::{
     CHANNEL_FRAGMENT_ROUTE, CLOSE_CHANNEL_ROUTE, DynGatewayApi, LIGHTNING_CHANNELS_VIEW_ROUTE,
     OPEN_CHANNEL_ROUTE, SET_CHANNEL_FEES_ROUTE, icons,

@@ -13,7 +13,9 @@ use fedimint_ui_common::auth::UserAuth;
 use maud::{Markup, html};
 
 use crate::components::{amount_span, banner, error_card, field_error, submit_button};
-use crate::error::{FieldErrors, RawForm, UiError, hx_error_trigger, hx_toast_trigger};
+use crate::error::{
+    FieldErrors, RawForm, UiError, close_drawer_and_toast, hx_error_trigger, hx_toast_trigger,
+};
 use crate::federations::{fetch_balance_oob_or_warning, render_balance_display};
 use crate::{DynGatewayApi, RECEIVE_ECASH_ROUTE, SPEND_ECASH_ROUTE, icons};
 
@@ -407,6 +409,18 @@ pub(crate) async fn receive_ecash_handler<E: Display>(
                 ),
             };
 
+            let toast_title = "Ecash received";
+            let toast_message = format!("Credited {} to federation balance.", response.amount);
+            // Keep the drawer open if it has a warning to show.
+            let trigger = if balance_warning.is_none() {
+                close_drawer_and_toast("success", toast_title, &toast_message)
+            } else {
+                [(
+                    "HX-Trigger",
+                    hx_toast_trigger("success", toast_title, &toast_message),
+                )]
+            };
+
             let result_markup = html! {
                 div class="stack" {
                     div class="receipt-card" {
@@ -420,12 +434,6 @@ pub(crate) async fn receive_ecash_handler<E: Display>(
                     }
                 }
             };
-
-            let toast = hx_toast_trigger(
-                "success",
-                "Ecash received",
-                &format!("Credited {} to federation balance.", response.amount),
-            );
 
             let body = if let Some(fid) = card_fed_id {
                 html! {
@@ -443,7 +451,7 @@ pub(crate) async fn receive_ecash_handler<E: Display>(
                 }
             };
 
-            ([("HX-Trigger", toast)], Html(body.into_string())).into_response()
+            (trigger, Html(body.into_string())).into_response()
         }
         Err(err) => {
             let ui_err =

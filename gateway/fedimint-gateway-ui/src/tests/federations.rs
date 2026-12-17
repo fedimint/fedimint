@@ -319,9 +319,34 @@ async fn spend_and_receive_ecash_handle_v1_and_v2_notes_and_leave_federation() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()
+            .get("hx-trigger-after-swap")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("gw:close-drawer"))
+    );
     let body = body_string(resp).await;
     assert!(body.contains("Ecash received successfully"));
     assert!(body.contains(&format!("id=\"fed-balance-{fed_id}\"")));
+
+    // The drawer stays open to show that the balance could not be refreshed
+    let balances = std::mem::replace(
+        &mut api.state.lock().expect("lock").balances,
+        Err("backend unreachable".to_owned()),
+    );
+    let resp = send_req(
+        &app,
+        post_form(
+            RECEIVE_ECASH_ROUTE,
+            &cookie,
+            &format!("federation_id={fed_id}&notes={v1_notes}"),
+        ),
+    )
+    .await;
+    assert!(resp.headers().get("hx-trigger-after-swap").is_none());
+    let body = body_string(resp).await;
+    assert!(body.contains("Balance display could not refresh"));
+    api.state.lock().expect("lock").balances = balances;
 
     // Receive ecash (v2 ECash)
     let v2_notes = base32::encode_prefixed(
