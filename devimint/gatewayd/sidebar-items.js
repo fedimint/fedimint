@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["GatewayClient","Gatewayd"]};
+window.SIDEBAR_ITEMS = {"fn":["is_transient_gateway_info_failure","parse_lightning_pubkey","wait_for_lightning_pubkey"],"struct":["GatewayClient","Gatewayd"]};
