@@ -113,9 +113,12 @@ pub(crate) fn render_peers_tab(
     }
 }
 
-pub(crate) fn render_notes_tab<E: Display>(note_summary: &Result<TieredCounts, E>) -> Markup {
+pub(crate) fn render_notes_tab<E: Display>(
+    note_summary: &Result<TieredCounts, E>,
+    oob: bool,
+) -> Markup {
     html! {
-        section class="card" {
+        section id="fed-notes-card" class="card" hx-swap-oob=[oob.then_some("true")] {
             div class="card-header" {
                 h3 class="card-title" { "Ecash Note Denominations" }
             }

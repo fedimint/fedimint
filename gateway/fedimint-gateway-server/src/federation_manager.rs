@@ -21,7 +21,7 @@ use fedimint_gwv2_client::{GatewayClientModuleV2, GatewayOperationMetaV2};
 use fedimint_logging::LOG_GATEWAY;
 use fedimint_mint_client::MintClientModule;
 use fedimint_mintv2_client::MintClientModule as MintV2ClientModule;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::{AdminGatewayError, FederationNotConnected};
 use crate::{AdminResult, Registration};
@@ -426,7 +426,7 @@ impl FederationManager {
                 "No mint module available"
             )));
         };
-        info!(target: LOG_GATEWAY, ?counts, "Note counts");
+        debug!(target: LOG_GATEWAY, ?counts, "Note counts");
         Ok(counts)
     }
 

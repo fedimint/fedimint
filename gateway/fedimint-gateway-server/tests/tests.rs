@@ -3071,6 +3071,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
                     pagination_size: 20,
                     federation_id: fed1.id(),
                     event_kinds: vec![],
+                    module_events: vec![],
                 })
                 .await?;
             if transactions.0.len() == 20 {
@@ -3092,6 +3093,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
             pagination_size: 10,
             federation_id: fed1.id(),
             event_kinds: vec![],
+            module_events: vec![],
         })
         .await?;
     assert_eq!(transactions.0.len(), 10);
@@ -3119,6 +3121,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
             pagination_size: 20,
             federation_id: fed1.id(),
             event_kinds: vec![],
+            module_events: vec![],
         })
         .await?;
     assert_eq!(transactions.0.len(), 10);
@@ -3137,6 +3140,7 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
                         IncomingPaymentSucceeded::KIND,
                         CompleteLightningPaymentSucceeded::KIND,
                     ],
+                    module_events: vec![],
                 })
                 .await?;
             if transactions.0.len() == 2 {

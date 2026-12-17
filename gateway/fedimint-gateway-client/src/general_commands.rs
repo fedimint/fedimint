@@ -167,6 +167,7 @@ impl GeneralCommands {
                         pagination_size,
                         federation_id,
                         event_kinds,
+                        module_events: Vec::new(),
                     },
                 )
                 .await?;

@@ -2,9 +2,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use bitcoin::Network;
 use fedimint_core::config::FederationId;
+use fedimint_core::core::ModuleKind;
 use fedimint_core::util::SafeUrl;
 use fedimint_eventlog::{Event, EventKind, EventLogId, PersistedLogEntry};
-use fedimint_gateway_common::{ChainSource, MnemonicResponse, PaymentLogResponse};
+use fedimint_gateway_common::{ChainSource, MnemonicResponse, ModuleEvent, PaymentLogResponse};
 use fedimint_gwv2_client::events::OutgoingPaymentSucceeded;
 use fedimint_wallet_client::events::DepositConfirmed;
 
@@ -16,7 +17,7 @@ use crate::{
     SETTINGS_VIEW_ROUTE, STOP_GATEWAY_ROUTE,
 };
 
-fn sample_log_entry(id: u64, kind: EventKind, ts_usecs: u64) -> PersistedLogEntry {
+pub(super) fn sample_log_entry(id: u64, kind: EventKind, ts_usecs: u64) -> PersistedLogEntry {
     serde_json::from_value(serde_json::json!({
         "id": id,
         "kind": kind.to_string(),
@@ -39,7 +40,7 @@ async fn activity_page_and_payment_log_filters_and_pagination() {
     let app = test_app(api.clone());
     let cookie = login_cookie(&app).await;
 
-    // 1. Activity page renders 24h KPIs, 11 filter kinds, and preloaded events
+    // 1. Activity page renders 24h KPIs, filter kinds, and preloaded events
     let req = Request::get(ACTIVITY_VIEW_ROUTE)
         .header(header::COOKIE, &cookie)
         .body(Body::empty())
@@ -91,6 +92,139 @@ async fn activity_page_and_payment_log_filters_and_pagination() {
     assert_eq!(captured.event_kinds.len(), 2);
     assert_eq!(captured.event_kinds[0], OutgoingPaymentSucceeded::KIND);
     assert_eq!(captured.event_kinds[1], DepositConfirmed::KIND);
+}
+
+fn v2_log_entry(
+    id: u64,
+    module: &str,
+    kind: &str,
+    payload: &serde_json::Value,
+) -> PersistedLogEntry {
+    serde_json::from_value(serde_json::json!({
+        "id": id,
+        "kind": kind,
+        "module": { "kind": module, "id": 4 },
+        "ts_usecs": 1_735_689_600_000_000_u64,
+        "payload": payload
+    }))
+    .expect("valid persisted log entry")
+}
+
+#[tokio::test]
+async fn v2_wallet_and_ecash_events_are_requested_and_rendered() {
+    const OPERATION_ID: &str = "1d662b09df9878da2be6c65fd8a7ca29ae6025c5eda9528b895d524bba843800";
+    const TXID: &str = "5f36ff70756364cafb47bb8664204ac8a2105e86de3ea2b0a781dc7aae908aa9";
+    const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
+    let api = MockGatewayApi::new(true);
+    let fed_id = FederationId::dummy();
+    api.state.lock().expect("lock").payment_log_result = Ok(PaymentLogResponse(vec![
+        v2_log_entry(
+            9,
+            "mintv2",
+            "payment-send",
+            &serde_json::json!({
+                "operation_id": OPERATION_ID, "amount": 5000, "ecash": "spendable-notes"
+            }),
+        ),
+        v2_log_entry(
+            7,
+            "walletv2",
+            "payment-send-update",
+            &serde_json::json!({ "operation_id": OPERATION_ID, "status": { "Success": TXID } }),
+        ),
+        v2_log_entry(
+            5,
+            "walletv2",
+            "payment-send",
+            &serde_json::json!({
+                "operation_id": OPERATION_ID, "address": ADDRESS, "value": 999_242, "fee": 228
+            }),
+        ),
+    ]));
+    let app = test_app(api.clone());
+    let cookie = login_cookie(&app).await;
+
+    for url in [
+        format!("/ui/federations/{fed_id}"),
+        ACTIVITY_VIEW_ROUTE.to_owned(),
+        // Nothing selected means everything
+        format!("{PAYMENT_LOG_ROUTE}?federation_id={fed_id}"),
+    ] {
+        let req = Request::get(&url)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("req");
+        let resp = send_req(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(body.contains("E-cash Spent"), "{url}");
+        assert!(body.contains("Amount: 5 sats"), "{url}");
+        assert!(body.contains("Withdrawal Started"), "{url}");
+        assert!(
+            body.contains("Amount: 999,242 sats · Fee: 228 sats"),
+            "{url}"
+        );
+        assert!(body.contains("Withdrawal Succeeded"), "{url}");
+        assert!(body.contains("txid: 5f36ff...908aa9"), "{url}");
+        assert!(!body.contains("spendable-notes"), "{url}");
+
+        let captured = api
+            .state
+            .lock()
+            .expect("lock")
+            .last_payment_log_payload
+            .take()
+            .expect("payment log payload recorded");
+        assert_eq!(captured.event_kinds.len(), 11, "{url}");
+        assert_eq!(captured.module_events.len(), 7, "{url}");
+        // The v1 modules use this kind too, so it must not be requested by itself
+        assert!(
+            !captured
+                .event_kinds
+                .contains(&EventKind::from("payment-send")),
+            "{url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn module_event_filter_survives_pagination() {
+    let api = MockGatewayApi::new(true);
+    let fed_id = FederationId::dummy();
+    api.state.lock().expect("lock").payment_log_result =
+        Ok(PaymentLogResponse(vec![sample_log_entry(
+            14,
+            DepositConfirmed::KIND,
+            1_735_689_500_000_000,
+        )]));
+    let app = test_app(api.clone());
+    let cookie = login_cookie(&app).await;
+
+    let req = Request::get(format!(
+        "{PAYMENT_LOG_ROUTE}?federation_id={fed_id}&event_kinds=walletv2%2Fpayment-send"
+    ))
+    .header(header::COOKIE, &cookie)
+    .body(Body::empty())
+    .expect("req");
+    let body = body_string(send_req(&app, req).await).await;
+    assert!(body.contains("end_position=13&amp;event_kinds=walletv2%2Fpayment-send"));
+
+    let captured = api
+        .state
+        .lock()
+        .expect("lock")
+        .last_payment_log_payload
+        .clone()
+        .expect("payment log payload recorded");
+    assert!(captured.event_kinds.is_empty());
+    assert_eq!(
+        captured.module_events,
+        vec![ModuleEvent {
+            module: ModuleKind::from_static_str("walletv2"),
+            kind: EventKind::from("payment-send"),
+        }]
+    );
 }
 
 #[tokio::test]

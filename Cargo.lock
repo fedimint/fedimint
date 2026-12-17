@@ -3817,6 +3817,7 @@ dependencies = [
  "fedimint-tbs",
  "fedimint-ui-common",
  "fedimint-wallet-client",
+ "fedimint-walletv2-client",
  "lightning",
  "lightning-invoice",
  "maud",

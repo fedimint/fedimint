@@ -53,8 +53,8 @@ use crate::activity::{activity_view_handler, payment_log_fragment_handler};
 use crate::assets::WithGatewayAssetsExt as _;
 use crate::auth::{login_form_handler, login_submit_handler, logout_handler};
 use crate::federations::{
-    connect_federation_handler, federation_detail_handler, federations_view_handler,
-    leave_federation_handler,
+    connect_federation_handler, federation_activity_fragment_handler, federation_detail_handler,
+    federations_view_handler, leave_federation_handler,
 };
 use crate::lightning::channels::{
     channels_fragment_handler, channels_view_handler, close_channel_handler, open_channel_handler,
@@ -93,6 +93,7 @@ pub(crate) const SETTINGS_VIEW_ROUTE: &str = "/ui/settings";
 
 // Federation action routes
 pub(crate) const CONNECT_FEDERATION_ROUTE: &str = "/ui/federations/join";
+pub(crate) const FEDERATION_ACTIVITY_FRAGMENT_ROUTE: &str = "/ui/federations/{id}/activity";
 pub(crate) const LEAVE_FEDERATION_ROUTE: &str = "/ui/federations/{id}/leave";
 pub(crate) const SET_FEES_ROUTE: &str = "/ui/federation/set-fees";
 pub(crate) const SET_PAYMENT_POLICY_ROUTE: &str = "/ui/federation/set-payment-policy";
@@ -332,6 +333,10 @@ pub fn router<E: Display + Send + Sync + std::fmt::Debug + 'static>(
         .route(HEALTH_FRAGMENT_ROUTE, get(health_fragment_handler))
         .route(FEDERATIONS_VIEW_ROUTE, get(federations_view_handler))
         .route(FEDERATION_DETAIL_VIEW_ROUTE, get(federation_detail_handler))
+        .route(
+            FEDERATION_ACTIVITY_FRAGMENT_ROUTE,
+            get(federation_activity_fragment_handler),
+        )
         .route(CONNECT_FEDERATION_ROUTE, post(connect_federation_handler))
         .route(LEAVE_FEDERATION_ROUTE, post(leave_federation_handler))
         .route(SET_FEES_ROUTE, post(federations::fees::set_fees_handler))

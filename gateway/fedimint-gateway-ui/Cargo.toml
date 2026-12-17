@@ -31,6 +31,7 @@ fedimint-mint-client = { workspace = true }
 fedimint-mintv2-client = { workspace = true }
 fedimint-ui-common = { workspace = true }
 fedimint-wallet-client = { workspace = true }
+fedimint-walletv2-client = { workspace = true }
 lightning = { workspace = true }
 lightning-invoice = { workspace = true }
 maud = { workspace = true }

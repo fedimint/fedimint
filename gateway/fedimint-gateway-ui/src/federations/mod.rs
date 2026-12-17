@@ -22,14 +22,14 @@ use fedimint_ui_common::auth::UserAuth;
 use maud::{Markup, html};
 use serde::{Deserialize, Serialize};
 
-use crate::activity::{render_event_badge, summarize_event_payload};
+use crate::activity::{EventSelection, render_event_badge, summarize_event_payload};
 use crate::components::{amount_span, banner, error_card, field_error, submit_button};
 use crate::error::{FieldErrors, RawForm, UiError, hx_error_trigger, hx_toast_trigger};
 use crate::format::{abbreviate_middle, format_relative_time, format_utc_timestamp_usecs};
 use crate::layout::{ActiveNav, ShellContext, render_page};
 use crate::{
     ACTIVITY_VIEW_ROUTE, CONNECT_FEDERATION_ROUTE, DynGatewayApi, EXPORT_INVITE_CODES_ROUTE,
-    FEDERATIONS_VIEW_ROUTE, icons,
+    FEDERATION_ACTIVITY_FRAGMENT_ROUTE, FEDERATIONS_VIEW_ROUTE, icons,
 };
 
 #[derive(Default, Deserialize)]
@@ -553,15 +553,7 @@ where
     let fed_codes = invite_codes_all.get(&fed_id).unwrap_or(&empty_map);
     let note_summary: Result<TieredCounts, E> =
         state.api.handle_get_note_summary_msg(&fed_id).await;
-    let recent_events: Result<PaymentLogResponse, E> = state
-        .api
-        .handle_payment_log_msg(PaymentLogPayload {
-            end_position: None,
-            pagination_size: 5,
-            federation_id: fed_id,
-            event_kinds: Vec::new(),
-        })
-        .await;
+    let recent_events = fetch_recent_events(&state.api, fed_id).await;
 
     let ctx = ShellContext::from_info(
         ActiveNav::Federation(fed_id),
@@ -718,7 +710,7 @@ fn render_federation_workspace<E: Display>(
             // Row 2: Recent Federation Events + Ecash Note Distribution
             div class="grid-2" {
                 (render_recent_events_card(fed_id, recent_events))
-                (details::render_notes_tab(note_summary))
+                (details::render_notes_tab(note_summary, false))
             }
 
             // Row 3: Guardians & Invite Codes
@@ -770,13 +762,65 @@ fn render_federation_workspace<E: Display>(
     }
 }
 
+async fn fetch_recent_events<E: Display>(
+    api: &DynGatewayApi<E>,
+    federation_id: FederationId,
+) -> Result<PaymentLogResponse, E> {
+    let events = EventSelection::all();
+    api.handle_payment_log_msg(PaymentLogPayload {
+        end_position: None,
+        pagination_size: 5,
+        federation_id,
+        event_kinds: events.event_kinds,
+        module_events: events.module_events,
+    })
+    .await
+}
+
+/// Refreshes the "Recent Federation Activity" card, and along with it the
+/// federation's balance and note denominations
+/// (`GET /ui/federations/{id}/activity`).
+pub(crate) async fn federation_activity_fragment_handler<E: Display>(
+    State(state): State<UiState<DynGatewayApi<E>>>,
+    _auth: UserAuth,
+    Path(federation_id): Path<FederationId>,
+) -> Html<String> {
+    let recent_events = fetch_recent_events(&state.api, federation_id).await;
+    let note_summary = state.api.handle_get_note_summary_msg(&federation_id).await;
+
+    let markup = html! {
+        (render_recent_events_card(federation_id, &recent_events))
+        // Keep showing the last known notes and balance if they can't be loaded.
+        @if let Ok(notes) = &note_summary {
+            // The balance is the sum of the notes. Unlike the balances API, the
+            // note summary doesn't involve the Lightning node, so it is cheap to
+            // poll and also works while the node is down.
+            (render_balance_display(federation_id, notes.total_amount(), true))
+            (details::render_notes_tab(&note_summary, true))
+        }
+    };
+    Html(markup.into_string())
+}
+
 fn render_recent_events_card<E: Display>(
     federation_id: FederationId,
     events_result: &Result<PaymentLogResponse, E>,
 ) -> Markup {
     let activity_href = format!("{ACTIVITY_VIEW_ROUTE}?federation_id={federation_id}");
+    let refresh_href =
+        FEDERATION_ACTIVITY_FRAGMENT_ROUTE.replace("{id}", &federation_id.to_string());
     html! {
-        section class="card" {
+        section
+            id="fed-activity-card"
+            class="card"
+            hx-get=(refresh_href)
+            // Withdrawing, spending and receiving announce their success with a
+            // toast. The delay gives the client time to add the new events to its
+            // log. Polling picks up deposits and Lightning payments.
+            hx-trigger="gw:toast from:body delay:500ms, every 5s"
+            hx-target="this"
+            hx-swap="outerHTML"
+        {
             div class="card-header" {
                 h3 class="card-title" { "Recent Federation Activity" }
                 a
@@ -819,7 +863,7 @@ fn render_recent_events_card<E: Display>(
                             div class="list-row" {
                                 div class="list-row-main" {
                                     div class="list-row-title" {
-                                        (render_event_badge(&raw.kind))
+                                        (render_event_badge(entry))
                                         span class="mono muted" style="font-size: 0.74rem;" {
                                             "#" (u64::from(entry.id()))
                                         }

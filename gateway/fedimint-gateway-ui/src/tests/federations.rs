@@ -1,10 +1,14 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use bitcoin::{Address, Network};
-use fedimint_core::Amount;
 use fedimint_core::base32::{self, FEDIMINT_PREFIX};
 use fedimint_core::config::FederationId;
+use fedimint_core::{Amount, TieredCounts};
+use fedimint_eventlog::Event as _;
+use fedimint_gateway_common::PaymentLogResponse;
+use fedimint_wallet_client::events::WithdrawRequest;
 
+use super::activity_settings::sample_log_entry;
 use super::{
     MockGatewayApi, body_string, login_cookie, post_form, sample_v1_oob_notes, send_req, test_app,
 };
@@ -146,6 +150,66 @@ async fn federation_detail_workspace_renders_action_dock_sections_and_joined_rem
     assert!(body.contains("denom-bar-fill"));
     assert!(body.contains("Danger Zone"));
     assert!(body.contains("Leave Federation"));
+}
+
+#[tokio::test]
+async fn recent_activity_balance_and_notes_refresh_themselves() {
+    let api = MockGatewayApi::new(true);
+    let app = test_app(api.clone());
+    let cookie = login_cookie(&app).await;
+    let fed_id = FederationId::dummy();
+    let fragment_url = format!("/ui/federations/{fed_id}/activity");
+    let get = |url: String| {
+        Request::get(url)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("req")
+    };
+    let refresh_attrs = format!(
+        "hx-get=\"{fragment_url}\" hx-trigger=\"gw:toast from:body delay:500ms, every 5s\""
+    );
+
+    let page = body_string(send_req(&app, get(format!("/ui/federations/{fed_id}"))).await).await;
+    assert!(page.contains(&refresh_attrs));
+    assert!(page.contains("No recent activity yet"));
+    assert!(page.contains("id=\"fed-notes-card\" class=\"card\">"));
+
+    // A failed refresh must not stop later ones, nor replace the last known
+    // balance and notes
+    {
+        let mut state = api.state.lock().expect("lock");
+        state.payment_log_result = Err("log unavailable".to_owned());
+        state.note_summary = Err("notes unavailable".to_owned());
+    }
+    let resp = send_req(&app, get(fragment_url.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let failed = body_string(resp).await;
+    assert!(failed.contains("log unavailable"));
+    assert!(failed.contains(&refresh_attrs));
+    assert!(!failed.contains("hx-swap-oob"));
+
+    {
+        let mut notes = TieredCounts::default();
+        notes.inc(Amount::from_sats(64), 3);
+        let mut state = api.state.lock().expect("lock");
+        state.note_summary = Ok(notes);
+        state.payment_log_result = Ok(PaymentLogResponse(vec![sample_log_entry(
+            14,
+            WithdrawRequest::KIND,
+            1_735_689_500_000_000,
+        )]));
+    }
+    let refreshed = body_string(send_req(&app, get(fragment_url)).await).await;
+    assert!(refreshed.contains("Withdraw Request"));
+    assert!(refreshed.contains(&refresh_attrs));
+    assert!(!refreshed.contains("<html"), "only fragments are returned");
+    assert!(refreshed.contains("id=\"fed-notes-card\" class=\"card\" hx-swap-oob=\"true\""));
+    let balance = refreshed
+        .split_once(&format!("id=\"fed-balance-{fed_id}\""))
+        .expect("balance is refreshed")
+        .1;
+    assert!(balance.contains("hx-swap-oob=\"true\""));
+    assert!(balance.contains("data-msats=\"192000\""));
 }
 
 #[tokio::test]
