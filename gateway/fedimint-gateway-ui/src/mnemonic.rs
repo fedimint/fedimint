@@ -105,8 +105,9 @@ fn iframe_styles(theme: IframeTheme) -> Markup {
                     line-height: 1.45;
                 }
                 ol {
-                    column-count: 2;
-                    column-gap: 1.75rem;
+                    display: grid;
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                    column-gap: 2rem;
                     font-size: 0.98rem;
                     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
                     padding-left: 1.6rem;
@@ -174,8 +175,9 @@ fn iframe_styles(theme: IframeTheme) -> Markup {
                     line-height: 1.45;
                 }
                 ol {
-                    column-count: 2;
-                    column-gap: 1.75rem;
+                    display: grid;
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                    column-gap: 2rem;
                     font-size: 0.98rem;
                     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
                     padding-left: 1.6rem;
@@ -277,6 +279,8 @@ fn render_iframe_revealed(
             div class="warning" {
                 "Never share these words with anyone. Store them securely offline."
             }
+            // Reads left to right, like the form for entering the words when
+            // recovering a wallet.
             ol {
                 @for word in mnemonic {
                     li { (word) }
