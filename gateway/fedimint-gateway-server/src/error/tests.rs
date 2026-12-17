@@ -35,6 +35,18 @@ async fn client_creation_error_includes_inner_cause() {
 }
 
 #[tokio::test]
+async fn client_creation_error_includes_the_whole_cause_chain() {
+    let error = AdminGatewayError::ClientCreationError(anyhow::anyhow!("root").context("outer"));
+
+    let body = to_bytes(error.into_response().into_body(), usize::MAX)
+        .await
+        .expect("response body reads");
+    let body = std::str::from_utf8(&body).expect("valid utf8 body");
+    assert!(body.contains("outer"), "missing outer cause: {body}");
+    assert!(body.contains("root"), "missing root cause: {body}");
+}
+
+#[tokio::test]
 async fn invariant_errors_return_a_sanitized_internal_error() {
     let error =
         PublicGatewayError::Internal(anyhow::anyhow!("configured module did not initialize"));
