@@ -143,7 +143,7 @@
 <a href=#143 id=143 data-nosnippet>143</a>/// error details are returned to the admin client for debugging purposes.
 <a href=#144 id=144 data-nosnippet>144</a></span><span class="attr">#[derive(Debug, Error)]
 <a href=#145 id=145 data-nosnippet>145</a></span><span class="kw">pub enum </span>AdminGatewayError {
-<a href=#146 id=146 data-nosnippet>146</a>    <span class="attr">#[error(<span class="string">"Failed to create a federation client"</span>)]
+<a href=#146 id=146 data-nosnippet>146</a>    <span class="attr">#[error(<span class="string">"Failed to create a federation client: {}"</span>, .<span class="number">0</span>.fmt_compact())]
 <a href=#147 id=147 data-nosnippet>147</a>    </span>ClientCreationError(anyhow::Error),
 <a href=#148 id=148 data-nosnippet>148</a>    <span class="attr">#[error(<span class="string">"Failed to remove a federation client: {0}"</span>)]
 <a href=#149 id=149 data-nosnippet>149</a>    </span>ClientRemovalError(String),

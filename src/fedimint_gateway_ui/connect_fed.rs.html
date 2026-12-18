@@ -379,83 +379,102 @@
 <a href=#379 id=379 data-nosnippet>379</a>                // Set summary
 <a href=#380 id=380 data-nosnippet>380</a>                if (recoveryResults.failed.length === 0) {
 <a href=#381 id=381 data-nosnippet>381</a>                    summaryEl.className = 'alert alert-success';
-<a href=#382 id=382 data-nosnippet>382</a>                    summaryEl.innerHTML = '&lt;strong&gt;Success!&lt;/strong&gt; All federations have been recovered.';
+<a href=#382 id=382 data-nosnippet>382</a>                    setLabeledText(summaryEl, 'Success!', 'All federations have been recovered.');
 <a href=#383 id=383 data-nosnippet>383</a>                } else if (recoveryResults.recovered.length === 0) {
 <a href=#384 id=384 data-nosnippet>384</a>                    summaryEl.className = 'alert alert-danger';
-<a href=#385 id=385 data-nosnippet>385</a>                    summaryEl.innerHTML = '&lt;strong&gt;Error!&lt;/strong&gt; No federations could be recovered. Please try again later.';
+<a href=#385 id=385 data-nosnippet>385</a>                    setLabeledText(summaryEl, 'Error!', 'No federations could be recovered. Please try again later.');
 <a href=#386 id=386 data-nosnippet>386</a>                } else {
 <a href=#387 id=387 data-nosnippet>387</a>                    summaryEl.className = 'alert alert-warning';
-<a href=#388 id=388 data-nosnippet>388</a>                    summaryEl.innerHTML = '&lt;strong&gt;Partial Success!&lt;/strong&gt; Some federations were recovered, but there were failures. Please try again later.';
+<a href=#388 id=388 data-nosnippet>388</a>                    setLabeledText(summaryEl, 'Partial Success!', 'Some federations were recovered, but there were failures. Please try again later.');
 <a href=#389 id=389 data-nosnippet>389</a>                }
 <a href=#390 id=390 data-nosnippet>390</a>
-<a href=#391 id=391 data-nosnippet>391</a>                // Build details
-<a href=#392 id=392 data-nosnippet>392</a>                var details = [];
-<a href=#393 id=393 data-nosnippet>393</a>                if (recoveryResults.recovered.length &gt; 0) {
-<a href=#394 id=394 data-nosnippet>394</a>                    details.push('&lt;p&gt;&lt;strong&gt;Recovered (' + recoveryResults.recovered.length + '):&lt;/strong&gt; ' +
-<a href=#395 id=395 data-nosnippet>395</a>                        recoveryResults.recovered.map(function(r) { return r.name || r.id; }).join(', ') + '&lt;/p&gt;');
-<a href=#396 id=396 data-nosnippet>396</a>                }
-<a href=#397 id=397 data-nosnippet>397</a>                if (recoveryResults.skipped.length &gt; 0) {
-<a href=#398 id=398 data-nosnippet>398</a>                    details.push('&lt;p&gt;&lt;strong&gt;Skipped - Already Joined (' + recoveryResults.skipped.length + '):&lt;/strong&gt; ' +
-<a href=#399 id=399 data-nosnippet>399</a>                        recoveryResults.skipped.join(', ') + '&lt;/p&gt;');
-<a href=#400 id=400 data-nosnippet>400</a>                }
-<a href=#401 id=401 data-nosnippet>401</a>                if (recoveryResults.failed.length &gt; 0) {
-<a href=#402 id=402 data-nosnippet>402</a>                    var failedList = recoveryResults.failed.map(function(f) {
-<a href=#403 id=403 data-nosnippet>403</a>                        return f.id + ' (' + (f.error || 'Unknown error') + ')';
-<a href=#404 id=404 data-nosnippet>404</a>                    }).join(', ');
-<a href=#405 id=405 data-nosnippet>405</a>                    details.push('&lt;p&gt;&lt;strong&gt;Failed (' + recoveryResults.failed.length + '):&lt;/strong&gt; ' + failedList + '&lt;/p&gt;');
-<a href=#406 id=406 data-nosnippet>406</a>                    details.push('&lt;p class="text-muted mt-2"&gt;Please try again later to recover the failed federations.&lt;/p&gt;');
-<a href=#407 id=407 data-nosnippet>407</a>                }
-<a href=#408 id=408 data-nosnippet>408</a>
-<a href=#409 id=409 data-nosnippet>409</a>                detailsEl.innerHTML = details.join('');
-<a href=#410 id=410 data-nosnippet>410</a>            }
-<a href=#411 id=411 data-nosnippet>411</a>            "#</span>))
-<a href=#412 id=412 data-nosnippet>412</a>        }
-<a href=#413 id=413 data-nosnippet>413</a>    )
-<a href=#414 id=414 data-nosnippet>414</a>}
-<a href=#415 id=415 data-nosnippet>415</a>
-<a href=#416 id=416 data-nosnippet>416</a><span class="kw">pub async fn </span>connect_federation_handler&lt;E: Display&gt;(
-<a href=#417 id=417 data-nosnippet>417</a>    headers: HeaderMap,
-<a href=#418 id=418 data-nosnippet>418</a>    State(state): State&lt;UiState&lt;DynGatewayApi&lt;E&gt;&gt;&gt;,
-<a href=#419 id=419 data-nosnippet>419</a>    _auth: UserAuth,
-<a href=#420 id=420 data-nosnippet>420</a>    Form(payload): Form&lt;ConnectFedPayload&gt;,
-<a href=#421 id=421 data-nosnippet>421</a>) -&gt; <span class="kw">impl </span>IntoResponse {
-<a href=#422 id=422 data-nosnippet>422</a>    <span class="kw">let </span>accepts_json = headers
-<a href=#423 id=423 data-nosnippet>423</a>        .get(header::ACCEPT)
-<a href=#424 id=424 data-nosnippet>424</a>        .and_then(|v| v.to_str().ok())
-<a href=#425 id=425 data-nosnippet>425</a>        .map(|v| v.contains(<span class="string">"application/json"</span>))
-<a href=#426 id=426 data-nosnippet>426</a>        .unwrap_or(<span class="bool-val">false</span>);
-<a href=#427 id=427 data-nosnippet>427</a>
-<a href=#428 id=428 data-nosnippet>428</a>    <span class="kw">match </span>state.api.handle_connect_federation(payload).<span class="kw">await </span>{
-<a href=#429 id=429 data-nosnippet>429</a>        <span class="prelude-val">Ok</span>(info) =&gt; {
-<a href=#430 id=430 data-nosnippet>430</a>            <span class="kw">if </span>accepts_json {
-<a href=#431 id=431 data-nosnippet>431</a>                Json(ConnectFedResponse {
-<a href=#432 id=432 data-nosnippet>432</a>                    status: <span class="string">"success"</span>.to_string(),
-<a href=#433 id=433 data-nosnippet>433</a>                    federation_info: <span class="prelude-val">Some</span>(info),
-<a href=#434 id=434 data-nosnippet>434</a>                    error: <span class="prelude-val">None</span>,
-<a href=#435 id=435 data-nosnippet>435</a>                })
-<a href=#436 id=436 data-nosnippet>436</a>                .into_response()
-<a href=#437 id=437 data-nosnippet>437</a>            } <span class="kw">else </span>{
-<a href=#438 id=438 data-nosnippet>438</a>                redirect_success_with_export_reminder(<span class="macro">format!</span>(
-<a href=#439 id=439 data-nosnippet>439</a>                    <span class="string">"Successfully joined {}."</span>,
-<a href=#440 id=440 data-nosnippet>440</a>                    info.federation_name
-<a href=#441 id=441 data-nosnippet>441</a>                        .unwrap_or(<span class="string">"Unnamed Federation"</span>.to_string())
-<a href=#442 id=442 data-nosnippet>442</a>                ))
-<a href=#443 id=443 data-nosnippet>443</a>                .into_response()
-<a href=#444 id=444 data-nosnippet>444</a>            }
-<a href=#445 id=445 data-nosnippet>445</a>        }
-<a href=#446 id=446 data-nosnippet>446</a>        <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#447 id=447 data-nosnippet>447</a>            <span class="kw">let </span>error_msg = <span class="macro">format!</span>(<span class="string">"Failed to join federation: {err}"</span>);
-<a href=#448 id=448 data-nosnippet>448</a>            <span class="kw">if </span>accepts_json {
-<a href=#449 id=449 data-nosnippet>449</a>                Json(ConnectFedResponse {
-<a href=#450 id=450 data-nosnippet>450</a>                    status: <span class="string">"error"</span>.to_string(),
-<a href=#451 id=451 data-nosnippet>451</a>                    federation_info: <span class="prelude-val">None</span>,
-<a href=#452 id=452 data-nosnippet>452</a>                    error: <span class="prelude-val">Some</span>(error_msg),
-<a href=#453 id=453 data-nosnippet>453</a>                })
-<a href=#454 id=454 data-nosnippet>454</a>                .into_response()
-<a href=#455 id=455 data-nosnippet>455</a>            } <span class="kw">else </span>{
-<a href=#456 id=456 data-nosnippet>456</a>                redirect_error(error_msg).into_response()
-<a href=#457 id=457 data-nosnippet>457</a>            }
-<a href=#458 id=458 data-nosnippet>458</a>        }
-<a href=#459 id=459 data-nosnippet>459</a>    }
-<a href=#460 id=460 data-nosnippet>460</a>}
+<a href=#391 id=391 data-nosnippet>391</a>                // Build details. Names and errors can be chosen by a federation, so they
+<a href=#392 id=392 data-nosnippet>392</a>                // must only ever be added as text.
+<a href=#393 id=393 data-nosnippet>393</a>                detailsEl.textContent = '';
+<a href=#394 id=394 data-nosnippet>394</a>                function addDetails(label, text) {
+<a href=#395 id=395 data-nosnippet>395</a>                    var row = document.createElement('p');
+<a href=#396 id=396 data-nosnippet>396</a>                    setLabeledText(row, label, text);
+<a href=#397 id=397 data-nosnippet>397</a>                    detailsEl.appendChild(row);
+<a href=#398 id=398 data-nosnippet>398</a>                }
+<a href=#399 id=399 data-nosnippet>399</a>                if (recoveryResults.recovered.length &gt; 0) {
+<a href=#400 id=400 data-nosnippet>400</a>                    addDetails('Recovered (' + recoveryResults.recovered.length + '):',
+<a href=#401 id=401 data-nosnippet>401</a>                        recoveryResults.recovered.map(function(r) { return r.name || r.id; }).join(', '));
+<a href=#402 id=402 data-nosnippet>402</a>                }
+<a href=#403 id=403 data-nosnippet>403</a>                if (recoveryResults.skipped.length &gt; 0) {
+<a href=#404 id=404 data-nosnippet>404</a>                    addDetails('Skipped - Already Joined (' + recoveryResults.skipped.length + '):',
+<a href=#405 id=405 data-nosnippet>405</a>                        recoveryResults.skipped.join(', '));
+<a href=#406 id=406 data-nosnippet>406</a>                }
+<a href=#407 id=407 data-nosnippet>407</a>                if (recoveryResults.failed.length &gt; 0) {
+<a href=#408 id=408 data-nosnippet>408</a>                    addDetails('Failed (' + recoveryResults.failed.length + '):',
+<a href=#409 id=409 data-nosnippet>409</a>                        recoveryResults.failed.map(function(f) {
+<a href=#410 id=410 data-nosnippet>410</a>                            return f.id + ' (' + (f.error || 'Unknown error') + ')';
+<a href=#411 id=411 data-nosnippet>411</a>                        }).join(', '));
+<a href=#412 id=412 data-nosnippet>412</a>                    var hint = document.createElement('p');
+<a href=#413 id=413 data-nosnippet>413</a>                    hint.className = 'text-muted mt-2';
+<a href=#414 id=414 data-nosnippet>414</a>                    hint.textContent = 'Please try again later to recover the failed federations.';
+<a href=#415 id=415 data-nosnippet>415</a>                    detailsEl.appendChild(hint);
+<a href=#416 id=416 data-nosnippet>416</a>                }
+<a href=#417 id=417 data-nosnippet>417</a>            }
+<a href=#418 id=418 data-nosnippet>418</a>
+<a href=#419 id=419 data-nosnippet>419</a>            // Replaces the content of `el` with a bold label followed by text
+<a href=#420 id=420 data-nosnippet>420</a>            function setLabeledText(el, label, text) {
+<a href=#421 id=421 data-nosnippet>421</a>                var strong = document.createElement('strong');
+<a href=#422 id=422 data-nosnippet>422</a>                strong.textContent = label;
+<a href=#423 id=423 data-nosnippet>423</a>                el.textContent = '';
+<a href=#424 id=424 data-nosnippet>424</a>                el.appendChild(strong);
+<a href=#425 id=425 data-nosnippet>425</a>                el.appendChild(document.createTextNode(' ' + text));
+<a href=#426 id=426 data-nosnippet>426</a>            }
+<a href=#427 id=427 data-nosnippet>427</a>            "#</span>))
+<a href=#428 id=428 data-nosnippet>428</a>        }
+<a href=#429 id=429 data-nosnippet>429</a>    )
+<a href=#430 id=430 data-nosnippet>430</a>}
+<a href=#431 id=431 data-nosnippet>431</a>
+<a href=#432 id=432 data-nosnippet>432</a><span class="kw">pub async fn </span>connect_federation_handler&lt;E: Display&gt;(
+<a href=#433 id=433 data-nosnippet>433</a>    headers: HeaderMap,
+<a href=#434 id=434 data-nosnippet>434</a>    State(state): State&lt;UiState&lt;DynGatewayApi&lt;E&gt;&gt;&gt;,
+<a href=#435 id=435 data-nosnippet>435</a>    _auth: UserAuth,
+<a href=#436 id=436 data-nosnippet>436</a>    Form(payload): Form&lt;ConnectFedPayload&gt;,
+<a href=#437 id=437 data-nosnippet>437</a>) -&gt; <span class="kw">impl </span>IntoResponse {
+<a href=#438 id=438 data-nosnippet>438</a>    <span class="kw">let </span>accepts_json = headers
+<a href=#439 id=439 data-nosnippet>439</a>        .get(header::ACCEPT)
+<a href=#440 id=440 data-nosnippet>440</a>        .and_then(|v| v.to_str().ok())
+<a href=#441 id=441 data-nosnippet>441</a>        .map(|v| v.contains(<span class="string">"application/json"</span>))
+<a href=#442 id=442 data-nosnippet>442</a>        .unwrap_or(<span class="bool-val">false</span>);
+<a href=#443 id=443 data-nosnippet>443</a>
+<a href=#444 id=444 data-nosnippet>444</a>    <span class="kw">match </span>state.api.handle_connect_federation(payload).<span class="kw">await </span>{
+<a href=#445 id=445 data-nosnippet>445</a>        <span class="prelude-val">Ok</span>(info) =&gt; {
+<a href=#446 id=446 data-nosnippet>446</a>            <span class="kw">if </span>accepts_json {
+<a href=#447 id=447 data-nosnippet>447</a>                Json(ConnectFedResponse {
+<a href=#448 id=448 data-nosnippet>448</a>                    status: <span class="string">"success"</span>.to_string(),
+<a href=#449 id=449 data-nosnippet>449</a>                    federation_info: <span class="prelude-val">Some</span>(info),
+<a href=#450 id=450 data-nosnippet>450</a>                    error: <span class="prelude-val">None</span>,
+<a href=#451 id=451 data-nosnippet>451</a>                })
+<a href=#452 id=452 data-nosnippet>452</a>                .into_response()
+<a href=#453 id=453 data-nosnippet>453</a>            } <span class="kw">else </span>{
+<a href=#454 id=454 data-nosnippet>454</a>                redirect_success_with_export_reminder(<span class="macro">format!</span>(
+<a href=#455 id=455 data-nosnippet>455</a>                    <span class="string">"Successfully joined {}."</span>,
+<a href=#456 id=456 data-nosnippet>456</a>                    info.federation_name
+<a href=#457 id=457 data-nosnippet>457</a>                        .unwrap_or(<span class="string">"Unnamed Federation"</span>.to_string())
+<a href=#458 id=458 data-nosnippet>458</a>                ))
+<a href=#459 id=459 data-nosnippet>459</a>                .into_response()
+<a href=#460 id=460 data-nosnippet>460</a>            }
+<a href=#461 id=461 data-nosnippet>461</a>        }
+<a href=#462 id=462 data-nosnippet>462</a>        <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#463 id=463 data-nosnippet>463</a>            <span class="kw">let </span>error_msg = <span class="macro">format!</span>(<span class="string">"Failed to join federation: {err}"</span>);
+<a href=#464 id=464 data-nosnippet>464</a>            <span class="kw">if </span>accepts_json {
+<a href=#465 id=465 data-nosnippet>465</a>                Json(ConnectFedResponse {
+<a href=#466 id=466 data-nosnippet>466</a>                    status: <span class="string">"error"</span>.to_string(),
+<a href=#467 id=467 data-nosnippet>467</a>                    federation_info: <span class="prelude-val">None</span>,
+<a href=#468 id=468 data-nosnippet>468</a>                    error: <span class="prelude-val">Some</span>(error_msg),
+<a href=#469 id=469 data-nosnippet>469</a>                })
+<a href=#470 id=470 data-nosnippet>470</a>                .into_response()
+<a href=#471 id=471 data-nosnippet>471</a>            } <span class="kw">else </span>{
+<a href=#472 id=472 data-nosnippet>472</a>                redirect_error(error_msg).into_response()
+<a href=#473 id=473 data-nosnippet>473</a>            }
+<a href=#474 id=474 data-nosnippet>474</a>        }
+<a href=#475 id=475 data-nosnippet>475</a>    }
+<a href=#476 id=476 data-nosnippet>476</a>}
+<a href=#477 id=477 data-nosnippet>477</a>
+<a href=#478 id=478 data-nosnippet>478</a><span class="attr">#[cfg(test)]
+<a href=#479 id=479 data-nosnippet>479</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>
