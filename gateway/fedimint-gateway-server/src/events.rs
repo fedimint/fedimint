@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,6 +33,42 @@ pub const ALL_GATEWAY_EVENTS: [EventKind; 11] = [
     WithdrawRequest::KIND,
     DepositConfirmed::KIND,
 ];
+
+/// Collects up to `max_events` events accepted by `matches`, newest first, from
+/// the part of the event log before `log_end` (exclusive).
+///
+/// The log is read backwards in batches of up to `batch_size` events, all the
+/// way to its first event if necessary. `fetch` is called with the position to
+/// start reading from and the number of events to read, and returns the events
+/// in log order.
+pub async fn collect_newest_events<Fut>(
+    log_end: EventLogId,
+    max_events: usize,
+    batch_size: u64,
+    fetch: impl Fn(EventLogId, u64) -> Fut,
+    matches: impl Fn(&PersistedLogEntry) -> bool,
+) -> Vec<PersistedLogEntry>
+where
+    Fut: Future<Output = Vec<PersistedLogEntry>>,
+{
+    let mut events = Vec::new();
+    let mut batch_end = log_end;
+
+    while events.len() < max_events && batch_end != EventLogId::LOG_START {
+        let batch_start = batch_end.saturating_sub(batch_size);
+        // The oldest batch may be shorter. Reading a full batch there would return
+        // events that were already collected.
+        let limit = u64::from(batch_end) - u64::from(batch_start);
+
+        let batch = fetch(batch_start, limit).await;
+        events.extend(batch.into_iter().rev().filter(|entry| matches(entry)));
+
+        batch_end = batch_start;
+    }
+
+    events.truncate(max_events);
+    events
+}
 
 /// Searches through the event log for all events that occurred within the
 /// specified time bounds.
@@ -108,3 +145,6 @@ pub async fn get_events_for_duration(
         batch_start = batch_start.saturating_add(BATCH_SIZE);
     }
 }
+
+#[cfg(test)]
+mod tests;

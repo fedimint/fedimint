@@ -7,8 +7,8 @@ use fedimint_core::module::serde_json;
 use fedimint_core::time::now;
 use fedimint_eventlog::{Event, EventKind, EventLogId};
 use fedimint_gateway_common::{
-    FederationInfo, PaymentLogPayload, PaymentLogResponse, PaymentStats, PaymentSummaryPayload,
-    PaymentSummaryResponse,
+    EventFilter, FederationInfo, PaymentLogPayload, PaymentLogResponse, PaymentStats,
+    PaymentSummaryPayload, PaymentSummaryResponse,
 };
 use fedimint_gwv2_client::events::{
     CompleteLightningPaymentSucceeded, IncomingPaymentFailed, IncomingPaymentStarted,
@@ -402,7 +402,7 @@ where
             end_position: params.end_position,
             pagination_size,
             federation_id,
-            event_kinds: event_kinds.clone(),
+            event_kinds: event_kinds.iter().cloned().map(EventFilter::from).collect(),
         })
         .await;
 
