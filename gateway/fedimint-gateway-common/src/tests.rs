@@ -1,4 +1,7 @@
-use super::{ConnectPeerRequest, GatewayBalances, NodeAddress};
+use fedimint_core::core::ModuleKind;
+use fedimint_eventlog::{EventKind, PersistedLogEntry};
+
+use super::{ConnectPeerRequest, EventFilter, GatewayBalances, NodeAddress};
 
 const NODE_PUBKEY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
@@ -95,4 +98,58 @@ fn gateway_balances_spendable_onchain_is_optional() {
     }))
     .expect("balances with the spendable field");
     assert_eq!(current.spendable_onchain_balance_sats, Some(40_000));
+}
+
+#[test]
+fn event_filters_are_written_as_kind_or_module_and_kind() {
+    let any_module: EventFilter = "payment-send".parse().expect("valid filter");
+    assert_eq!(
+        any_module,
+        EventFilter::from(EventKind::from("payment-send"))
+    );
+
+    let walletv2: EventFilter = "walletv2/payment-send".parse().expect("valid filter");
+    assert_eq!(
+        walletv2,
+        EventFilter {
+            module: Some(ModuleKind::from_static_str("walletv2")),
+            kind: EventKind::from("payment-send"),
+        }
+    );
+
+    // JSON uses the same text, so an API caller can keep sending plain kinds
+    for filter in [any_module, walletv2] {
+        let json = serde_json::to_value(&filter).expect("serializes");
+        assert_eq!(json, serde_json::Value::String(filter.to_string()));
+        assert_eq!(
+            serde_json::from_value::<EventFilter>(json).expect("deserializes"),
+            filter
+        );
+    }
+
+    for invalid in ["", "walletv2/", "/payment-send"] {
+        assert!(invalid.parse::<EventFilter>().is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
+fn event_filters_match_on_the_module_only_if_they_name_one() {
+    let entry = |module: Option<&str>| -> PersistedLogEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "kind": "payment-send",
+            "module": module.map(|kind| serde_json::json!({ "kind": kind, "id": 4 })),
+            "ts_usecs": 0,
+            "payload": {}
+        }))
+        .expect("valid log entry")
+    };
+    let filter = |text: &str| text.parse::<EventFilter>().expect("valid filter");
+
+    assert!(filter("payment-send").matches(&entry(Some("mintv2"))));
+    assert!(filter("payment-send").matches(&entry(None)));
+    assert!(filter("mintv2/payment-send").matches(&entry(Some("mintv2"))));
+    assert!(!filter("walletv2/payment-send").matches(&entry(Some("mintv2"))));
+    assert!(!filter("walletv2/payment-send").matches(&entry(None)));
+    assert!(!filter("payment-receive").matches(&entry(Some("mintv2"))));
 }

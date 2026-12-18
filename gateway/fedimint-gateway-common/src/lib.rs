@@ -13,6 +13,7 @@ use envs::{
     FM_LND_TIME_PREF_ENV, FM_LND_TLS_CERT_ENV, FM_PORT_LDK,
 };
 use fedimint_core::config::{FederationId, JsonClientConfig};
+use fedimint_core::core::ModuleKind;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::util::{SafeUrl, get_average, get_median};
@@ -369,14 +370,94 @@ pub struct PaymentLogPayload {
 
     pub federation_id: FederationId,
 
-    /// Filter to only return events of these kinds. If empty, defaults to
+    /// Filter to only return these events. If empty, defaults to
     /// `ALL_GATEWAY_EVENTS` (gateway payment-related events only, not all
     /// events in the log).
     ///
     /// Note: returned event IDs may be non-contiguous because other internal
     /// events (e.g. `tx-created`, `NoteCreated`) share the same ID space but
     /// are filtered out.
-    pub event_kinds: Vec<EventKind>,
+    pub event_kinds: Vec<EventFilter>,
+}
+
+/// Selects payment log events of one kind, either from any module or only
+/// from one kind of module. Several modules log events of the same kind, e.g.
+/// `payment-send` is logged by the v1 and v2 mint and wallet modules.
+///
+/// Written as `kind` for any module, or as `module/kind`, e.g.
+/// `walletv2/payment-send`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventFilter {
+    pub module: Option<ModuleKind>,
+    pub kind: EventKind,
+}
+
+impl EventFilter {
+    pub fn matches(&self, entry: &PersistedLogEntry) -> bool {
+        let entry = entry.as_raw();
+        entry.kind == self.kind
+            && self
+                .module
+                .as_ref()
+                .is_none_or(|module| entry.module_kind() == Some(module))
+    }
+}
+
+impl From<EventKind> for EventFilter {
+    /// Selects events of `kind` from any module.
+    fn from(kind: EventKind) -> Self {
+        Self { module: None, kind }
+    }
+}
+
+impl FromStr for EventFilter {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let (module, kind) = match input.split_once('/') {
+            Some((module, kind)) => (Some(module), kind),
+            None => (None, input),
+        };
+        if kind.is_empty() || module.is_some_and(str::is_empty) {
+            return Err(format!(
+                "Expected an event filter in kind or module/kind format, got '{input}'"
+            ));
+        }
+
+        Ok(Self {
+            module: module.map(ModuleKind::clone_from_str),
+            kind: EventKind::from(kind.to_owned()),
+        })
+    }
+}
+
+impl fmt::Display for EventFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.module {
+            Some(module) => write!(f, "{module}/{}", self.kind),
+            None => write!(f, "{}", self.kind),
+        }
+    }
+}
+
+impl Serialize for EventFilter {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for EventFilter {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

@@ -46,7 +46,7 @@ pub use config::GatewayParameters;
 use config::{DatabaseBackend, GatewayOpts};
 use envs::FM_GATEWAY_SKIP_WAIT_FOR_SYNC_ENV;
 use error::FederationNotConnected;
-use events::ALL_GATEWAY_EVENTS;
+use events::{ALL_GATEWAY_EVENTS, collect_newest_events};
 use federation_manager::FederationManager;
 use fedimint_bip39::{Bip39RootSecretStrategy, Language, Mnemonic};
 use fedimint_bitcoind::bitcoincore::BitcoindClient;
@@ -73,21 +73,21 @@ use fedimint_core::{
     Amount, BitcoinAmountOrAll, PeerId, TieredCounts, crit, fedimint_build_code_version_env,
     get_network_for_address,
 };
-use fedimint_eventlog::{DBTransactionEventLogExt, EventLogId, StructuredPaymentEvents};
+use fedimint_eventlog::StructuredPaymentEvents;
 use fedimint_gateway_common::{
     BackupPayload, ChainSource, CloseChannelsWithPeerRequest, CloseChannelsWithPeerResponse,
     ConnectFedPayload, ConnectPeerRequest, ConnectorType, CreateInvoiceForOperatorPayload,
     CreateOfferPayload, CreateOfferResponse, DepositAddressPayload, DepositAddressRecheckPayload,
-    FederationBalanceInfo, FederationConfig, FederationInfo, GatewayBalances, GatewayFedConfig,
-    GatewayInfo, GetInvoiceRequest, GetInvoiceResponse, LeaveFedPayload, LightningInfo,
-    LightningMode, ListTransactionsPayload, ListTransactionsResponse, MnemonicResponse,
-    OpenChannelRequest, PayInvoiceForOperatorPayload, PayOfferPayload, PayOfferResponse,
-    PaymentLogPayload, PaymentLogResponse, PaymentPolicy, PaymentPolicyGuard, PaymentStats,
-    PaymentSummaryPayload, PaymentSummaryResponse, PeginFromOnchainPayload, ReceiveEcashPayload,
-    ReceiveEcashResponse, RegisteredProtocol, SendOnchainRequest, SetChannelFeesRequest,
-    SetFeesPayload, SetMnemonicPayload, SetPaymentPolicyPayload, SpendEcashPayload,
-    SpendEcashResponse, V1_API_ENDPOINT, WithdrawPayload, WithdrawPreviewPayload,
-    WithdrawPreviewResponse, WithdrawResponse, WithdrawToOnchainPayload,
+    EventFilter, FederationBalanceInfo, FederationConfig, FederationInfo, GatewayBalances,
+    GatewayFedConfig, GatewayInfo, GetInvoiceRequest, GetInvoiceResponse, LeaveFedPayload,
+    LightningInfo, LightningMode, ListTransactionsPayload, ListTransactionsResponse,
+    MnemonicResponse, OpenChannelRequest, PayInvoiceForOperatorPayload, PayOfferPayload,
+    PayOfferResponse, PaymentLogPayload, PaymentLogResponse, PaymentPolicy, PaymentPolicyGuard,
+    PaymentStats, PaymentSummaryPayload, PaymentSummaryResponse, PeginFromOnchainPayload,
+    ReceiveEcashPayload, ReceiveEcashResponse, RegisteredProtocol, SendOnchainRequest,
+    SetChannelFeesRequest, SetFeesPayload, SetMnemonicPayload, SetPaymentPolicyPayload,
+    SpendEcashPayload, SpendEcashResponse, V1_API_ENDPOINT, WithdrawPayload,
+    WithdrawPreviewPayload, WithdrawPreviewResponse, WithdrawResponse, WithdrawToOnchainPayload,
 };
 use fedimint_gateway_server_db::{GatewayDbtxNcExt as _, get_gatewayd_database_migrations};
 pub use fedimint_gateway_ui::IAdminGateway;
@@ -3463,41 +3463,25 @@ impl IAdminGateway for Gateway {
         // "all events". This means returned event IDs may be non-contiguous since
         // other internal events share the same ID space.
         let event_kinds = if event_kinds.is_empty() {
-            ALL_GATEWAY_EVENTS.to_vec()
+            ALL_GATEWAY_EVENTS.map(EventFilter::from).to_vec()
         } else {
             event_kinds
         };
 
-        let end_position = if let Some(position) = end_position {
-            position
-        } else {
-            let mut dbtx = client.db().begin_transaction_nc().await;
-            dbtx.get_next_event_log_id().await
-        };
+        // `end_position` is inclusive, while the next event log id is just past the
+        // end of the log
+        let log_end = client.get_next_event_log_id().await;
+        let log_end =
+            end_position.map_or(log_end, |position| position.saturating_add(1).min(log_end));
 
-        let mut start_position = end_position.saturating_sub(BATCH_SIZE);
-
-        let mut payment_log = Vec::new();
-
-        while payment_log.len() < pagination_size {
-            let batch = client.get_event_log(Some(start_position), BATCH_SIZE).await;
-            let mut filtered_batch = batch
-                .into_iter()
-                .filter(|e| e.id() <= end_position && event_kinds.contains(&e.as_raw().kind))
-                .collect::<Vec<_>>();
-            filtered_batch.reverse();
-            payment_log.extend(filtered_batch);
-
-            // Compute the start position for the next batch query
-            start_position = start_position.saturating_sub(BATCH_SIZE);
-
-            if start_position == EventLogId::LOG_START {
-                break;
-            }
-        }
-
-        // Truncate the payment log to the expected pagination size
-        payment_log.truncate(pagination_size);
+        let payment_log = collect_newest_events(
+            log_end,
+            pagination_size,
+            BATCH_SIZE,
+            |start, limit| client.get_event_log(Some(start), limit),
+            |entry| event_kinds.iter().any(|filter| filter.matches(entry)),
+        )
+        .await;
 
         Ok(PaymentLogResponse(payment_log))
     }
