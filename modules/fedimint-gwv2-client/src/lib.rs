@@ -38,7 +38,7 @@ use fedimint_core::module::{
 };
 use fedimint_core::secp256k1::Keypair;
 use fedimint_core::task::timeout;
-use fedimint_core::time::now;
+use fedimint_core::time::duration_since_epoch;
 use fedimint_core::util::{FmtCompact, Spanned, backoff_util, retry};
 use fedimint_core::{Amount, OutPoint, PeerId, apply, async_trait_maybe_send, secp256k1};
 use fedimint_lightning::{InterceptPaymentResponse, LightningRpcError};
@@ -411,7 +411,7 @@ impl GatewayClientModuleV2 {
         &self,
         payload: SendPaymentPayload,
     ) -> Result<Result<[u8; 32], Signature>, GatewaySendPaymentError> {
-        let operation_start = now();
+        let operation_start_since_epoch = duration_since_epoch();
 
         // The operation id is equal to the contract id which also doubles as the
         // message signed by the gateway via the forfeit signature to forfeit
@@ -536,7 +536,7 @@ impl GatewayClientModuleV2 {
             .log_event(
                 &mut dbtx,
                 OutgoingPaymentStarted {
-                    operation_start,
+                    operation_start_since_epoch,
                     outgoing_contract: payload.contract.clone(),
                     min_contract_amount,
                     invoice_amount: Amount::from_msats(amount),
@@ -679,7 +679,7 @@ impl GatewayClientModuleV2 {
         amount_msat: u64,
         blocks_to_claim_deadline: u32,
     ) -> Result<(), RelayIncomingHtlcError> {
-        let operation_start = now();
+        let operation_start_since_epoch = duration_since_epoch();
         let receive_operation_id = OperationId::from_encodable(&contract);
         let circuit = IncomingCircuitKey {
             incoming_chan_id,
@@ -763,7 +763,7 @@ impl GatewayClientModuleV2 {
                     |_| GatewayOperationMetaV2::role(GatewayOperationRoleV2::Receive),
                     transaction,
                     vec![self.client_ctx.make_event(IncomingPaymentStarted {
-                        operation_start,
+                        operation_start_since_epoch,
                         incoming_contract_commitment: commitment,
                         invoice_amount: Amount::from_msats(amount_msat),
                     })],
@@ -832,7 +832,7 @@ impl GatewayClientModuleV2 {
         amount_msat: u64,
         allow_fresh_dispatch: bool,
     ) -> Result<Option<FinalReceiveState>, RelayDirectSwapError> {
-        let operation_start = now();
+        let operation_start_since_epoch = duration_since_epoch();
 
         let operation_id = OperationId::from_encodable(&contract);
 
@@ -893,7 +893,7 @@ impl GatewayClientModuleV2 {
                 |_| GatewayOperationMetaV2::role(GatewayOperationRoleV2::Receive),
                 transaction,
                 vec![self.client_ctx.make_event(IncomingPaymentStarted {
-                    operation_start,
+                    operation_start_since_epoch,
                     incoming_contract_commitment: commitment,
                     invoice_amount: Amount::from_msats(amount_msat),
                 })],

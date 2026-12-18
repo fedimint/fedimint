@@ -630,8 +630,8 @@ impl ExecutorInner {
         for (state, meta) in active_states {
             trace!(target: LOG_CLIENT_REACTOR, ?state, ?meta, "Starting active state");
 
-            let age = fedimint_core::time::now()
-                .duration_since(meta.created_at)
+            let age = fedimint_core::time::UnixTimestamp::now()
+                .checked_duration_since(meta.created_at)
                 .unwrap_or_default();
             if age > Duration::from_secs(7 * 24 * 3600) {
                 warn!(

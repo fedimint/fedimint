@@ -1,17 +1,11 @@
 use core::fmt;
 use std::ops;
 use std::str::FromStr;
-use std::time::SystemTime;
 
 use fedimint_client_module::module::init::recovery::RecoveryFromHistoryCommon;
 use fedimint_core::core::OperationId;
-use fedimint_core::encoding::{
-    Decodable, DecodeError, Encodable, decode_field_from_finite_reader,
-    decode_legacy_option_system_time_from_finite_reader,
-    decode_legacy_system_time_from_finite_reader, encode_legacy_option_system_time,
-    encode_legacy_system_time, with_decoding_context,
-};
-use fedimint_core::module::registry::ModuleDecoderRegistry;
+use fedimint_core::encoding::{Decodable, Encodable};
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::{TransactionId, impl_db_lookup, impl_db_record};
 use serde::{Deserialize, Serialize};
 use strum_macros::EnumIter;
@@ -125,60 +119,18 @@ pub struct PegInTweakIndexKey(pub TweakIdx);
 #[derive(Clone, Debug, Encodable, Decodable, Serialize)]
 pub struct PegInTweakIndexPrefix;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Encodable, Decodable, Clone, Debug, Serialize)]
 pub struct PegInTweakIndexData {
     /// [`OperationId`] corresponding to this peg-in address.
     pub operation_id: OperationId,
     /// Time the address was allocated (created)
-    pub creation_time: SystemTime,
+    pub creation_time: UnixTimestamp,
     /// Last time the client checked the address for pegins
-    pub last_check_time: Option<SystemTime>,
+    pub last_check_time: Option<UnixTimestamp>,
     /// Next time client is going to checked the address for pegins
-    pub next_check_time: Option<SystemTime>,
+    pub next_check_time: Option<UnixTimestamp>,
     /// All previous on chain outputs claimed for this peg-in address.
     pub claimed: Vec<bitcoin::OutPoint>,
-}
-
-impl Encodable for PegInTweakIndexData {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        self.operation_id.consensus_encode(writer)?;
-        encode_legacy_system_time(&self.creation_time, writer)?;
-        encode_legacy_option_system_time(&self.last_check_time, writer)?;
-        encode_legacy_option_system_time(&self.next_check_time, writer)?;
-        self.claimed.consensus_encode(writer)
-    }
-}
-
-impl Decodable for PegInTweakIndexData {
-    fn consensus_decode_partial_from_finite_reader<D: std::io::Read>(
-        decoder: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            operation_id: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: PegInTweakIndexData{ ... operation_id ... }",
-            )?,
-            creation_time: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: PegInTweakIndexData{ ... creation_time ... }",
-            )?,
-            last_check_time: with_decoding_context(
-                decode_legacy_option_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: PegInTweakIndexData{ ... last_check_time ... }",
-            )?,
-            next_check_time: with_decoding_context(
-                decode_legacy_option_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: PegInTweakIndexData{ ... next_check_time ... }",
-            )?,
-            claimed: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: PegInTweakIndexData{ ... claimed ... }",
-            )?,
-        })
-    }
 }
 
 impl_db_record!(

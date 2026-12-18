@@ -6,6 +6,7 @@ use fedimint_core::db::DbMigrationError;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::secp256k1::{Keypair, PublicKey};
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::{OutPoint, TransactionId, impl_db_lookup, impl_db_record};
 use fedimint_ln_common::{LightningGateway, LightningGatewayRegistration};
 use lightning_invoice::Bolt11Invoice;
@@ -254,7 +255,7 @@ pub(crate) fn get_v3_migrated_state(
                 payload: v0.payload,
                 gateway: v0.gateway,
                 timelock: v0.timelock,
-                funding_time: fedimint_core::time::now(),
+                funding_time: UnixTimestamp::now(),
             };
 
             let new_pay = LightningPayStateMachine {
