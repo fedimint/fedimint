@@ -13,7 +13,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     flakebox = {
-      url = "github:rustshop/flakebox?rev=b36f6b7cb77652c1d4cb7279d8f47fddf07066ae";
+      url = "github:rustshop/flakebox?rev=efb0147943e0f3f6d3bc7b4366116b8544355d93";
       inputs.nixpkgs.follows = "nixpkgs-unstable";
       inputs.fenix.follows = "fenix";
     };
@@ -160,11 +160,14 @@
         flakeboxLib = flakebox.lib.mkLib pkgs {
           # customizations will go here in the future
           config = {
+            # Keep the project-specific complexity policy in .cargo-crap.toml.
+            cargo-crap.config.enable = false;
             direnv.enable = false;
             github.ci = {
               workflows.flakebox-flakehub-publish.enable = false;
             };
             linker.wild.enable = true;
+            vale.enable = false;
 
             toolchain.channel = "stable";
             rust.rustfmt.content = ''
@@ -196,6 +199,14 @@
                   cargo clippy {{ARGS}} --fix
               '';
             };
+
+            just.rules.lint.content = lib.mkForce ''
+              # run lints without requiring Git hooks to be installed
+              lint:
+                #!/usr/bin/env bash
+                set -euo pipefail
+                NO_STASH=true ./misc/git-hooks/pre-commit
+            '';
 
             motd = {
               enable = true;
