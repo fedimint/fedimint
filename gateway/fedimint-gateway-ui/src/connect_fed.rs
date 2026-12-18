@@ -379,34 +379,50 @@ pub fn render(gateway_state: &str) -> Markup {
                 // Set summary
                 if (recoveryResults.failed.length === 0) {
                     summaryEl.className = 'alert alert-success';
-                    summaryEl.innerHTML = '<strong>Success!</strong> All federations have been recovered.';
+                    setLabeledText(summaryEl, 'Success!', 'All federations have been recovered.');
                 } else if (recoveryResults.recovered.length === 0) {
                     summaryEl.className = 'alert alert-danger';
-                    summaryEl.innerHTML = '<strong>Error!</strong> No federations could be recovered. Please try again later.';
+                    setLabeledText(summaryEl, 'Error!', 'No federations could be recovered. Please try again later.');
                 } else {
                     summaryEl.className = 'alert alert-warning';
-                    summaryEl.innerHTML = '<strong>Partial Success!</strong> Some federations were recovered, but there were failures. Please try again later.';
+                    setLabeledText(summaryEl, 'Partial Success!', 'Some federations were recovered, but there were failures. Please try again later.');
                 }
 
-                // Build details
-                var details = [];
+                // Build details. Names and errors can be chosen by a federation, so they
+                // must only ever be added as text.
+                detailsEl.textContent = '';
+                function addDetails(label, text) {
+                    var row = document.createElement('p');
+                    setLabeledText(row, label, text);
+                    detailsEl.appendChild(row);
+                }
                 if (recoveryResults.recovered.length > 0) {
-                    details.push('<p><strong>Recovered (' + recoveryResults.recovered.length + '):</strong> ' +
-                        recoveryResults.recovered.map(function(r) { return r.name || r.id; }).join(', ') + '</p>');
+                    addDetails('Recovered (' + recoveryResults.recovered.length + '):',
+                        recoveryResults.recovered.map(function(r) { return r.name || r.id; }).join(', '));
                 }
                 if (recoveryResults.skipped.length > 0) {
-                    details.push('<p><strong>Skipped - Already Joined (' + recoveryResults.skipped.length + '):</strong> ' +
-                        recoveryResults.skipped.join(', ') + '</p>');
+                    addDetails('Skipped - Already Joined (' + recoveryResults.skipped.length + '):',
+                        recoveryResults.skipped.join(', '));
                 }
                 if (recoveryResults.failed.length > 0) {
-                    var failedList = recoveryResults.failed.map(function(f) {
-                        return f.id + ' (' + (f.error || 'Unknown error') + ')';
-                    }).join(', ');
-                    details.push('<p><strong>Failed (' + recoveryResults.failed.length + '):</strong> ' + failedList + '</p>');
-                    details.push('<p class="text-muted mt-2">Please try again later to recover the failed federations.</p>');
+                    addDetails('Failed (' + recoveryResults.failed.length + '):',
+                        recoveryResults.failed.map(function(f) {
+                            return f.id + ' (' + (f.error || 'Unknown error') + ')';
+                        }).join(', '));
+                    var hint = document.createElement('p');
+                    hint.className = 'text-muted mt-2';
+                    hint.textContent = 'Please try again later to recover the failed federations.';
+                    detailsEl.appendChild(hint);
                 }
+            }
 
-                detailsEl.innerHTML = details.join('');
+            // Replaces the content of `el` with a bold label followed by text
+            function setLabeledText(el, label, text) {
+                var strong = document.createElement('strong');
+                strong.textContent = label;
+                el.textContent = '';
+                el.appendChild(strong);
+                el.appendChild(document.createTextNode(' ' + text));
             }
             "#))
         }
@@ -458,3 +474,6 @@ pub async fn connect_federation_handler<E: Display>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
