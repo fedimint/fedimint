@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bitcoin::hashes::Hash as _;
+use bitcoin::{BlockHash, Txid};
 use fedimint_core::util::SafeUrl;
 use ldk_node::NodeError;
-use ldk_node::payment::PaymentDirection;
+use ldk_node::payment::{
+    ConfirmationStatus, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+};
 use lightning::ln::channelmanager::PaymentId;
 use lockable::LockPool;
 use tokio::sync::{RwLock, oneshot};
@@ -11,7 +15,7 @@ use tokio::sync::{RwLock, oneshot};
 use super::{
     GatewayLdkClient, InboundRegistrationRefusal, LdkClientInitError, MnemonicSource,
     PendingPaymentWakeup, channel_push_amount_msats, check_inbound_registration, get_esplora_url,
-    htlc_completion_error,
+    htlc_completion_error, payment_timestamp_secs,
 };
 use crate::LightningRpcError;
 
@@ -197,4 +201,32 @@ async fn registration_try_lock_is_refused_while_pay_holds_the_hash_lock() {
 
     drop(pay_guard);
     assert!(pool.try_lock(payment_id).is_some());
+}
+
+#[test]
+fn confirmed_onchain_payments_are_dated_by_their_block() {
+    const BLOCK_TIME: u64 = 1_700_000_000;
+    const LAST_UPDATE: u64 = 1_800_000_000;
+    let payment = |status| PaymentDetails {
+        id: PaymentId([1; 32]),
+        kind: PaymentKind::Onchain {
+            txid: Txid::all_zeros(),
+            status,
+        },
+        amount_msat: Some(1_000),
+        fee_paid_msat: None,
+        direction: PaymentDirection::Outbound,
+        status: PaymentStatus::Succeeded,
+        latest_update_timestamp: LAST_UPDATE,
+    };
+
+    let confirmed = payment(ConfirmationStatus::Confirmed {
+        block_hash: BlockHash::all_zeros(),
+        height: 100,
+        timestamp: BLOCK_TIME,
+    });
+    assert_eq!(payment_timestamp_secs(&confirmed), BLOCK_TIME);
+
+    let unconfirmed = payment(ConfirmationStatus::Unconfirmed);
+    assert_eq!(payment_timestamp_secs(&unconfirmed), LAST_UPDATE);
 }

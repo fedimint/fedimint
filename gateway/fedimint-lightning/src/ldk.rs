@@ -1252,7 +1252,7 @@ impl ILnRpcClient for GatewayLdkClient {
         let mut transactions = self
             .node
             .list_payments_with_filter(|details| {
-                (start_secs..end_secs).contains(&details.latest_update_timestamp)
+                (start_secs..end_secs).contains(&payment_timestamp_secs(details))
             })
             .iter()
             .map(|details| {
@@ -1289,7 +1289,7 @@ impl ILnRpcClient for GatewayLdkClient {
                     ),
                     direction,
                     status,
-                    timestamp_secs: details.latest_update_timestamp,
+                    timestamp_secs: payment_timestamp_secs(details),
                     txid,
                 }
             })
@@ -1527,6 +1527,24 @@ fn channel_push_amount_msats(push_amount_sats: u64) -> Result<Option<u64>, Light
             ),
         }
     })
+}
+
+/// The time a payment is listed and filtered by.
+///
+/// For a confirmed on-chain payment this is the time of the block that
+/// confirmed it, so the payment keeps its place when LDK updates the entry,
+/// e.g. after a rescan. Every other payment, including an unconfirmed on-chain
+/// one, uses the time LDK last updated it.
+fn payment_timestamp_secs(details: &PaymentDetails) -> u64 {
+    match details.kind {
+        // LDK documents this as the time the entry was last updated, but sets
+        // it to the confirmation time of the block.
+        PaymentKind::Onchain {
+            status: ConfirmationStatus::Confirmed { timestamp, .. },
+            ..
+        } => timestamp,
+        _ => details.latest_update_timestamp,
+    }
 }
 
 fn is_confirmed_onchain(kind: &PaymentKind) -> bool {
