@@ -1,6 +1,6 @@
 //! Tests against the BIP 445 test vectors, vendored from
-//! <https://github.com/siv2r/bip-frost-signing> (python/vectors) at
-//! commit fae201c2caceeaf76534d994cfc7ddecb051e6e9 (draft v0.14.0).
+//! <https://github.com/bitcoin/bips> (bip-0445/python/vectors) at commit
+//! 8e79e1e8bf09f8e67cc480b8c54df01f9ee24667.
 //!
 //! The nonce generation, deterministic signing and threshold info vectors are
 //! not applicable: we generate nonces from the operating system RNG instead of
@@ -19,8 +19,8 @@ use serde_json::Value;
 
 use crate::{
     AggregatePublicKey, PublicKeyShare, PublicNonce, SecretKeyShare, SecretNonce, SignatureShare,
-    Tweak, TweakContext, aggregate, aggregate_nonce_halves, derive_pk_share, serialize_ids,
-    serialize_point, sign_share, verify, verify_signature_share,
+    Tweak, TweakContext, aggregate, aggregate_nonce_halves, derive_pk_share, is_valid_signing_set,
+    serialize_ids, serialize_point, sign_share, verify, verify_signature_share,
 };
 
 fn bytes(value: &Value) -> Vec<u8> {
@@ -277,6 +277,14 @@ fn test_nonce_agg_vectors() {
         .expect("There are error tests")
     {
         let indices = indices(&test["pubnonce_indices"]);
+
+        // Nonces are only aggregated for a valid signing set, which is never
+        // empty.
+        if indices.is_empty() {
+            assert!(!is_valid_signing_set(&BTreeMap::new()));
+
+            continue;
+        }
 
         let signer_index = test["error"]["signer_index"]
             .as_u64()

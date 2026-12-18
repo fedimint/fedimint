@@ -4,8 +4,8 @@
 //! in BIP 445 over secp256k1, producing BIP340 signatures for use with
 //! taproot. It covers nonce aggregation, signing with BIP 445's tweak context
 //! and signature aggregation and is validated against the corresponding test
-//! vectors of draft v0.14.0 of the BIP (`bip-frost-signing` commit
-//! `fae201c2caceeaf76534d994cfc7ddecb051e6e9`). Deterministic signing and
+//! vectors of BIP 445 as merged into the bips repository (Draft status, commit
+//! `8e79e1e8bf09f8e67cc480b8c54df01f9ee24667`). Deterministic signing and
 //! identifiable aborts are not implemented.
 //!
 //! Signing runs in two broadcast rounds among the signing set: exchange of
