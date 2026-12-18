@@ -21,7 +21,9 @@ use serde::de::DeserializeOwned;
 use tracing::trace;
 
 use self::endpoint::build_iroh_endpoint;
-use super::IP2PConnector;
+#[cfg(test)]
+use super::handshake_gate::HandshakeGate;
+use super::{IP2PConnector, IncomingHandshake};
 use crate::net::p2p_connection::{DynP2PConnection, IP2PConnection as _};
 
 /// Parses the host and port from a url
@@ -42,6 +44,8 @@ pub fn parse_p2p(url: &SafeUrl) -> anyhow::Result<String> {
 /// this connector converts their unchanged Ed25519 identity bytes into the Iroh
 /// 1.0 runtime representation.
 pub struct IrohConnector {
+    #[cfg(test)]
+    handshake_gate: HandshakeGate,
     /// Map of all peers' connection information we want to be connected to
     pub(crate) endpoint_ids: BTreeMap<PeerId, EndpointId>,
     /// The Iroh endpoint
@@ -120,6 +124,8 @@ impl IrohConnector {
                 .collect(),
             endpoint,
             connection_overrides: BTreeMap::default(),
+            #[cfg(test)]
+            handshake_gate: HandshakeGate::default(),
         })
     }
 
@@ -183,25 +189,29 @@ where
         Ok(connection.into_dyn())
     }
 
-    async fn accept(&self) -> anyhow::Result<(PeerId, DynP2PConnection<M>)> {
-        let connection = self
+    async fn accept(&self) -> anyhow::Result<IncomingHandshake<'_, M>> {
+        let incoming = self
             .endpoint
             .accept()
             .await
-            .context("Listener closed unexpectedly")?
-            .accept()?
-            .await?;
+            .context("Listener closed unexpectedly")?;
+        Ok(Box::pin(async move {
+            let handshake = async { anyhow::Ok(incoming.accept()?.await?) };
+            #[cfg(test)]
+            let handshake = self.handshake_gate.run(handshake);
+            let connection = handshake.await?;
 
-        let endpoint_id = connection.remote_id();
+            let endpoint_id = connection.remote_id();
 
-        let auth_peer = self
-            .endpoint_ids
-            .iter()
-            .find(|entry| entry.1 == &endpoint_id)
-            .with_context(|| format!("Endpoint id {endpoint_id} is unknown"))?
-            .0;
+            let auth_peer = self
+                .endpoint_ids
+                .iter()
+                .find(|entry| entry.1 == &endpoint_id)
+                .with_context(|| format!("Endpoint id {endpoint_id} is unknown"))?
+                .0;
 
-        Ok((*auth_peer, connection.into_dyn()))
+            Ok((*auth_peer, connection.into_dyn()))
+        }))
     }
 
     fn connection_type(&self, _peer: PeerId) -> Option<ConnectionType> {

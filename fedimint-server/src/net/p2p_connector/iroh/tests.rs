@@ -67,7 +67,7 @@ async fn production_connectors_exchange_messages_over_direct_override() -> anyho
     )
     .await?;
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
-    let connector_b =
+    let mut connector_b =
         IrohConnector::new_no_overrides(secret_b, bind_addr, None, Vec::new(), node_ids).await?;
     let bound_sockets = connector_b.endpoint.bound_sockets();
     assert_eq!(bound_sockets.len(), 1);
@@ -78,9 +78,10 @@ async fn production_connectors_exchange_messages_over_direct_override() -> anyho
         NodeAddr::new(node_id_b).with_direct_addresses(bound_sockets),
     );
 
+    connector_b.handshake_gate = super::HandshakeGate::closed();
     let (outgoing, incoming) = tokio::try_join!(
         <IrohConnector as IP2PConnector<u64>>::connect(&connector_a, peer_b),
-        <IrohConnector as IP2PConnector<u64>>::accept(&connector_b),
+        connector_b.handshake_gate.check_accept::<u64>(&connector_b),
     )?;
     let (authenticated_peer, incoming) = incoming;
     assert_eq!(authenticated_peer, peer_a);
