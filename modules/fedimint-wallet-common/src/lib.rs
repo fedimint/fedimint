@@ -32,7 +32,12 @@ pub mod tweakable;
 pub mod txoproof;
 
 pub const KIND: ModuleKind = ModuleKind::from_static_str("wallet");
-pub const MODULE_CONSENSUS_VERSION: ModuleConsensusVersion = ModuleConsensusVersion::new(2, 3);
+pub const MODULE_CONSENSUS_VERSION: ModuleConsensusVersion = ModuleConsensusVersion::new(2, 4);
+
+/// Track newly scanned coinbase transactions until their outputs can fund
+/// peg-outs.
+pub const COINBASE_MATURITY_MODULE_CONSENSUS_VERSION: ModuleConsensusVersion =
+    ModuleConsensusVersion::new(2, 4);
 
 /// From this module consensus version on, a peg-out whose declared fee rate and
 /// weight do not describe a fee that can exist on chain is rejected.
@@ -148,6 +153,9 @@ pub struct WalletSummary {
     /// Change UTXOs created from peg-out transactions that have reached
     /// threshold signatures waiting for finality delay confirmations
     pub unconfirmed_change_utxos: Vec<TxOutputSummary>,
+    /// Owned coinbase outputs that cannot fund a peg-out yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub immature_coinbase_utxos: Vec<TxOutputSummary>,
 }
 
 impl WalletSummary {
@@ -199,10 +207,17 @@ impl WalletSummary {
         self.total_unsigned_change_balance() + self.total_unconfirmed_change_balance()
     }
 
-    /// Total amount of immediately spendable UTXOs and pending change UTXOs.
-    /// This is the spendable balance once all transactions confirm.
+    /// Total amount waiting for coinbase maturity.
+    pub fn total_immature_coinbase_balance(&self) -> Amount {
+        WalletSummary::sum(self.immature_coinbase_utxos.iter())
+    }
+
+    /// Total amount held in custody, including immature deposits and pending
+    /// change.
     pub fn total_owned_balance(&self) -> Amount {
-        self.total_spendable_balance() + self.total_pending_change_balance()
+        self.total_spendable_balance()
+            + self.total_immature_coinbase_balance()
+            + self.total_pending_change_balance()
     }
 
     /// All transaction outputs from peg-out transactions that are either
