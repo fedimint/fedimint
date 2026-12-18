@@ -14,8 +14,8 @@ use tokio::sync::{RwLock, oneshot};
 
 use super::{
     GatewayLdkClient, InboundRegistrationRefusal, LdkClientInitError, MnemonicSource,
-    PendingPaymentWakeup, channel_push_amount_msats, check_inbound_registration, get_esplora_url,
-    htlc_completion_error, payment_timestamp_secs,
+    PendingPaymentWakeup, channel_push_amount_msats, check_inbound_registration, drop_listed_sends,
+    get_esplora_url, htlc_completion_error, payment_timestamp_secs,
 };
 use crate::LightningRpcError;
 
@@ -229,4 +229,38 @@ fn confirmed_onchain_payments_are_dated_by_their_block() {
 
     let unconfirmed = payment(ConfirmationStatus::Unconfirmed);
     assert_eq!(payment_timestamp_secs(&unconfirmed), LAST_UPDATE);
+}
+
+#[test]
+fn remembered_sends_are_dropped_once_ldk_lists_them() {
+    let send = |byte| fedimint_gateway_common::PaymentDetails {
+        payment_hash: None,
+        preimage: None,
+        payment_kind: fedimint_gateway_common::PaymentKind::Onchain,
+        amount: fedimint_core::Amount::from_sats(1_000),
+        direction: fedimint_gateway_common::PaymentDirection::Outbound,
+        status: fedimint_gateway_common::PaymentStatus::Pending,
+        timestamp_secs: 0,
+        txid: Some(Txid::from_byte_array([byte; 32])),
+    };
+    let mut unlisted_sends = vec![send(1), send(2), send(3)];
+
+    drop_listed_sends(
+        &mut unlisted_sends,
+        [
+            Txid::from_byte_array([2; 32]),
+            Txid::from_byte_array([9; 32]),
+        ],
+    );
+
+    assert_eq!(
+        unlisted_sends
+            .iter()
+            .map(|send| send.txid.expect("has txid"))
+            .collect::<Vec<_>>(),
+        vec![
+            Txid::from_byte_array([1; 32]),
+            Txid::from_byte_array([3; 32])
+        ]
+    );
 }

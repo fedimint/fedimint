@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bitcoin::hashes::{Hash, sha256};
-use bitcoin::{FeeRate, Network, OutPoint};
+use bitcoin::{FeeRate, Network, OutPoint, Txid};
 use fedimint_bip39::Mnemonic;
 use fedimint_core::envs::is_running_in_test_env;
 use fedimint_core::task::{TaskGroup, TaskHandle, block_in_place};
@@ -1240,21 +1240,22 @@ impl ILnRpcClient for GatewayLdkClient {
         start_secs: u64,
         end_secs: u64,
     ) -> Result<ListTransactionsResponse, LightningRpcError> {
+        // A single read of LDK's payments decides which remembered sends LDK
+        // lists by now. Looking them up separately would list a send twice if a
+        // wallet sync recorded it in between.
+        let payments = self.node.list_payments();
         let mut unlisted_sends = self.unlisted_onchain_sends.write().await;
-        unlisted_sends.retain(|send| {
-            send.txid.is_some_and(|txid| {
-                self.node
-                    .payment(&PaymentId(txid.to_byte_array()))
-                    .is_none()
-            })
-        });
+        drop_listed_sends(
+            &mut unlisted_sends,
+            payments.iter().filter_map(|details| match details.kind {
+                PaymentKind::Onchain { txid, .. } => Some(txid),
+                _ => None,
+            }),
+        );
 
-        let mut transactions = self
-            .node
-            .list_payments_with_filter(|details| {
-                (start_secs..end_secs).contains(&payment_timestamp_secs(details))
-            })
+        let mut transactions = payments
             .iter()
+            .filter(|details| (start_secs..end_secs).contains(&payment_timestamp_secs(details)))
             .map(|details| {
                 let (preimage, payment_hash, payment_kind) =
                     get_preimage_and_payment_hash(&details.kind);
@@ -1527,6 +1528,15 @@ fn channel_push_amount_msats(push_amount_sats: u64) -> Result<Option<u64>, Light
             ),
         }
     })
+}
+
+/// Forgets the remembered sends that LDK lists itself by now.
+fn drop_listed_sends(
+    unlisted_sends: &mut Vec<fedimint_gateway_common::PaymentDetails>,
+    listed_txids: impl IntoIterator<Item = Txid>,
+) {
+    let listed_txids = listed_txids.into_iter().collect::<BTreeSet<_>>();
+    unlisted_sends.retain(|send| send.txid.is_some_and(|txid| !listed_txids.contains(&txid)));
 }
 
 /// The time a payment is listed and filtered by.
