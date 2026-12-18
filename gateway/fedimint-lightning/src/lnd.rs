@@ -13,6 +13,7 @@ use fedimint_core::util::FmtCompact;
 use fedimint_core::{Amount, BitcoinAmountOrAll, crit, secp256k1};
 use fedimint_gateway_common::{
     ConnectPeerRequest, ListTransactionsResponse, PaymentDetails, PaymentDirection, PaymentKind,
+    PendingOpen,
 };
 use fedimint_ln_common::PrunedInvoice;
 use fedimint_ln_common::contracts::Preimage;
@@ -31,13 +32,15 @@ use tonic_lnd::lnrpc::channel_point::FundingTxid;
 use tonic_lnd::lnrpc::failure::FailureCode;
 use tonic_lnd::lnrpc::invoice::InvoiceState;
 use tonic_lnd::lnrpc::payment::PaymentStatus;
+use tonic_lnd::lnrpc::pending_channels_response::PendingChannel;
 use tonic_lnd::lnrpc::policy_update_request::Scope as PolicyUpdateScope;
 use tonic_lnd::lnrpc::{
     ChanInfoRequest, ChannelBalanceRequest, ChannelPoint, CloseChannelRequest,
     ConnectPeerRequest as LndConnectPeerRequest, FeeReportRequest, GetInfoRequest, Invoice,
     InvoiceHtlc, InvoiceHtlcState, InvoiceSubscription, LightningAddress, ListChannelsRequest,
-    ListInvoiceRequest, ListPaymentsRequest, ListPeersRequest, OpenChannelRequest,
-    PolicyUpdateRequest, SendCoinsRequest, UpdateFailure, WalletBalanceRequest,
+    ListInvoiceRequest, ListPaymentsRequest, ListPeersRequest, NodeInfoRequest, OpenChannelRequest,
+    PendingChannelsRequest, PolicyUpdateRequest, SendCoinsRequest, UpdateFailure,
+    WalletBalanceRequest,
 };
 use tonic_lnd::routerrpc::{
     CircuitKey, ForwardHtlcInterceptResponse, ResolveHoldForwardAction, SendPaymentRequest,
@@ -1881,6 +1884,41 @@ impl ILnRpcClient for GatewayLndClient {
             })
             .unwrap_or_default();
 
+        // LND omits channels that are still opening from `list_channels`. Fetch
+        // them first: a channel that finishes opening in between is then
+        // reported twice, which is deduplicated below, instead of not at all.
+        let pending_open_channels = match client
+            .lightning()
+            .pending_channels(PendingChannelsRequest::default())
+            .await
+        {
+            Ok(response) => response.into_inner().pending_open_channels,
+            Err(err) => {
+                warn!(
+                    target: LOG_LIGHTNING,
+                    err = %err.fmt_compact(),
+                    "Failed to fetch pending channels, omitting them from the channel list"
+                );
+                Vec::new()
+            }
+        };
+        let mut opening_channels = Vec::new();
+        for channel in pending_open_channels.into_iter().filter_map(|c| c.channel) {
+            let alias = client
+                .lightning()
+                .get_node_info(NodeInfoRequest {
+                    pub_key: channel.remote_node_pub.clone(),
+                    include_channels: false,
+                })
+                .await
+                .ok()
+                .and_then(|response| response.into_inner().node)
+                .map(|node| node.alias)
+                .filter(|alias| !alias.is_empty());
+            let remote_address = peer_addresses.get(&channel.remote_node_pub).cloned();
+            opening_channels.extend(opening_channel_info(&channel, alias, remote_address));
+        }
+
         match client
             .lightning()
             .list_channels(ListChannelsRequest {
@@ -1893,8 +1931,8 @@ impl ILnRpcClient for GatewayLndClient {
             })
             .await
         {
-            Ok(response) => Ok(ListChannelsResponse {
-                channels: response
+            Ok(response) => {
+                let mut channels: Vec<ChannelInfo> = response
                     .into_inner()
                     .channels
                     .into_iter()
@@ -1947,10 +1985,20 @@ impl ILnRpcClient for GatewayLndClient {
                             remote_address,
                             base_fee_msat,
                             parts_per_million,
+                            pending_open: None,
                         }
                     })
-                    .collect(),
-            }),
+                    .collect();
+
+                opening_channels.retain(|opening| {
+                    channels
+                        .iter()
+                        .all(|channel| channel.funding_outpoint != opening.funding_outpoint)
+                });
+                channels.extend(opening_channels);
+
+                Ok(ListChannelsResponse { channels })
+            }
             Err(e) => Err(LightningRpcError::FailedToListChannels {
                 failure_reason: format!("Failed to list active channels {e:?}"),
             }),
@@ -2391,6 +2439,39 @@ impl Display for PrettyPaymentHash<'_> {
 #[derive(Debug, thiserror::Error)]
 #[error("Will not process feature bit vectors larger than 1000 byte")]
 struct FeatureVectorTooLargeError;
+
+/// Converts a channel LND reports as pending open. Returns `None` if LND
+/// returned an unparsable public key or funding outpoint.
+fn opening_channel_info(
+    channel: &PendingChannel,
+    remote_node_alias: Option<String>,
+    remote_address: Option<String>,
+) -> Option<ChannelInfo> {
+    let usable_sats = |balance: i64, reserve: i64| {
+        u64::try_from(balance.saturating_sub(reserve)).unwrap_or_default()
+    };
+
+    Some(ChannelInfo {
+        remote_pubkey: PublicKey::from_str(&channel.remote_node_pub).ok()?,
+        channel_size_sats: u64::try_from(channel.capacity).unwrap_or_default(),
+        outbound_liquidity_sats: usable_sats(channel.local_balance, channel.local_chan_reserve_sat),
+        inbound_liquidity_sats: usable_sats(
+            channel.remote_balance,
+            channel.remote_chan_reserve_sat,
+        ),
+        is_active: false,
+        funding_outpoint: Some(OutPoint::from_str(&channel.channel_point).ok()?),
+        remote_node_alias,
+        remote_address,
+        base_fee_msat: None,
+        parts_per_million: None,
+        // LND does not report confirmation progress.
+        pending_open: Some(PendingOpen {
+            confirmations: None,
+            confirmations_required: None,
+        }),
+    })
+}
 
 #[cfg(test)]
 mod tests;
