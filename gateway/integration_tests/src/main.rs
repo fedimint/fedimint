@@ -16,13 +16,15 @@ use devimint::external::{Bitcoind, Esplora};
 use devimint::federation::Federation;
 use devimint::util::{ProcessManager, almost_equal, poll, poll_with_timeout};
 use devimint::version_constants::{
-    VERSION_0_10_0_ALPHA, VERSION_0_12_0_ALPHA, VERSION_0_13_0_ALPHA,
+    VERSION_0_10_0_ALPHA, VERSION_0_12_0_ALPHA, VERSION_0_13_0_ALPHA, VERSION_0_14_0_ALPHA,
 };
 use devimint::{Gatewayd, LightningNode, cli, util};
 use fedimint_core::config::FederationId;
 use fedimint_core::time::now;
 use fedimint_core::{Amount, BitcoinAmountOrAll, bitcoin, default_esplora_server};
-use fedimint_gateway_common::{FederationInfo, PaymentDetails, PaymentKind, PaymentStatus};
+use fedimint_gateway_common::{
+    FederationInfo, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+};
 use fedimint_logging::LOG_TEST;
 use fedimint_testing_core::node_type::LightningNodeType;
 use itertools::Itertools;
@@ -599,6 +601,20 @@ async fn liquidity_test() -> anyhow::Result<()> {
             let send_result = gw_lnd.client().with_password("secondbest").send_onchain(dev_fed.bitcoind().await?, BitcoinAmountOrAll::All, 10).await;
             assert!(send_result.is_err(), "Only admins can send onchain");
 
+            for gw in &gateways {
+                if *VERSION_0_14_0_ALPHA <= gw.gatewayd_version {
+                    info!(target: LOG_TEST, gw = %gw.ln.ln_type(), "Testing listing an on-chain send...");
+                    verify_onchain_send_is_listed(gw, bitcoind).await?;
+                } else {
+                    info!(
+                        target: LOG_TEST,
+                        gatewayd_version = %gw.gatewayd_version,
+                        minimum_gatewayd_version = %*VERSION_0_14_0_ALPHA,
+                        "Skipping listing an on-chain send (requires gateway that lists on-chain transactions)"
+                    );
+                }
+            }
+
             info!(target: LOG_TEST, "Testing sending onchain...");
             for gw in &gateways {
                 let txid = gw
@@ -624,6 +640,88 @@ async fn liquidity_test() -> anyhow::Result<()> {
             Ok(())
         })
         .await
+}
+
+/// Sends a known amount on-chain and checks that the gateway lists the send
+/// exactly once, as pending right away and as succeeded after its first
+/// confirmation. LDK only records a send at its next wallet sync, so this also
+/// covers the gateway listing it in the meantime.
+async fn verify_onchain_send_is_listed(gw: &Gatewayd, bitcoind: &Bitcoind) -> anyhow::Result<()> {
+    const SEND_SATS: u64 = 50_000;
+
+    let rows_for_txid = |txid, start, end| async move {
+        let rows = gw.client().list_transactions(start, end).await?;
+        anyhow::Ok(
+            rows.into_iter()
+                .filter(|row| row.txid == Some(txid))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let check_row = |row: &PaymentDetails| {
+        anyhow::ensure!(row.payment_kind == PaymentKind::Onchain, "{row:?}");
+        anyhow::ensure!(row.direction == PaymentDirection::Outbound, "{row:?}");
+        anyhow::ensure!(row.amount == Amount::from_sats(SEND_SATS), "{row:?}");
+        Ok(())
+    };
+
+    let before_send = now();
+    let txid = gw
+        .client()
+        .send_onchain(
+            bitcoind,
+            BitcoinAmountOrAll::Amount(bitcoin::Amount::from_sat(SEND_SATS)),
+            10,
+        )
+        .await?;
+    let window_start = before_send - Duration::from_mins(5);
+
+    let rows = rows_for_txid(txid, window_start, now() + Duration::from_mins(5)).await?;
+    let [row] = rows.as_slice() else {
+        anyhow::bail!("Expected the unconfirmed send to be listed once: {rows:?}");
+    };
+    check_row(row)?;
+    anyhow::ensure!(row.status == PaymentStatus::Pending, "{row:?}");
+
+    // The window ends before the send, so the send must not be in it
+    let rows = rows_for_txid(txid, window_start, before_send - Duration::from_secs(2)).await?;
+    anyhow::ensure!(rows.is_empty(), "Send listed before it happened: {rows:?}");
+
+    bitcoind.mine_blocks(1).await?;
+    // Blocks mined in quick succession on regtest get times ahead of the clock
+    let window_end = now() + Duration::from_mins(10);
+    let row = poll_with_timeout(
+        "gateway lists the send as confirmed",
+        Duration::from_secs(60),
+        || async {
+            let rows = rows_for_txid(txid, window_start, window_end)
+                .await
+                .map_err(ControlFlow::Continue)?;
+            match rows.as_slice() {
+                [row] if row.status == PaymentStatus::Succeeded => Ok(row.clone()),
+                [_] => Err(ControlFlow::Continue(anyhow::anyhow!(
+                    "Send not listed as confirmed yet: {rows:?}"
+                ))),
+                _ => Err(ControlFlow::Break(anyhow::anyhow!(
+                    "Expected the send to be listed once: {rows:?}"
+                ))),
+            }
+        },
+    )
+    .await?;
+    check_row(&row)?;
+
+    if gw.ln.ln_type() == LightningNodeType::Ldk {
+        let block_time = bitcoind
+            .get_wallet_tx_block_time(txid)
+            .await?
+            .context("Send is confirmed")?;
+        anyhow::ensure!(
+            row.timestamp_secs == block_time,
+            "Confirmed send must be dated by its block ({block_time}): {row:?}"
+        );
+    }
+
+    Ok(())
 }
 
 async fn esplora_test() -> anyhow::Result<()> {
