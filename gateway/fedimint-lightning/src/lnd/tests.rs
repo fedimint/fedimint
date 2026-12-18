@@ -2,11 +2,13 @@ use fedimint_core::encode_bolt11_invoice_features_without_length;
 use hex::FromHex;
 use lightning::types::features::Bolt11InvoiceFeatures;
 use tonic_lnd::lnrpc::invoice::InvoiceState;
+use tonic_lnd::lnrpc::pending_channels_response::PendingChannel;
 use tonic_lnd::lnrpc::{Invoice, InvoiceHtlc, InvoiceHtlcState};
 
 use super::{
     HoldInvoiceAction, PaymentActionKind, channel_amounts_to_lnd, hold_invoice_action,
-    hold_invoice_claim_deadline, invoice_preimage_hex, wire_features_to_lnd_feature_vec,
+    hold_invoice_claim_deadline, invoice_preimage_hex, opening_channel_info,
+    wire_features_to_lnd_feature_vec,
 };
 use crate::LightningRpcError;
 
@@ -243,4 +245,34 @@ fn cancel_only_succeeds_for_requested_terminal_outcome() {
             .expect_err("state must not report cancellation");
         assert!(error.permanent);
     }
+}
+
+#[test]
+fn pending_open_channel_is_listed_as_opening() {
+    let outpoint = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b:1";
+    let channel = PendingChannel {
+        remote_node_pub: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+            .to_owned(),
+        channel_point: outpoint.to_owned(),
+        capacity: 1_000_000,
+        local_balance: 900_000,
+        remote_balance: 5_000,
+        local_chan_reserve_sat: 10_000,
+        remote_chan_reserve_sat: 10_000,
+        ..Default::default()
+    };
+
+    let info = opening_channel_info(&channel, None, None).expect("valid channel");
+    assert!(info.pending_open.is_some());
+    assert!(!info.is_active);
+    assert_eq!(info.channel_size_sats, 1_000_000);
+    assert_eq!(info.outbound_liquidity_sats, 890_000);
+    assert_eq!(info.inbound_liquidity_sats, 0);
+    assert_eq!(
+        info.funding_outpoint.expect("has outpoint").to_string(),
+        outpoint
+    );
+
+    let malformed = PendingChannel::default();
+    assert!(opening_channel_info(&malformed, None, None).is_none());
 }
