@@ -22,6 +22,7 @@ use fedimint_core::util::backoff_util::{FibonacciBackoff, api_networking_backoff
 use fedimint_logging::{LOG_CONSENSUS, LOG_NET_PEER};
 use fedimint_server_core::dashboard_ui::P2PConnectionStatus;
 use futures::future::select_all;
+use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -59,6 +60,41 @@ pub fn p2p_status_channels(peers: Vec<PeerId>) -> (P2PStatusSenders, P2PStatusRe
     (senders, receivers)
 }
 
+/// Whether messages from a peer must reach the application in the order the
+/// peer sent them.
+///
+/// Iroh sends every message on its own QUIC stream, so a lost packet only
+/// delays the stream it belongs to. Reading one stream at a time stalls every
+/// later message from that peer behind it for at least a round trip, which is
+/// the price of keeping the peer's send order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum P2PMessageOrder {
+    /// Read one frame at a time. Setup and DKG need this: they exchange
+    /// messages in lockstep and reject a message from a later step.
+    Sent,
+    /// Read up to [`MAX_FRAMES_IN_FLIGHT`] frames concurrently and deliver each
+    /// message as soon as its frame is complete. Consensus needs no order: it
+    /// already tolerates lost messages and recovers them itself.
+    Arrival,
+}
+
+/// How many frames from one peer the receive half reads at once when message
+/// order does not matter.
+///
+/// It stays below the 100 concurrent unidirectional streams QUIC allows a
+/// peer by default, so the peer is never limited by this rather than by the
+/// transport, and bounds the work a single peer can keep in flight.
+const MAX_FRAMES_IN_FLIGHT: usize = 64;
+
+impl P2PMessageOrder {
+    fn max_frames_in_flight(self) -> usize {
+        match self {
+            P2PMessageOrder::Sent => 1,
+            P2PMessageOrder::Arrival => MAX_FRAMES_IN_FLIGHT,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ReconnectP2PConnections<M> {
     connections: BTreeMap<PeerId, P2PConnection<M>>,
@@ -71,6 +107,7 @@ impl<M: Send + 'static> ReconnectP2PConnections<M> {
         task_group: &TaskGroup,
         status_senders: P2PStatusSenders,
         max_connection_age: Option<Duration>,
+        message_order: P2PMessageOrder,
     ) -> Self {
         let mut connection_senders = BTreeMap::new();
         let mut connections = BTreeMap::new();
@@ -90,6 +127,7 @@ impl<M: Send + 'static> ReconnectP2PConnections<M> {
                     .expect("No p2p status sender for peer")
                     .clone(),
                 max_connection_age,
+                message_order,
                 task_group,
             );
 
@@ -170,6 +208,7 @@ struct P2PConnection<M> {
 }
 
 impl<M: Send + 'static> P2PConnection<M> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         our_id: PeerId,
         peer_id: PeerId,
@@ -177,6 +216,7 @@ impl<M: Send + 'static> P2PConnection<M> {
         incoming_connections: Receiver<DynP2PConnection<M>>,
         status_sender: watch::Sender<P2PConnectionState>,
         max_connection_age: Option<Duration>,
+        message_order: P2PMessageOrder,
         task_group: &TaskGroup,
     ) -> P2PConnection<M> {
         // We use small message queues here to avoid outdated messages such as requests
@@ -206,6 +246,7 @@ impl<M: Send + 'static> P2PConnection<M> {
                         status_sender,
                         max_connection_age,
                         connection_deadline: None,
+                        message_order,
                     },
                     state: P2PConnectionSMState::Disconnected {
                         backoff: api_networking_backoff(),
@@ -261,6 +302,7 @@ struct P2PConnectionSMCommon<M> {
     /// Deadline after which the send loop requests max-age retirement; set when
     /// a new connection is established.
     connection_deadline: Option<Instant>,
+    message_order: P2PMessageOrder,
 }
 
 enum P2PConnectionSMState<M> {
@@ -379,6 +421,7 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
             &connection,
             &self.incoming_sender,
             &stop_receiving,
+            self.message_order.max_frames_in_flight(),
             &self.our_id_str,
             &self.peer_id_str,
         );
@@ -388,7 +431,7 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
         loop {
             tokio::select! {
                 halt = &mut send_loop => {
-                    // A frame may be part way through `read_to_end`, which is not
+                    // Frames may be part way through `read_to_end`, which is not
                     // cancel-safe, so give the receive half bounded time to stop
                     // between frames rather than dropping it immediately.
                     // Shutdown skips the grace: nothing reads the incoming queue
@@ -499,37 +542,54 @@ impl<M: Send + 'static> P2PConnectionSMCommon<M> {
 
     /// Drains the connection into the incoming queue until the connection fails
     /// or the send half requests a stop between frames.
+    ///
+    /// Up to `max_frames_in_flight` frames are read at once, and each message
+    /// is delivered when its frame is complete, so a single frame in flight
+    /// keeps the peer's send order.
     async fn receive_loop(
         connection: &DynP2PConnection<M>,
         incoming_sender: &Sender<M>,
         stop: &Notify,
+        max_frames_in_flight: usize,
         our_id_str: &str,
         peer_id_str: &str,
     ) -> ReceiveHalt {
+        let mut frames_in_flight = FuturesUnordered::new();
+        let mut stopping = false;
+
         loop {
-            // `receive` is cancel-safe, `read_to_end` below is not, so this is
-            // the point at which we honor the stop request. The caller can still
-            // cancel this loop on drain timeout or shutdown.
-            let mut frame = tokio::select! {
+            if stopping && frames_in_flight.is_empty() {
+                return ReceiveHalt::Stopped;
+            }
+
+            // `receive` is cancel-safe, `read_to_end` is not, so a stop request
+            // only ends the loop once the frames already accepted are read. The
+            // caller can still cancel this loop on drain timeout or shutdown.
+            tokio::select! {
                 biased;
-                () = stop.notified() => return ReceiveHalt::Stopped,
-                frame = connection.receive() => match frame {
-                    Ok(frame) => frame,
+                () = stop.notified(), if !stopping => stopping = true,
+                Some(message) = frames_in_flight.next() => match message {
+                    Ok(message) => {
+                        PEER_MESSAGES_COUNT
+                            .with_label_values(&[our_id_str, peer_id_str, "incoming"])
+                            .inc();
+
+                        if incoming_sender.try_send(message).is_err() {
+                            debug!(target: LOG_NET_PEER, "Incoming message channel is full");
+                        }
+                    }
                     Err(e) => return ReceiveHalt::Failed(e),
                 },
-            };
-
-            match frame.read_to_end().await {
-                Ok(message) => {
-                    PEER_MESSAGES_COUNT
-                        .with_label_values(&[our_id_str, peer_id_str, "incoming"])
-                        .inc();
-
-                    if incoming_sender.try_send(message).is_err() {
-                        debug!(target: LOG_NET_PEER, "Incoming message channel is full");
+                frame = connection.receive(),
+                    if !stopping && frames_in_flight.len() < max_frames_in_flight =>
+                {
+                    match frame {
+                        Ok(mut frame) => {
+                            frames_in_flight.push(async move { frame.read_to_end().await });
+                        }
+                        Err(e) => return ReceiveHalt::Failed(e),
                     }
-                }
-                Err(e) => return ReceiveHalt::Failed(e),
+                },
             }
         }
     }
