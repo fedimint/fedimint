@@ -140,6 +140,59 @@ async fn main() -> anyhow::Result<()> {
             almost_equal(client_balance, 1_000_000, 5_000).unwrap();
             info!("Client balance: {client_balance}");
 
+            // Payers can ask for invoices from the same code at the same time. Each of
+            // them gets its own invoice.
+            let concurrent_invoices = futures::future::try_join_all(
+                [10_000, 20_000, 30_000]
+                    .map(|msat| fedimint_lnurl::get_invoice(&pay_response, msat)),
+            )
+            .await
+            .expect("concurrent invoice requests to one code all succeed");
+            let concurrent_payment_hashes = concurrent_invoices
+                .iter()
+                .map(|invoice| *invoice.pr.payment_hash())
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(concurrent_payment_hashes.len(), 3);
+            for invoice in &concurrent_invoices {
+                gw_ldk_second.client().pay_invoice(invoice.pr.clone()).await?;
+            }
+            poll("concurrent_lnurl_receives", || async {
+                cmd!(client, "dev", "wait", "2")
+                    .run()
+                    .await
+                    .map_err(ControlFlow::Break)?;
+                let invoice_count = cmd!(client, "module", "ln", "lnurl", "invoices", "0")
+                    .out_json()
+                    .await
+                    .map_err(ControlFlow::Break)?["invoices"]
+                    .as_object()
+                    .unwrap()
+                    .len();
+                if invoice_count < 4 {
+                    return Err(ControlFlow::Continue(anyhow::anyhow!(
+                        "{invoice_count} of 4 invoices recognized"
+                    )));
+                }
+                Ok(())
+            })
+            .await?;
+            poll("concurrent_lnurl_claims", || async {
+                cmd!(client, "dev", "wait", "2")
+                    .run()
+                    .await
+                    .map_err(ControlFlow::Break)?;
+                let balance = client.balance().await.map_err(ControlFlow::Break)?;
+                if balance + 5_000 < client_balance + 60_000 {
+                    return Err(ControlFlow::Continue(anyhow::anyhow!(
+                        "balance {balance} not yet credited"
+                    )));
+                }
+                Ok(())
+            })
+            .await?;
+            let balance_after_concurrent = client.balance().await?;
+            almost_equal(balance_after_concurrent, client_balance + 60_000, 5_000).unwrap();
+
             // Exercise LNv1 `module ln pay <lnurl> --all`: a single payment that
             // drains (nearly) the client's whole balance to a second client's
             // LNURL. gw_lnd both issues the invoice and settles the payment, so
