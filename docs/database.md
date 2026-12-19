@@ -36,6 +36,18 @@ Fedimint has defined a number of different structs for implementing the necessar
 follow the [adapter pattern](https://en.wikipedia.org/wiki/Adapter_pattern) to wrap and isolate the features. At the bottom is an explanation of
 each interface/struct.
 
+### Handling Commit Failures
+A database commit can fail even when your code has no obvious conflicts (for example with a write-write conflict or
+`SnapshotTooOld`). Never assume a commit cannot fail: do not call `unwrap()` or `expect()` on the result of
+`commit_tx_result()`, and do not call `commit_tx()`, which panics internally on failure. The `no-unwrap-db-commit`
+ast-grep rule (`just ast-grep`) enforces this.
+
+There are two acceptable ways to handle a failed commit:
+
+1. If consistency is not critical and the operation will be attempted again later anyway, ignore the commit error. Drop
+   the transaction and carry on.
+2. If consistency is important, use `autocommit`, which retries until the commit succeeds.
+
 ## Migrations
 In order to avoid breaking changes, `fedimintd`, `gatewayd`, and the client must know of the structure of the data written to disk. If a code upgrade
 has occurred, it is possible that the new version of the code expects the data written to disk to be structured differently. When this happens, a database
