@@ -188,6 +188,24 @@ pub struct RoutingInfo {
     /// `true` when absent.
     #[serde(default = "default_receive_enabled")]
     pub receive_enabled: bool,
+    /// A conservative snapshot of the largest invoice amount the gateway can
+    /// currently receive over Lightning and forward to the federation, or
+    /// `None` if the gateway does not report it (an older gateway, or its
+    /// Lightning node could not be queried). `None` means "unknown", not
+    /// "unlimited".
+    ///
+    /// The value is rounded down and goes stale as channel balances change,
+    /// so a client may use it to fail fast but must still handle a later
+    /// failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_receivable: Option<Amount>,
+    /// A conservative snapshot of the largest invoice amount the gateway can
+    /// currently forward out over Lightning, excluding the gateway's fee, or
+    /// `None` if the gateway does not report it. It does not apply to a direct
+    /// swap, which never touches the Lightning network. See
+    /// [`Self::max_receivable`] for the caveats of a snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sendable: Option<Amount>,
 }
 
 const fn default_receive_enabled() -> bool {
@@ -195,6 +213,22 @@ const fn default_receive_enabled() -> bool {
 }
 
 impl RoutingInfo {
+    /// Returns `true` if the gateway reports that it cannot currently receive
+    /// an invoice for `amount`. A gateway that reports no capacity is given the
+    /// benefit of the doubt.
+    pub fn exceeds_receive_capacity(&self, amount: Amount) -> bool {
+        self.max_receivable.is_some_and(|max| max < amount)
+    }
+
+    /// Returns `true` if the gateway reports that it cannot currently forward
+    /// `amount` to pay `invoice`. A direct swap, where the gateway is the
+    /// payee, does not use Lightning channels and is never limited, and a
+    /// gateway that reports no capacity is given the benefit of the doubt.
+    pub fn exceeds_send_capacity(&self, invoice: &Bolt11Invoice, amount: Amount) -> bool {
+        invoice.recover_payee_pub_key() != self.lightning_public_key
+            && self.max_sendable.is_some_and(|max| max < amount)
+    }
+
     pub fn send_parameters(&self, invoice: &Bolt11Invoice) -> (PaymentFee, u64) {
         if invoice.recover_payee_pub_key() == self.lightning_public_key {
             (self.send_fee_minimum, self.expiration_delta_minimum)

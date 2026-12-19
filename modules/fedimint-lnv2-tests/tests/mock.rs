@@ -86,6 +86,9 @@ fn dropped_connection() -> ServerError {
 pub struct MockGatewayConnection {
     keypair: Keypair,
     receive_enabled: bool,
+    /// The capacity the mock gateway reports in its routing info.
+    max_receivable: Option<Amount>,
+    max_sendable: Option<Amount>,
     /// Requests that fail before the mock answers, counted down per endpoint.
     routing_info_failures: Arc<AtomicUsize>,
     bolt11_invoice_failures: Arc<AtomicUsize>,
@@ -111,6 +114,15 @@ impl MockGatewayConnection {
             .clone()
     }
 
+    /// A gateway that reports it can route no more than the given amounts.
+    pub fn with_capacity(max_receivable: Amount, max_sendable: Amount) -> Self {
+        MockGatewayConnection {
+            max_receivable: Some(max_receivable),
+            max_sendable: Some(max_sendable),
+            ..Self::default()
+        }
+    }
+
     /// A gateway that has turned off receives for the federation.
     pub fn with_receive_disabled() -> Self {
         MockGatewayConnection {
@@ -125,6 +137,8 @@ impl Default for MockGatewayConnection {
         MockGatewayConnection {
             keypair: gateway_keypair(),
             receive_enabled: true,
+            max_receivable: None,
+            max_sendable: None,
             routing_info_failures: Arc::new(AtomicUsize::new(0)),
             bolt11_invoice_failures: Arc::new(AtomicUsize::new(0)),
             invoice_payment_hashes: Arc::new(Mutex::new(Vec::new())),
@@ -153,6 +167,8 @@ impl GatewayConnection for MockGatewayConnection {
             expiration_delta_minimum: 144,
             receive_fee: PaymentFee::TRANSACTION_FEE_DEFAULT,
             receive_enabled: self.receive_enabled,
+            max_receivable: self.max_receivable,
+            max_sendable: self.max_sendable,
         }))
     }
 
