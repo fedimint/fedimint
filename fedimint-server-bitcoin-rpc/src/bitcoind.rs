@@ -6,13 +6,14 @@ use bitcoin::{BlockHash, Transaction, Txid};
 use bitcoincore_rpc::Error::JsonRpc;
 use bitcoincore_rpc::bitcoincore_rpc_json::EstimateMode;
 use bitcoincore_rpc::jsonrpc::Error::Rpc;
-use bitcoincore_rpc::{Auth, Client, RpcApi};
+use bitcoincore_rpc::{Client, RpcApi};
 use fedimint_core::envs::BitcoinRpcConfig;
 use fedimint_core::runtime::block_in_place;
 use fedimint_core::util::SafeUrl;
 use fedimint_core::{ChainId, Feerate};
 use fedimint_logging::LOG_SERVER;
 use fedimint_server_core::bitcoin_rpc::IServerBitcoinRpc;
+use jsonrpc::minreq_http::MinreqHttpTransport;
 use tracing::info;
 
 #[derive(Debug)]
@@ -23,8 +24,6 @@ pub struct BitcoindClient {
 
 impl BitcoindClient {
     pub fn new(username: String, password: String, url: &SafeUrl) -> anyhow::Result<Self> {
-        let auth = Auth::UserPass(username, password);
-
         let url = url
             .without_auth()
             .map_err(|()| anyhow!("Failed to strip auth from Bitcoin Rpc Url"))?;
@@ -34,8 +33,16 @@ impl BitcoindClient {
             %url,
             "Initializing bitcoin bitcoind backend"
         );
+
+        // The default transport of `Client::new` rejects chunked responses, which
+        // HTTP/1.1 servers such as libbitcoin-server send
+        let transport = MinreqHttpTransport::builder()
+            .url(url.as_str())?
+            .basic_auth(username, Some(password))
+            .build();
+
         Ok(Self {
-            client: Client::new(url.as_str(), auth)?,
+            client: Client::from_jsonrpc(jsonrpc::Client::with_transport(transport)),
             url,
         })
     }
