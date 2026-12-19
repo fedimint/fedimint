@@ -9,6 +9,7 @@
 #![allow(clippy::large_futures)]
 
 pub mod btc;
+pub mod failing_commit;
 pub mod federation;
 pub mod fixtures;
 pub mod ln;
