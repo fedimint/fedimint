@@ -289,6 +289,59 @@ async fn send_with_terms_funds_the_contract_at_the_checked_terms() -> anyhow::Re
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn send_refuses_payment_above_gateway_outbound_capacity() -> anyhow::Result<()> {
+    let fixtures = fixtures_with_gateway(MockGatewayConnection::with_capacity(u64::MAX, 999_999));
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+
+    client
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(10_000), AmountUnit::BITCOIN)
+        .await;
+
+    let lightning = client.get_first_module::<LightningClientModule>()?;
+    let invoice = mock::payable_invoice();
+
+    assert_eq!(
+        lightning
+            .send(
+                Account::Primary,
+                invoice.clone(),
+                Some(mock::gateway()),
+                Value::Null,
+            )
+            .await,
+        Err(SendPaymentError::ExceedsGatewayCapacity {
+            amount_msat: 1_000_000,
+            capacity_msat: 999_999,
+        })
+    );
+    assert_eq!(
+        lightning.get_invoice_send_status(&invoice).await?,
+        InvoiceSendStatus::NotAttempted
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spendable_amount_is_capped_by_gateway_outbound_capacity() -> anyhow::Result<()> {
+    let fixtures = fixtures_with_gateway(MockGatewayConnection::with_capacity(u64::MAX, 500_000));
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let lightning = client.get_first_module::<LightningClientModule>()?;
+
+    assert_eq!(
+        lightning
+            .spendable_amount(Account::Primary, sats(10_000), Some(mock::gateway()))
+            .await?,
+        Amount::from_msats(500_000)
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn send_with_terms_refuses_when_the_gateway_terms_changed() -> anyhow::Result<()> {
     let fixtures = fixtures();
     let fed = fixtures.new_fed_degraded().await;
@@ -1137,6 +1190,36 @@ async fn receive_operation_expires() -> anyhow::Result<()> {
 
     assert_eq!(sub.ok().await?, ReceiveOperationState::Pending);
     assert_eq!(sub.ok().await?, ReceiveOperationState::Expired);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receive_refuses_invoice_above_gateway_inbound_capacity() -> anyhow::Result<()> {
+    let gateway_conn = MockGatewayConnection::with_capacity(999_999, u64::MAX);
+    let fixtures = fixtures_with_gateway(gateway_conn.clone());
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let lightning = client.get_first_module::<LightningClientModule>()?;
+
+    assert_eq!(
+        lightning
+            .receive(
+                Account::Primary,
+                Amount::from_msats(1_000_000),
+                60,
+                Bolt11InvoiceDescription::Direct(String::new()),
+                Some(mock::gateway()),
+                Value::Null,
+            )
+            .await
+            .err(),
+        Some(ReceiveError::ExceedsGatewayCapacity {
+            amount_msat: 1_000_000,
+            capacity_msat: 999_999,
+        })
+    );
+    assert!(gateway_conn.invoice_payment_hashes().is_empty());
 
     Ok(())
 }
