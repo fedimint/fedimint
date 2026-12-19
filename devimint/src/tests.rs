@@ -44,7 +44,7 @@ use crate::devfed::DevJitFed;
 use crate::envs::{FM_DATA_DIR_ENV, FM_DEVIMINT_RUN_DEPRECATED_TESTS_ENV};
 use crate::federation::{Client, Federation};
 use crate::gatewayd::GatewayClient;
-use crate::util::{LoadTestTool, ProcessManager, almost_equal, poll};
+use crate::util::{LoadTestTool, ProcessManager, almost_equal, poll, poll_with_timeout};
 use crate::version_constants::{
     VERSION_0_10_0_ALPHA, VERSION_0_11_0_ALPHA, VERSION_0_12_0_ALPHA, VERSION_0_13_0_ALPHA,
     VERSION_0_14_0_ALPHA, ensure_expected_fedimintd_version,
@@ -2301,6 +2301,10 @@ pub async fn recoverytool_test(dev_fed: DevFed) -> Result<()> {
 
 pub async fn guardian_backup_test(dev_fed: DevFed, process_mgr: &ProcessManager) -> Result<()> {
     const PEER_TO_TEST: u16 = 0;
+    // The restored peer may need the signed outcome of the current session to
+    // catch up. Allow 200 rounds at 500 ms while idle, plus time to apply the
+    // outcome and poll the peer's block count.
+    const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(150);
 
     log_binary_versions().await?;
 
@@ -2393,7 +2397,7 @@ pub async fn guardian_backup_test(dev_fed: DevFed, process_mgr: &ProcessManager)
         .await
         .expect("could not restart fedimintd");
 
-    poll("Peer catches up again", || async {
+    poll_with_timeout("Peer catches up again", CATCH_UP_TIMEOUT, || async {
         let block_counts = all_peer_block_count(&client, fed.member_ids())
             .await
             .map_err(ControlFlow::Continue)?;
