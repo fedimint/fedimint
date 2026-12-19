@@ -53,6 +53,14 @@ impl BitcoindClient {
         wallet_name: &str,
         network: bitcoin::Network,
     ) -> Result<Self, BitcoinRpcError> {
+        // The client has no TLS and would send the credentials in plain text
+        if url.scheme() == "https" {
+            return Err(BitcoinRpcError::InvalidUrl {
+                url: url.to_string(),
+                source: "https is not supported, use http over a trusted connection".into(),
+            });
+        }
+
         let auth = Auth::UserPass(username, password);
         let url_str = if let Some(port) = url.port() {
             format!(
