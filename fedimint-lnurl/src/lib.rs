@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use bech32::{Bech32, Hrp};
 use lightning_invoice::Bolt11Invoice;
 use serde::{Deserialize, Serialize};
@@ -146,236 +148,174 @@ impl VerifyResponse {
     }
 }
 
-/// Fetch and parse an LNURL-pay response
-pub async fn request(url: &str) -> Result<PayResponse, String> {
-    let response = reqwest::get(url)
-        .await
-        .map_err(|_| "Failed to fetch lnurl pay response".to_string())?
-        .json::<LnurlResponse<PayResponse>>()
-        .await
-        .map_err(|_| "Failed to parse lnurl pay response".to_string())?
-        .into_result()?;
+/// Default timeout applied to each LNURL HTTP request.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-    Ok(response)
+/// A reusable HTTP client for LNURL requests.
+///
+/// Shares a [`reqwest::Client`] across calls so the connection pool is reused
+/// on native targets. Every request applies a per-request timeout via
+/// [`RequestBuilder::timeout`], which is also supported on WASM.
+#[derive(Debug, Clone)]
+pub struct LnurlClient {
+    http: reqwest::Client,
+    timeout: Duration,
 }
 
-/// Fetch an invoice from an LNURL-pay callback
-pub async fn get_invoice(
-    response: &PayResponse,
-    amount_msat: u64,
-) -> Result<InvoiceResponse, String> {
-    if amount_msat < response.min_sendable {
-        return Err(format!(
-            "Minimum amount is {} sats",
-            response.min_sendable / 1000
-        ));
-    }
-
-    if amount_msat > response.max_sendable {
-        return Err(format!(
-            "Maximum amount is {} sats",
-            response.max_sendable / 1000
-        ));
-    }
-
-    let separator = if response.callback.contains('?') {
-        '&'
-    } else {
-        '?'
-    };
-
-    let callback_url = format!("{}{}amount={}", response.callback, separator, amount_msat);
-
-    let invoice = reqwest::get(callback_url)
-        .await
-        .map_err(|_| "Failed to fetch lnurl callback response".to_string())?
-        .json::<LnurlResponse<InvoiceResponse>>()
-        .await
-        .map_err(|_| "Failed to parse lnurl callback response".to_string())?
-        .into_result()?;
-
-    if invoice.pr.amount_milli_satoshis() != Some(amount_msat) {
-        return Err("Invoice amount does not match requested amount".to_string());
-    }
-
-    Ok(invoice)
-}
-
-/// Verify a payment using LUD-21
-pub async fn verify_invoice(url: &str) -> Result<VerifyResponse, String> {
-    reqwest::get(url)
-        .await
-        .map_err(|_| "Failed to fetch lnurl verify response".to_string())?
-        .json::<LnurlResponse<VerifyResponse>>()
-        .await
-        .map_err(|_| "Failed to parse lnurl verify response".to_string())?
-        .into_result()
-}
-
-#[test]
-fn parse_address_lud_16() {
-    // The LUD-16 local part is `a-z0-9-_.`, plus `+` for tags.
-    for (address, expected) in [
-        (
-            "satoshi@example.com",
-            "https://example.com/.well-known/lnurlp/satoshi",
-        ),
-        (
-            "satoshi+tag@example.com",
-            "https://example.com/.well-known/lnurlp/satoshi+tag",
-        ),
-        (
-            "user-name_1@my-domain.co.uk",
-            "https://my-domain.co.uk/.well-known/lnurlp/user-name_1",
-        ),
-        (
-            "a@xn--bcher-kva.de",
-            "https://xn--bcher-kva.de/.well-known/lnurlp/a",
-        ),
-        // Only `.` and `..` are dot segments; longer runs are ordinary.
-        (
-            "...@example.com",
-            "https://example.com/.well-known/lnurlp/...",
-        ),
-    ] {
-        assert_eq!(parse_address(address).unwrap(), expected);
+impl Default for LnurlClient {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-#[test]
-fn parse_address_rejects_addresses_that_move_the_request() {
-    for address in [
-        // Path, query and fragment on an arbitrary host. A fragment is the
-        // worst of the three: it swallows the well-known path entirely.
-        "a@example.com/other?x=",
-        "a@example.com?x=",
-        "a@example.com#frag",
-        "a@example.com\\evil.com",
-        // `split_once` takes the first `@`, so this would put `b` in the
-        // authority's userinfo position.
-        "a@b@host",
-        // Percent escapes and IDNA mappings both reach a host the typed
-        // string does not name: `evil.com` and `example.com.evil.com`.
-        "a@evil%2Ecom",
-        "a@example.com\u{3002}evil.com",
-        // LUD-16 allows only lowercase in the local part.
-        "Satoshi@example.com",
-        "a@exam\u{200b}ple.com",
-        // Dot segments resolve off the well-known path.
-        "..@example.com",
-        ".@example.com",
-        "a/../b@example.com",
-        // Authority syntax the address has no business carrying.
-        "a@example.com:8080",
-        "a@[::1]",
-        // Whitespace and control characters.
-        "a @example.com",
-        "a\u{0}@example.com",
-    ] {
-        assert_eq!(parse_address(address), None, "accepted {address:?}");
+impl LnurlClient {
+    /// Creates a client with [`DEFAULT_TIMEOUT`].
+    pub fn new() -> Self {
+        Self::with_timeout(DEFAULT_TIMEOUT)
+    }
+
+    /// Creates a client with an explicit timeout.
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self::with_client_and_timeout(reqwest::Client::new(), timeout)
+    }
+
+    /// Creates a client with a custom [`reqwest::Client`] and timeout.
+    pub fn with_client_and_timeout(http: reqwest::Client, timeout: Duration) -> Self {
+        Self { http, timeout }
+    }
+
+    /// Fetches and parses an LNURL-pay metadata response from `url`.
+    pub async fn request(&self, url: &str) -> Result<PayResponse, LnurlError> {
+        self.get_json::<LnurlResponse<PayResponse>>(url)
+            .await?
+            .into_result()
+            .map_err(LnurlError::Lnurl)
+    }
+
+    /// Fetches an invoice from the LNURL-pay callback URL in `response`.
+    pub async fn get_invoice(
+        &self,
+        response: &PayResponse,
+        amount_msat: u64,
+    ) -> Result<InvoiceResponse, LnurlError> {
+        if amount_msat < response.min_sendable {
+            return Err(LnurlError::Lnurl(format!(
+                "Minimum amount is {} sats",
+                response.min_sendable / 1000
+            )));
+        }
+
+        if amount_msat > response.max_sendable {
+            return Err(LnurlError::Lnurl(format!(
+                "Maximum amount is {} sats",
+                response.max_sendable / 1000
+            )));
+        }
+
+        let separator = if response.callback.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+
+        let callback_url = format!("{}{}amount={}", response.callback, separator, amount_msat);
+
+        let invoice = self
+            .get_json::<LnurlResponse<InvoiceResponse>>(&callback_url)
+            .await?
+            .into_result()
+            .map_err(LnurlError::Lnurl)?;
+
+        if invoice.pr.amount_milli_satoshis() != Some(amount_msat) {
+            return Err(LnurlError::Lnurl(
+                "Invoice amount does not match requested amount".to_string(),
+            ));
+        }
+
+        Ok(invoice)
+    }
+
+    /// Verifies a payment via LUD-21 at `url`.
+    pub async fn verify_invoice(&self, url: &str) -> Result<VerifyResponse, LnurlError> {
+        self.get_json::<LnurlResponse<VerifyResponse>>(url)
+            .await?
+            .into_result()
+            .map_err(LnurlError::Lnurl)
+    }
+
+    /// GETs `url` and decodes the body as JSON, with the timeout covering both
+    /// sending the request and reading the body.
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, LnurlError> {
+        let response = self
+            .http
+            .get(url)
+            .timeout(self.timeout)
+            .send()
+            .await
+            .map_err(LnurlError::from_transport)?;
+
+        // Read the body separately from decoding it, so a stalled body is
+        // reported as a timeout rather than a JSON decode failure.
+        let body = response
+            .bytes()
+            .await
+            .map_err(LnurlError::from_transport_body)?;
+
+        serde_json::from_slice(&body).map_err(LnurlError::Decode)
     }
 }
 
-#[test]
-fn parse_lnurl_official_test_vector_lud_01() {
-    let lnurl = "LNURL1DP68GURN8GHJ7UM9WFMXJCM99E3K7MF0V9CXJ0M385EKVCENXC6R2C35XVUKXEFCV5MKVV34X5EKZD3EV56NYD3HXQURZEPEXEJXXEPNXSCRVWFNV9NXZCN9XQ6XYEFHVGCXXCMYXYMNSERXFQ5FNS";
-    let expected = "https://service.com/api?q=3fc3645b439ce8e7f2553a69e5267081d96dcd340693afabe04be7b0ccd178df";
+/// Error returned by [`LnurlClient`] methods.
+///
+/// Errors never carry the request URL, since LNURL callback and verify URLs
+/// can embed private paths that callers might log.
+#[derive(Debug, thiserror::Error)]
+pub enum LnurlError {
+    /// The request deadline passed, either before the response headers arrived
+    /// or while the body was being read.
+    #[error("request timed out")]
+    Timeout,
 
-    assert_eq!(parse_lnurl(lnurl).unwrap(), expected);
+    /// Network-level failure: DNS, TLS, connection, or reading the response.
+    #[error("HTTP error: {0}")]
+    Http(reqwest::Error),
+
+    /// The response body was not valid for the expected LNURL type.
+    #[error("invalid response: {0}")]
+    Decode(serde_json::Error),
+
+    /// Application-level error returned by the LNURL server.
+    #[error("{0}")]
+    Lnurl(String),
 }
 
-#[test]
-fn parse_pay_response_lud_06() {
-    let json = r#"{
-        "callback": "https://example.com/lnurl/pay/callback",
-        "maxSendable": 100000000,
-        "minSendable": 1000,
-        "metadata": "[[\"text/plain\",\"Pay to example.com\"]]",
-        "tag": "payRequest"
-    }"#;
+impl LnurlError {
+    /// Whether the request failed because the deadline passed.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout)
+    }
 
-    let response: LnurlResponse<PayResponse> = serde_json::from_str(json).unwrap();
+    fn from_transport(e: reqwest::Error) -> Self {
+        if e.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Http(e.without_url())
+        }
+    }
 
-    let pay = response.into_result().unwrap();
-
-    assert_eq!(pay.tag, "payRequest");
-    assert_eq!(pay.callback, "https://example.com/lnurl/pay/callback");
-    assert_eq!(pay.min_sendable, 1000);
-    assert_eq!(pay.max_sendable, 100000000);
+    /// Like [`Self::from_transport`], for errors raised while reading the
+    /// body. reqwest's wasm backend wraps the aborted read of a body that
+    /// outlived the deadline as a decode error, so that is a timeout here too.
+    /// Actual JSON decoding happens afterwards and is reported as
+    /// [`Self::Decode`].
+    fn from_transport_body(e: reqwest::Error) -> Self {
+        if e.is_timeout() || (cfg!(target_arch = "wasm32") && e.is_decode()) {
+            Self::Timeout
+        } else {
+            Self::Http(e.without_url())
+        }
+    }
 }
 
-#[test]
-fn serialize_invoice_response_lud_06() {
-    let invoice = "lnbc20m1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqhp58yjmdan79s6qqdhdzgynm4zwqd5d7xmw5fk98klysy043l2ahrqsfpp3qjmp7lwpagxun9pygexvgpjdc4jdj85fr9yq20q82gphp2nflc7jtzrcazrra7wwgzxqc8u7754cdlpfrmccae92qgzqvzq2ps8pqqqqqqpqqqqq9qqqvpeuqafqxu92d8lr6fvg0r5gv0heeeqgcrqlnm6jhphu9y00rrhy4grqszsvpcgpy9qqqqqqgqqqqq7qqzq9qrsgqdfjcdk6w3ak5pca9hwfwfh63zrrz06wwfya0ydlzpgzxkn5xagsqz7x9j4jwe7yj7vaf2k9lqsdk45kts2fd0fkr28am0u4w95tt2nsq76cqw0";
-
-    let response = InvoiceResponse {
-        pr: invoice.parse().unwrap(),
-        routes: vec![],
-        verify: Some("https://example.com/verify/abc".to_string()),
-    };
-
-    let json = serde_json::to_value(LnurlResponse::Ok(response)).unwrap();
-
-    assert_eq!(json["pr"], invoice);
-    // LUD-06 requires the routes field to be present as an empty array
-    assert_eq!(json["routes"], serde_json::json!([]));
-    assert_eq!(json["verify"], "https://example.com/verify/abc");
-}
-
-#[test]
-fn parse_invoice_response_without_routes() {
-    let json = r#"{
-        "pr": "lnbc20m1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqhp58yjmdan79s6qqdhdzgynm4zwqd5d7xmw5fk98klysy043l2ahrqsfpp3qjmp7lwpagxun9pygexvgpjdc4jdj85fr9yq20q82gphp2nflc7jtzrcazrra7wwgzxqc8u7754cdlpfrmccae92qgzqvzq2ps8pqqqqqqpqqqqq9qqqvpeuqafqxu92d8lr6fvg0r5gv0heeeqgcrqlnm6jhphu9y00rrhy4grqszsvpcgpy9qqqqqqgqqqqq7qqzq9qrsgqdfjcdk6w3ak5pca9hwfwfh63zrrz06wwfya0ydlzpgzxkn5xagsqz7x9j4jwe7yj7vaf2k9lqsdk45kts2fd0fkr28am0u4w95tt2nsq76cqw0",
-        "verify": null
-    }"#;
-
-    let response: LnurlResponse<InvoiceResponse> = serde_json::from_str(json).unwrap();
-
-    let invoice = response.into_result().unwrap();
-
-    assert!(invoice.routes.is_empty());
-    assert!(invoice.verify.is_none());
-}
-
-#[test]
-fn parse_error_response() {
-    let json = r#"{"status": "ERROR", "reason": "Invalid request"}"#;
-
-    let response: LnurlResponse<PayResponse> = serde_json::from_str(json).unwrap();
-
-    assert_eq!(response.into_result().unwrap_err(), "Invalid request");
-}
-
-#[test]
-fn serialize_verify_response_lud_21() {
-    let json = serde_json::to_value(LnurlResponse::Ok(VerifyResponse::pending())).unwrap();
-
-    // LUD-21 responses carry an explicit "OK" status alongside the payment
-    // state
-    assert_eq!(json["status"], "OK");
-    assert_eq!(json["settled"], false);
-    assert_eq!(json["preimage"], serde_json::Value::Null);
-
-    let json =
-        serde_json::to_value(LnurlResponse::Ok(VerifyResponse::settled([0x42; 32]))).unwrap();
-
-    assert_eq!(json["status"], "OK");
-    assert_eq!(json["settled"], true);
-    assert_eq!(json["preimage"], "42".repeat(32));
-}
-
-#[test]
-fn parse_verify_response_lud_21() {
-    let json = r#"{
-        "status": "OK",
-        "settled": true,
-        "preimage": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    }"#;
-
-    let response: LnurlResponse<VerifyResponse> = serde_json::from_str(json).unwrap();
-
-    let verify = response.into_result().unwrap();
-
-    assert!(verify.settled);
-    assert!(verify.preimage.is_some());
-}
+#[cfg(test)]
+mod tests;

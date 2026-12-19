@@ -22,6 +22,7 @@ use fedimint_core::util::{BoxFuture, BoxStream, FmtCompact as _};
 use fedimint_core::{Amount, TieredCounts, impl_db_record};
 use fedimint_derive_secret::{ChildId, DerivableSecret};
 use fedimint_ln_client::{LightningClientInit, LightningClientModule};
+use fedimint_lnurl::LnurlClient;
 use fedimint_meta_client::{MetaClientInit, MetaClientModule};
 use fedimint_mint_client::{MintClientInit, MintClientModule, OOBNotes, OOBNotesParseError};
 use fedimint_wallet_client::{WalletClientInit, WalletClientModule};
@@ -153,6 +154,7 @@ pub struct RpcGlobalState {
     rpc_handles: std::sync::Mutex<HashMap<u64, AbortHandle>>,
     unified_database: Database,
     preview_cache: std::sync::Mutex<Option<ClientPreview>>,
+    lnurl: LnurlClient,
 }
 
 pub struct HandledRpc<'a> {
@@ -167,6 +169,7 @@ impl RpcGlobalState {
             rpc_handles: std::sync::Mutex::new(HashMap::new()),
             unified_database,
             preview_cache: std::sync::Mutex::new(None),
+            lnurl: LnurlClient::new(),
         }
     }
 
@@ -518,8 +521,11 @@ impl RpcGlobalState {
             RpcRequestKind::ParseLightningAddress { address } => Some(Box::pin(try_stream! {
                 let url = fedimint_lnurl::parse_address(&address)
                     .ok_or(RpcRequestError::InvalidLightningAddress)?;
-                let metadata = fedimint_lnurl::request(&url).await
-                    .map_err(RpcRequestError::LnurlRequest)?;
+                let metadata = self
+                    .lnurl
+                    .request(&url)
+                    .await
+                    .map_err(|e| RpcRequestError::LnurlRequest(e.to_string()))?;
 
                 yield serde_json::to_value(metadata)?;
             })),

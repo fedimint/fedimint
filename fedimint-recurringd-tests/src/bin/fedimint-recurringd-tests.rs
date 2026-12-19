@@ -83,8 +83,10 @@ async fn main() -> anyhow::Result<()> {
             assert_eq!(listed_lnurl["last_derivation_index"].as_i64().unwrap(), 0);
 
             let url = fedimint_lnurl::parse_lnurl(&lnurl).expect("valid lnurl");
-            let pay_response = fedimint_lnurl::request(&url).await.expect("pay request");
-            let invoice_response = fedimint_lnurl::get_invoice(&pay_response, 1_000_000)
+            let lnurl = fedimint_lnurl::LnurlClient::new();
+            let pay_response = lnurl.request(&url).await.expect("pay request");
+            let invoice_response = lnurl
+                .get_invoice(&pay_response, 1_000_000)
                 .await
                 .expect("invoice request");
             gw_ldk_second.client().pay_invoice(invoice_response.pr.clone()).await?;
