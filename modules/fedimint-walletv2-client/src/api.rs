@@ -124,11 +124,8 @@ where
             ApiRequestErased::new(()),
             FederationGeneralError::ThresholdFailed {
                 message: format!(
-                    "Guardians disagree on the onchain send fee ({}). The fee is \
-                     consensus state, so a guardian returning a different value has \
-                     diverged - because its Bitcoin backend is lagging, or because its \
-                     view of the pending transaction stack differs. The same fee \
-                     validates the send, so it cannot be accepted until they agree.",
+                    "Too few guardians agree on the onchain send fee ({}). Retry once \
+                     enough guardians can quote the same fee.",
                     describe_fee_quotes(&quotes)
                 ),
             },
@@ -139,8 +136,8 @@ where
         // Same reasoning as `send_fee`. The caller here is the background
         // output-scanner, which loops with a `warn!` and a sleep, so returning
         // an error is how this waits for consensus *visibly*: it keeps retrying
-        // for as long as the divergence lasts and resumes on its own, instead of
-        // wedging the scanner inside a request that never returns.
+        // until enough guardians can quote the same fee, instead of wedging the
+        // scanner inside a request that never returns.
         let quotes = match self
             .request_with_strategy(
                 ThresholdAgreement::new(self.all_peers().to_num_peers()),
@@ -158,11 +155,8 @@ where
             ApiRequestErased::new(()),
             FederationGeneralError::ThresholdFailed {
                 message: format!(
-                    "Guardians disagree on the onchain receive fee ({}). The fee is \
-                     consensus state, so a guardian returning a different value has \
-                     diverged - because its Bitcoin backend is lagging, or because its \
-                     view of the pending transaction stack differs. The same fee \
-                     validates the claim, so it cannot be accepted until they agree.",
+                    "Too few guardians agree on the onchain receive fee ({}). Retry once \
+                     enough guardians can quote the same fee.",
                     describe_fee_quotes(&quotes)
                 ),
             },
