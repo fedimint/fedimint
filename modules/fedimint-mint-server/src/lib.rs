@@ -259,11 +259,12 @@ impl ServerModuleInit for MintInit {
     ) -> anyhow::Result<ServerModuleConfig> {
         let denominations = gen_denominations();
 
-        let mut amount_keys = BTreeMap::new();
-
-        for amount in &denominations {
-            amount_keys.insert(*amount, peers.run_dkg_g2().await?);
-        }
+        // One batched DKG for all denominations instead of one DKG each
+        let amount_keys = denominations
+            .iter()
+            .copied()
+            .zip(peers.run_dkg_g2_batch(denominations.len()).await?)
+            .collect::<BTreeMap<_, _>>();
 
         let server = MintConfig {
             private: MintConfigPrivate {
