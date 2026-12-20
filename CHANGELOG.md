@@ -74,14 +74,14 @@ Some other highlights since our last major (0.5) release:
 - Work has been started on Iroh networking integration
 - Fedimintd should use less memory now.
 
-... and many, many internal changes and improvements. See [commit log](https://github.com/fedimint/fedimint/compare/v0.6.0...v0.5.0).
+... and many, many internal changes and improvements. See [commit log](https://github.com/fedimint/fedimint/compare/v0.5.0...v0.6.0).
 
 # v0.5.0 - Christmas Edition
 
 Fedimint v0.5.0 is here! :tada:
 
 Some highlights since our last major (0.4) release:
-* Tor support for client-federation connections (see [`Connector` enum](https://docs.rs/fedimint-api-client/latest/fedimint_api_client/api/net/enum.Connector.html)) (thx @oleonardolima!)
+* Tor support for client-federation connections (see [`Connector` enum](https://docs.rs/fedimint-api-client/0.5.0/fedimint_api_client/api/net/enum.Connector.html)) (thx @oleonardolima!)
 * Stabilization of v2 of our lightning module. While not being rolled out by default yet integration and testing is encouraged. (thx @joschisan and @m1sterc001guy!)
 * Upgraded rust-bitcoin (and related ecosystem-crates) from 0.30 to 0.32, which should be a [stable shelling point for the foreseeable future](https://github.com/rust-bitcoin/rust-bitcoin/issues/3166#issuecomment-2288739453) and leads fewer duplicates dependencies (thx @tvolk131!)
 * Multiple bug fixes that were already backported to 0.3 and 0.4, but came out of refactoring and review work of modules (thx @bradleystachurski and @joschisan!)
