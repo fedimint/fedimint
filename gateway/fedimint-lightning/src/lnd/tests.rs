@@ -6,8 +6,8 @@ use tonic_lnd::lnrpc::pending_channels_response::PendingChannel;
 use tonic_lnd::lnrpc::{Invoice, InvoiceHtlc, InvoiceHtlcState};
 
 use super::{
-    HoldInvoiceAction, PaymentActionKind, channel_amounts_to_lnd, hold_invoice_action,
-    hold_invoice_claim_deadline, invoice_preimage_hex, opening_channel_info,
+    HoldInvoiceAction, PaymentActionKind, channel_amounts_to_lnd, established_and_opening_channels,
+    hold_invoice_action, hold_invoice_claim_deadline, invoice_preimage_hex, opening_channel_info,
     opening_channels_or_none, wire_features_to_lnd_feature_vec,
 };
 use crate::LightningRpcError;
@@ -305,4 +305,57 @@ async fn a_stalled_pending_channel_lookup_does_not_block_the_channel_list() {
             .collect::<Vec<_>>(),
         vec![opening.funding_outpoint]
     );
+}
+
+#[tokio::test]
+async fn a_stalled_pending_channel_lookup_still_lists_the_established_channels() {
+    let channel = |vout| {
+        opening_channel_info(
+            &PendingChannel {
+                remote_node_pub:
+                    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
+                channel_point: format!(
+                    "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b:{vout}"
+                ),
+                capacity: 1_000_000,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .expect("valid channel")
+    };
+    let outpoints = |channels: &[fedimint_gateway_common::ChannelInfo]| {
+        channels
+            .iter()
+            .map(|channel| channel.funding_outpoint)
+            .collect::<Vec<_>>()
+    };
+    let established = vec![channel(0)];
+    let limit = std::time::Duration::from_millis(50);
+
+    // The whole listing has a deadline of its own, so a fallback that waits for
+    // the stalled lookup fails the test instead of hanging it.
+    let listed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        established_and_opening_channels(
+            std::future::pending::<Result<Vec<_>, std::io::Error>>(),
+            async { Ok::<_, std::io::Error>(established.clone()) },
+            limit,
+        ),
+    )
+    .await
+    .expect("the stalled lookup must not block the listing")
+    .expect("established channels are listed");
+    assert_eq!(outpoints(&listed), outpoints(&established));
+
+    // A channel that finished opening between the two lookups is listed once
+    let listed = established_and_opening_channels(
+        async { Ok::<_, std::io::Error>(vec![channel(0), channel(1)]) },
+        async { Ok::<_, std::io::Error>(established.clone()) },
+        limit,
+    )
+    .await
+    .expect("channels are listed");
+    assert_eq!(outpoints(&listed), outpoints(&[channel(0), channel(1)]));
 }

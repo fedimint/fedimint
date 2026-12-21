@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use fedimint_core::util::{FmtCompact, SafeUrl};
 use fedimint_core::{Amount, BitcoinAmountOrAll, crit};
 use fedimint_gateway_common::{
     ChainSource, ConnectPeerRequest, GetInvoiceRequest, GetInvoiceResponse,
-    ListTransactionsResponse, NodeAddress, PendingOpen, SetChannelFeesRequest,
+    ListTransactionsResponse, NodeAddress, SetChannelFeesRequest,
 };
 use fedimint_ln_common::contracts::Preimage;
 use fedimint_logging::{LOG_LIGHTNING, LOG_LIGHTNING_LDK};
@@ -141,12 +141,6 @@ pub struct GatewayLdkClient {
     /// actual result is still read from `node.payment()` after the wakeup; this
     /// map only signals that a terminal event has arrived.
     pending_payments: Arc<RwLock<HashMap<PaymentId, oneshot::Sender<()>>>>,
-
-    /// Channels this process started to close. LDK does not report whether a
-    /// channel is shutting down, and a channel closed before its funding
-    /// transaction is deep enough would otherwise be listed as opening.
-    /// Entries are dropped once LDK no longer lists the channel.
-    closing_channels: RwLock<BTreeSet<u128>>,
 }
 
 /// Sends a channel's funding outpoint once the channel is pending, or the
@@ -298,7 +292,6 @@ impl GatewayLdkClient {
             outbound_offer_lock_pool: lockable::LockPool::new(),
             pending_channels,
             pending_payments,
-            closing_channels: RwLock::new(BTreeSet::new()),
         })
     }
 
@@ -1030,13 +1023,7 @@ impl ILnRpcClient for GatewayLdkClient {
                     pubkey,
                     Some("User initiated force close".to_string()),
                 ) {
-                    Ok(()) => {
-                        num_channels_closed += 1;
-                        self.closing_channels
-                            .write()
-                            .await
-                            .insert(channel_with_peer.user_channel_id.0);
-                    }
+                    Ok(()) => num_channels_closed += 1,
                     Err(err) => {
                         error!(%pubkey, err = %err.fmt_compact(), "Could not force close channel");
                     }
@@ -1048,10 +1035,6 @@ impl ILnRpcClient for GatewayLdkClient {
                 {
                     Ok(()) => {
                         num_channels_closed += 1;
-                        self.closing_channels
-                            .write()
-                            .await
-                            .insert(channel_with_peer.user_channel_id.0);
                     }
                     Err(err) => {
                         error!(%pubkey, err = %err.fmt_compact(), "Could not close channel");
@@ -1077,15 +1060,7 @@ impl ILnRpcClient for GatewayLdkClient {
             .map(|peer| (peer.node_id, peer.address.to_string()))
             .collect();
 
-        let listed_channels = self.node.list_channels();
-        let mut closing_channels = self.closing_channels.write().await;
-        closing_channels.retain(|closing| {
-            listed_channels
-                .iter()
-                .any(|channel| channel.user_channel_id.0 == *closing)
-        });
-
-        for channel_details in &listed_channels {
+        for channel_details in self.node.list_channels().iter() {
             let node_id = NodeId::from_pubkey(&channel_details.counterparty_node_id);
             let node_info = network_graph.node(&node_id);
 
@@ -1116,12 +1091,11 @@ impl ILnRpcClient for GatewayLdkClient {
                         .config
                         .forwarding_fee_proportional_millionths,
                 )),
-                pending_open: pending_open(
-                    channel_details.is_channel_ready,
-                    closing_channels.contains(&channel_details.user_channel_id.0),
-                    channel_details.confirmations,
-                    channel_details.confirmations_required,
-                ),
+                // A channel that is not ready yet may be opening, but it may also
+                // be shutting down before its funding transaction is deep enough.
+                // ldk-node doesn't report which, so LDK channels are not marked as
+                // opening.
+                pending_open: None,
             });
         }
 
@@ -1510,29 +1484,6 @@ fn channel_push_amount_msats(push_amount_sats: u64) -> Result<Option<u64>, Light
                 "push_amount_sats {push_amount_sats} overflows u64 millisatoshis (LDK limit)"
             ),
         }
-    })
-}
-
-/// Returns the opening progress of a channel whose funding transaction is not
-/// sufficiently confirmed.
-///
-/// LDK also reports `is_channel_ready == false` while a channel shuts down, so
-/// that flag alone would present a closing channel as an opening one. A
-/// channel can start shutting down before its funding transaction is deep
-/// enough, and LDK does not report that, so `shutting_down` covers the channels
-/// the gateway itself is closing.
-fn pending_open(
-    is_channel_ready: bool,
-    shutting_down: bool,
-    confirmations: Option<u32>,
-    confirmations_required: Option<u32>,
-) -> Option<PendingOpen> {
-    let is_confirmed = confirmations_required
-        .is_some_and(|required| required <= confirmations.unwrap_or_default());
-
-    (!is_channel_ready && !shutting_down && !is_confirmed).then_some(PendingOpen {
-        confirmations,
-        confirmations_required,
     })
 }
 

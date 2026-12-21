@@ -1098,9 +1098,11 @@ where
                         }
                     }
 
-                    // Total capacity summary
-                    @let total_outbound_sats: u64 = channels.iter().map(|ch| ch.outbound_liquidity_sats).sum();
-                    @let total_inbound_sats: u64 = channels.iter().map(|ch| ch.inbound_liquidity_sats).sum();
+                    // Total capacity summary. The liquidity of opening channels
+                    // can't be used yet, so they don't count.
+                    @let open_channels = channels.iter().filter(|ch| ch.pending_open.is_none());
+                    @let total_outbound_sats: u64 = open_channels.clone().map(|ch| ch.outbound_liquidity_sats).sum();
+                    @let total_inbound_sats: u64 = open_channels.map(|ch| ch.inbound_liquidity_sats).sum();
                     div class="d-flex gap-4 mb-3" {
                         div class="d-flex align-items-center" {
                             span style="display:inline-block;width:12px;height:12px;background:#28a745;margin-right:6px;border-radius:2px;" {}
@@ -1138,7 +1140,8 @@ where
                                     @let row_id = format!("close-form-{}", ch.remote_pubkey);
                                     // Keyed by sanitized funding outpoint so multiple channels
                                     // with the same peer don't collide on a single collapse id.
-                                    @let fees_row_id = ch.funding_outpoint.as_ref().map(|op| {
+                                    // Fees can only be set on established channels.
+                                    @let fees_row_id = ch.funding_outpoint.as_ref().filter(|_| ch.pending_open.is_none()).map(|op| {
                                         let sanitized: String = op.to_string().chars()
                                             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                                             .collect();

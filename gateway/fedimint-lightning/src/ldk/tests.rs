@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fedimint_core::util::SafeUrl;
-use fedimint_gateway_common::PendingOpen;
 use ldk_node::NodeError;
 use ldk_node::payment::PaymentDirection;
 use lightning::ln::channelmanager::PaymentId;
@@ -12,7 +11,7 @@ use tokio::sync::{RwLock, oneshot};
 use super::{
     GatewayLdkClient, InboundRegistrationRefusal, LdkClientInitError, MnemonicSource,
     PendingPaymentWakeup, channel_push_amount_msats, check_inbound_registration, get_esplora_url,
-    htlc_completion_error, pending_open,
+    htlc_completion_error,
 };
 use crate::LightningRpcError;
 
@@ -198,36 +197,4 @@ async fn registration_try_lock_is_refused_while_pay_holds_the_hash_lock() {
 
     drop(pay_guard);
     assert!(pool.try_lock(payment_id).is_some());
-}
-
-#[test]
-fn only_unconfirmed_channels_are_pending_open() {
-    let pending = |confirmations, confirmations_required| {
-        Some(PendingOpen {
-            confirmations,
-            confirmations_required,
-        })
-    };
-
-    assert_eq!(
-        pending_open(false, false, Some(1), Some(3)),
-        pending(Some(1), Some(3))
-    );
-    // The counterparty has not accepted the channel yet.
-    assert_eq!(
-        pending_open(false, false, Some(0), None),
-        pending(Some(0), None)
-    );
-    assert_eq!(pending_open(true, false, Some(3), Some(3)), None);
-    // A confirmed channel that is not ready is shutting down, not opening.
-    assert_eq!(pending_open(false, false, Some(100), Some(3)), None);
-}
-
-#[test]
-fn a_channel_closed_before_it_is_deep_enough_is_not_opening() {
-    // Below the required depth, the channel is opening until it shuts down.
-    assert!(pending_open(false, false, Some(1), Some(6)).is_some());
-    assert_eq!(pending_open(false, true, Some(1), Some(6)), None);
-    // Also before the counterparty accepted it.
-    assert_eq!(pending_open(false, true, Some(0), None), None);
 }

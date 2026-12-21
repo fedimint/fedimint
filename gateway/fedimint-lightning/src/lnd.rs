@@ -1884,123 +1884,122 @@ impl ILnRpcClient for GatewayLndClient {
             })
             .unwrap_or_default();
 
-        // LND omits channels that are still opening from `list_channels`. Fetch
-        // them first: a channel that finishes opening in between is then
-        // reported twice, which is deduplicated below, instead of not at all.
-        let mut opening_channels = opening_channels_or_none(
-            async {
-                let pending_open_channels = client
+        // LND omits channels that are still opening from `list_channels`, so they
+        // are looked up separately.
+        let mut opening_client = client.clone();
+        let opening_lookup = async {
+            let pending_open_channels = opening_client
+                .lightning()
+                .pending_channels(PendingChannelsRequest::default())
+                .await?
+                .into_inner()
+                .pending_open_channels;
+            let mut opening_channels = Vec::new();
+            for channel in pending_open_channels.into_iter().filter_map(|c| c.channel) {
+                let alias = opening_client
                     .lightning()
-                    .pending_channels(PendingChannelsRequest::default())
-                    .await?
-                    .into_inner()
-                    .pending_open_channels;
-                let mut opening_channels = Vec::new();
-                for channel in pending_open_channels.into_iter().filter_map(|c| c.channel) {
-                    let alias = client
-                        .lightning()
-                        .get_node_info(NodeInfoRequest {
-                            pub_key: channel.remote_node_pub.clone(),
-                            include_channels: false,
-                        })
-                        .await
-                        .ok()
-                        .and_then(|response| response.into_inner().node)
-                        .map(|node| node.alias)
-                        .filter(|alias| !alias.is_empty());
-                    let remote_address = peer_addresses.get(&channel.remote_node_pub).cloned();
-                    opening_channels.extend(opening_channel_info(&channel, alias, remote_address));
-                }
-                Ok::<_, tonic_lnd::tonic::Status>(opening_channels)
-            },
-            OPENING_CHANNELS_TIMEOUT,
-        )
-        .await;
+                    .get_node_info(NodeInfoRequest {
+                        pub_key: channel.remote_node_pub.clone(),
+                        include_channels: false,
+                    })
+                    .await
+                    .ok()
+                    .and_then(|response| response.into_inner().node)
+                    .map(|node| node.alias)
+                    .filter(|alias| !alias.is_empty());
+                let remote_address = peer_addresses.get(&channel.remote_node_pub).cloned();
+                opening_channels.extend(opening_channel_info(&channel, alias, remote_address));
+            }
+            Ok::<_, tonic_lnd::tonic::Status>(opening_channels)
+        };
+        let established_lookup = async {
+            client
+                .lightning()
+                .list_channels(ListChannelsRequest {
+                    active_only: false,
+                    inactive_only: false,
+                    public_only: false,
+                    private_only: false,
+                    peer: vec![],
+                    peer_alias_lookup: true,
+                })
+                .await
+                .map(|response| {
+                    response
+                        .into_inner()
+                        .channels
+                        .into_iter()
+                        .map(|channel| {
+                            let channel_size_sats =
+                                channel.capacity.try_into().expect("i64 -> u64");
 
-        match client
-            .lightning()
-            .list_channels(ListChannelsRequest {
-                active_only: false,
-                inactive_only: false,
-                public_only: false,
-                private_only: false,
-                peer: vec![],
-                peer_alias_lookup: true,
-            })
-            .await
-        {
-            Ok(response) => {
-                let mut channels: Vec<ChannelInfo> = response
-                    .into_inner()
-                    .channels
-                    .into_iter()
-                    .map(|channel| {
-                        let channel_size_sats = channel.capacity.try_into().expect("i64 -> u64");
-
-                        let local_balance_sats: u64 =
-                            channel.local_balance.try_into().expect("i64 -> u64");
-                        let local_channel_reserve_sats: u64 = match channel.local_constraints {
-                            Some(constraints) => constraints.chan_reserve_sat,
-                            None => 0,
-                        };
-
-                        let outbound_liquidity_sats =
-                            local_balance_sats.saturating_sub(local_channel_reserve_sats);
-
-                        let remote_balance_sats: u64 =
-                            channel.remote_balance.try_into().expect("i64 -> u64");
-                        let remote_channel_reserve_sats: u64 = match channel.remote_constraints {
-                            Some(constraints) => constraints.chan_reserve_sat,
-                            None => 0,
-                        };
-
-                        let inbound_liquidity_sats =
-                            remote_balance_sats.saturating_sub(remote_channel_reserve_sats);
-
-                        let funding_outpoint = OutPoint::from_str(&channel.channel_point).ok();
-
-                        let remote_address = peer_addresses.get(&channel.remote_pubkey).cloned();
-
-                        let (base_fee_msat, parts_per_million) =
-                            match fee_report.get(&channel.chan_id) {
-                                Some((base, ppm)) => (Some(*base), Some(*ppm)),
-                                None => (None, None),
+                            let local_balance_sats: u64 =
+                                channel.local_balance.try_into().expect("i64 -> u64");
+                            let local_channel_reserve_sats: u64 = match channel.local_constraints {
+                                Some(constraints) => constraints.chan_reserve_sat,
+                                None => 0,
                             };
 
-                        ChannelInfo {
-                            remote_pubkey: PublicKey::from_str(&channel.remote_pubkey)
-                                .expect("Lightning node returned invalid remote channel pubkey"),
-                            channel_size_sats,
-                            outbound_liquidity_sats,
-                            inbound_liquidity_sats,
-                            is_active: channel.active,
-                            funding_outpoint,
-                            remote_node_alias: if channel.peer_alias.is_empty() {
-                                None
-                            } else {
-                                Some(channel.peer_alias.clone())
-                            },
-                            remote_address,
-                            base_fee_msat,
-                            parts_per_million,
-                            pending_open: None,
-                        }
-                    })
-                    .collect();
+                            let outbound_liquidity_sats =
+                                local_balance_sats.saturating_sub(local_channel_reserve_sats);
 
-                opening_channels.retain(|opening| {
-                    channels
-                        .iter()
-                        .all(|channel| channel.funding_outpoint != opening.funding_outpoint)
-                });
-                channels.extend(opening_channels);
+                            let remote_balance_sats: u64 =
+                                channel.remote_balance.try_into().expect("i64 -> u64");
+                            let remote_channel_reserve_sats: u64 = match channel.remote_constraints
+                            {
+                                Some(constraints) => constraints.chan_reserve_sat,
+                                None => 0,
+                            };
 
-                Ok(ListChannelsResponse { channels })
-            }
-            Err(e) => Err(LightningRpcError::FailedToListChannels {
-                failure_reason: format!("Failed to list active channels {e:?}"),
-            }),
-        }
+                            let inbound_liquidity_sats =
+                                remote_balance_sats.saturating_sub(remote_channel_reserve_sats);
+
+                            let funding_outpoint = OutPoint::from_str(&channel.channel_point).ok();
+
+                            let remote_address =
+                                peer_addresses.get(&channel.remote_pubkey).cloned();
+
+                            let (base_fee_msat, parts_per_million) =
+                                match fee_report.get(&channel.chan_id) {
+                                    Some((base, ppm)) => (Some(*base), Some(*ppm)),
+                                    None => (None, None),
+                                };
+
+                            ChannelInfo {
+                                remote_pubkey: PublicKey::from_str(&channel.remote_pubkey).expect(
+                                    "Lightning node returned invalid remote channel pubkey",
+                                ),
+                                channel_size_sats,
+                                outbound_liquidity_sats,
+                                inbound_liquidity_sats,
+                                is_active: channel.active,
+                                funding_outpoint,
+                                remote_node_alias: if channel.peer_alias.is_empty() {
+                                    None
+                                } else {
+                                    Some(channel.peer_alias.clone())
+                                },
+                                remote_address,
+                                base_fee_msat,
+                                parts_per_million,
+                                pending_open: None,
+                            }
+                        })
+                        .collect::<Vec<ChannelInfo>>()
+                })
+        };
+
+        let channels = established_and_opening_channels(
+            opening_lookup,
+            established_lookup,
+            OPENING_CHANNELS_TIMEOUT,
+        )
+        .await
+        .map_err(|e| LightningRpcError::FailedToListChannels {
+            failure_reason: format!("Failed to list active channels {e:?}"),
+        })?;
+
+        Ok(ListChannelsResponse { channels })
     }
 
     async fn set_channel_fees(
@@ -2440,6 +2439,28 @@ struct FeatureVectorTooLargeError;
 
 /// How long `list_channels` waits for the channels that are still opening.
 const OPENING_CHANNELS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lists the established channels together with the opening ones.
+///
+/// The opening channels are looked up first: a channel that finishes opening in
+/// between is then returned by both lookups, which is deduplicated here,
+/// instead of by neither. Their lookup is bounded by `limit`, so a stalled
+/// lookup does not keep the established channels from being listed.
+async fn established_and_opening_channels<E: std::error::Error, F>(
+    opening: impl Future<Output = Result<Vec<ChannelInfo>, E>>,
+    established: impl Future<Output = Result<Vec<ChannelInfo>, F>>,
+    limit: Duration,
+) -> Result<Vec<ChannelInfo>, F> {
+    let mut opening = opening_channels_or_none(opening, limit).await;
+    let mut channels = established.await?;
+    opening.retain(|opening| {
+        channels
+            .iter()
+            .all(|channel| channel.funding_outpoint != opening.funding_outpoint)
+    });
+    channels.extend(opening);
+    Ok(channels)
+}
 
 /// Returns the channels that are still opening, or none if looking them up
 /// fails or takes longer than `limit`. They are an addition to the channel
