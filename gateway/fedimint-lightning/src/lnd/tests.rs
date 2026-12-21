@@ -1,12 +1,14 @@
-use fedimint_core::encode_bolt11_invoice_features_without_length;
+use fedimint_core::{Amount, encode_bolt11_invoice_features_without_length};
+use fedimint_gateway_common::{PaymentDirection, PaymentStatus};
 use hex::FromHex;
 use lightning::types::features::Bolt11InvoiceFeatures;
 use tonic_lnd::lnrpc::invoice::InvoiceState;
-use tonic_lnd::lnrpc::{Invoice, InvoiceHtlc, InvoiceHtlcState};
+use tonic_lnd::lnrpc::{Invoice, InvoiceHtlc, InvoiceHtlcState, Transaction};
 
 use super::{
     HoldInvoiceAction, PaymentActionKind, channel_amounts_to_lnd, hold_invoice_action,
-    hold_invoice_claim_deadline, invoice_preimage_hex, wire_features_to_lnd_feature_vec,
+    hold_invoice_claim_deadline, invoice_preimage_hex, onchain_payment_details,
+    onchain_payments_or_none, wire_features_to_lnd_feature_vec,
 };
 use crate::LightningRpcError;
 
@@ -243,4 +245,51 @@ fn cancel_only_succeeds_for_requested_terminal_outcome() {
             .expect_err("state must not report cancellation");
         assert!(error.permanent);
     }
+}
+
+#[test]
+fn onchain_transaction_amount_excludes_fee() {
+    let txid = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
+    let transaction = |amount, total_fees, num_confirmations| Transaction {
+        tx_hash: txid.to_owned(),
+        amount,
+        total_fees,
+        num_confirmations,
+        ..Default::default()
+    };
+
+    let sent = onchain_payment_details(&transaction(-50_200, 200, 0)).expect("valid txid");
+    assert_eq!(sent.direction, PaymentDirection::Outbound);
+    assert_eq!(sent.amount, Amount::from_sats(50_000));
+    assert_eq!(sent.status, PaymentStatus::Pending);
+    assert_eq!(sent.txid.expect("has txid").to_string(), txid);
+
+    let received = onchain_payment_details(&transaction(70_000, 0, 1)).expect("valid txid");
+    assert_eq!(received.direction, PaymentDirection::Inbound);
+    assert_eq!(received.amount, Amount::from_sats(70_000));
+    assert_eq!(received.status, PaymentStatus::Succeeded);
+}
+
+#[test]
+fn failing_to_list_onchain_transactions_keeps_the_lightning_payments() {
+    let transaction = |time_stamp| Transaction {
+        tx_hash: "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b".to_owned(),
+        amount: 70_000,
+        num_confirmations: 1,
+        time_stamp,
+        ..Default::default()
+    };
+
+    let listed = onchain_payments_or_none(Ok(vec![transaction(150), transaction(300)]), 100, 200);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|payment| payment.timestamp_secs)
+            .collect::<Vec<_>>(),
+        vec![150]
+    );
+
+    // e.g. a reply over the client's size limit
+    let failed = Err(tonic_lnd::tonic::Status::resource_exhausted("too large"));
+    assert!(onchain_payments_or_none(failed, 100, 200).is_empty());
 }
