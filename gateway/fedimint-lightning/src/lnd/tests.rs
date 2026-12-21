@@ -8,7 +8,7 @@ use tonic_lnd::lnrpc::{Invoice, InvoiceHtlc, InvoiceHtlcState};
 use super::{
     HoldInvoiceAction, PaymentActionKind, channel_amounts_to_lnd, hold_invoice_action,
     hold_invoice_claim_deadline, invoice_preimage_hex, opening_channel_info,
-    wire_features_to_lnd_feature_vec,
+    opening_channels_or_none, wire_features_to_lnd_feature_vec,
 };
 use crate::LightningRpcError;
 
@@ -275,4 +275,34 @@ fn pending_open_channel_is_listed_as_opening() {
 
     let malformed = PendingChannel::default();
     assert!(opening_channel_info(&malformed, None, None).is_none());
+}
+
+#[tokio::test]
+async fn a_stalled_pending_channel_lookup_does_not_block_the_channel_list() {
+    let limit = std::time::Duration::from_millis(50);
+
+    let stalled = std::future::pending::<Result<Vec<_>, std::io::Error>>();
+    assert!(opening_channels_or_none(stalled, limit).await.is_empty());
+
+    let failed = async { Err::<Vec<_>, _>(std::io::Error::other("unavailable")) };
+    assert!(opening_channels_or_none(failed, limit).await.is_empty());
+
+    let channel = PendingChannel {
+        remote_node_pub: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+            .to_owned(),
+        channel_point: "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b:1"
+            .to_owned(),
+        capacity: 1_000_000,
+        ..Default::default()
+    };
+    let opening = opening_channel_info(&channel, None, None).expect("valid channel");
+    let answered = async { Ok::<_, std::io::Error>(vec![opening.clone()]) };
+    let listed = opening_channels_or_none(answered, limit).await;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|channel| channel.funding_outpoint)
+            .collect::<Vec<_>>(),
+        vec![opening.funding_outpoint]
+    );
 }

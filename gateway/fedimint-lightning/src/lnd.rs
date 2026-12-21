@@ -1887,37 +1887,35 @@ impl ILnRpcClient for GatewayLndClient {
         // LND omits channels that are still opening from `list_channels`. Fetch
         // them first: a channel that finishes opening in between is then
         // reported twice, which is deduplicated below, instead of not at all.
-        let pending_open_channels = match client
-            .lightning()
-            .pending_channels(PendingChannelsRequest::default())
-            .await
-        {
-            Ok(response) => response.into_inner().pending_open_channels,
-            Err(err) => {
-                warn!(
-                    target: LOG_LIGHTNING,
-                    err = %err.fmt_compact(),
-                    "Failed to fetch pending channels, omitting them from the channel list"
-                );
-                Vec::new()
-            }
-        };
-        let mut opening_channels = Vec::new();
-        for channel in pending_open_channels.into_iter().filter_map(|c| c.channel) {
-            let alias = client
-                .lightning()
-                .get_node_info(NodeInfoRequest {
-                    pub_key: channel.remote_node_pub.clone(),
-                    include_channels: false,
-                })
-                .await
-                .ok()
-                .and_then(|response| response.into_inner().node)
-                .map(|node| node.alias)
-                .filter(|alias| !alias.is_empty());
-            let remote_address = peer_addresses.get(&channel.remote_node_pub).cloned();
-            opening_channels.extend(opening_channel_info(&channel, alias, remote_address));
-        }
+        let mut opening_channels = opening_channels_or_none(
+            async {
+                let pending_open_channels = client
+                    .lightning()
+                    .pending_channels(PendingChannelsRequest::default())
+                    .await?
+                    .into_inner()
+                    .pending_open_channels;
+                let mut opening_channels = Vec::new();
+                for channel in pending_open_channels.into_iter().filter_map(|c| c.channel) {
+                    let alias = client
+                        .lightning()
+                        .get_node_info(NodeInfoRequest {
+                            pub_key: channel.remote_node_pub.clone(),
+                            include_channels: false,
+                        })
+                        .await
+                        .ok()
+                        .and_then(|response| response.into_inner().node)
+                        .map(|node| node.alias)
+                        .filter(|alias| !alias.is_empty());
+                    let remote_address = peer_addresses.get(&channel.remote_node_pub).cloned();
+                    opening_channels.extend(opening_channel_info(&channel, alias, remote_address));
+                }
+                Ok::<_, tonic_lnd::tonic::Status>(opening_channels)
+            },
+            OPENING_CHANNELS_TIMEOUT,
+        )
+        .await;
 
         match client
             .lightning()
@@ -2440,6 +2438,38 @@ impl Display for PrettyPaymentHash<'_> {
 #[error("Will not process feature bit vectors larger than 1000 byte")]
 struct FeatureVectorTooLargeError;
 
+/// How long `list_channels` waits for the channels that are still opening.
+const OPENING_CHANNELS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Returns the channels that are still opening, or none if looking them up
+/// fails or takes longer than `limit`. They are an addition to the channel
+/// list, so a stalled lookup must not keep the established channels from being
+/// listed.
+async fn opening_channels_or_none<E: std::error::Error>(
+    lookup: impl Future<Output = Result<Vec<ChannelInfo>, E>>,
+    limit: Duration,
+) -> Vec<ChannelInfo> {
+    match fedimint_core::runtime::timeout(limit, lookup).await {
+        Ok(Ok(channels)) => channels,
+        Ok(Err(err)) => {
+            warn!(
+                target: LOG_LIGHTNING,
+                err = %err.fmt_compact(),
+                "Failed to fetch pending channels, omitting them from the channel list"
+            );
+            Vec::new()
+        }
+        Err(_) => {
+            warn!(
+                target: LOG_LIGHTNING,
+                limit_secs = limit.as_secs(),
+                "Fetching pending channels timed out, omitting them from the channel list"
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// Converts a channel LND reports as pending open. Returns `None` if LND
 /// returned an unparsable public key or funding outpoint.
 fn opening_channel_info(
@@ -2465,7 +2495,8 @@ fn opening_channel_info(
         remote_address,
         base_fee_msat: None,
         parts_per_million: None,
-        // LND does not report confirmation progress.
+        // LND reports confirmation progress, but the pinned `fedimint-tonic-lnd`
+        // bindings don't expose it.
         pending_open: Some(PendingOpen {
             confirmations: None,
             confirmations_required: None,
