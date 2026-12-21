@@ -793,6 +793,7 @@ pub enum P2PMessage {
     Checksum(sha256::Hash),
     DkgG1(DkgMessageG1),
     DkgG2(DkgMessageG2),
+    DkgSecp(DkgMessageSecp),
     Encodable(Vec<u8>),
     #[encodable_default]
     Default {
@@ -826,6 +827,23 @@ pub enum DkgMessageG2 {
 }
 
 impl Debug for DkgMessageG2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hash(hash) => f.debug_tuple("Hash").field(hash).finish(),
+            Self::Commitment(commitment) => f.debug_tuple("Commitment").field(commitment).finish(),
+            Self::Share(_) => f.write_str("Share(<redacted>)"),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Encodable, Decodable)]
+pub enum DkgMessageSecp {
+    Hash(sha256::Hash),
+    Commitment(Vec<secp256k1::PublicKey>),
+    Share(secp256k1::SecretKey),
+}
+
+impl Debug for DkgMessageSecp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Hash(hash) => f.debug_tuple("Hash").field(hash).finish(),
@@ -880,6 +898,30 @@ impl<'de> Deserialize<'de> for DkgMessageG2 {
             &ModuleDecoderRegistry::default(),
         )
         .map_err(|e| serde::de::Error::custom(e.fmt_compact()))
+    }
+}
+
+// TODO: Remove the Serde encoding as soon as the p2p layer drops it as
+// requirement
+impl Serialize for DkgMessageSecp {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.consensus_encode_to_hex().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DkgMessageSecp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::consensus_decode_hex(
+            &String::deserialize(deserializer)?,
+            &ModuleDecoderRegistry::default(),
+        )
+        .map_err(serde::de::Error::custom)
     }
 }
 
