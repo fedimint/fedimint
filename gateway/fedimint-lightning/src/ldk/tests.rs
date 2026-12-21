@@ -210,12 +210,24 @@ fn only_unconfirmed_channels_are_pending_open() {
     };
 
     assert_eq!(
-        pending_open(false, Some(1), Some(3)),
+        pending_open(false, false, Some(1), Some(3)),
         pending(Some(1), Some(3))
     );
     // The counterparty has not accepted the channel yet.
-    assert_eq!(pending_open(false, Some(0), None), pending(Some(0), None));
-    assert_eq!(pending_open(true, Some(3), Some(3)), None);
+    assert_eq!(
+        pending_open(false, false, Some(0), None),
+        pending(Some(0), None)
+    );
+    assert_eq!(pending_open(true, false, Some(3), Some(3)), None);
     // A confirmed channel that is not ready is shutting down, not opening.
-    assert_eq!(pending_open(false, Some(100), Some(3)), None);
+    assert_eq!(pending_open(false, false, Some(100), Some(3)), None);
+}
+
+#[test]
+fn a_channel_closed_before_it_is_deep_enough_is_not_opening() {
+    // Below the required depth, the channel is opening until it shuts down.
+    assert!(pending_open(false, false, Some(1), Some(6)).is_some());
+    assert_eq!(pending_open(false, true, Some(1), Some(6)), None);
+    // Also before the counterparty accepted it.
+    assert_eq!(pending_open(false, true, Some(0), None), None);
 }
