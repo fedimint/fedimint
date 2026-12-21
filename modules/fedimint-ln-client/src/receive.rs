@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use fedimint_api_client::api::DynModuleApi;
 use fedimint_client_module::DynGlobalClientContext;
+use fedimint_client_module::error::TransactionSubmitError;
 use fedimint_client_module::module::OutPointRange;
 use fedimint_client_module::sm::{ClientSMDatabaseTransaction, DynState, State, StateTransition};
 use fedimint_client_module::transaction::{ClientInput, ClientInputBundle};
@@ -20,7 +21,7 @@ use fedimint_logging::LOG_CLIENT_MODULE_LN;
 use lightning_invoice::Bolt11Invoice;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::api::LnFederationApi;
 use crate::{LightningClientContext, ReceivingKey};
@@ -37,6 +38,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 ///     SubmittedOffer -- await invoice confirmation --> ConfirmedInvoice
 ///     ConfirmedInvoice -- await contract creation + decryption  --> Funded
 ///     ConfirmedInvoice -- await offer timeout --> Canceled
+///     ConfirmedInvoice -- claim fee exceeds the contract --> Canceled
 ///     Funded -- await claim tx acceptance --> Success
 ///     Funded -- await claim tx rejection --> Canceled
 /// ```
@@ -118,6 +120,8 @@ pub enum LightningReceiveError {
     ClaimRejected,
     #[error("The decrypted preimage was invalid")]
     InvalidPreimage,
+    #[error("The incoming contract is worth less than the fee to claim it")]
+    Uneconomical,
 }
 
 impl LightningReceiveSubmittedOffer {
@@ -272,9 +276,39 @@ impl LightningReceiveConfirmedInvoice {
 
                 match receiving_key {
                     ReceivingKey::Personal(keypair) => {
-                        let change_range =
-                            Self::claim_incoming_contract(dbtx, contract, keypair, global_context)
-                                .await;
+                        let contract_amount = contract.amount;
+                        let change_range = match Self::claim_incoming_contract(
+                            dbtx,
+                            contract,
+                            keypair,
+                            global_context,
+                        )
+                        .await
+                        {
+                            Ok(change_range) => change_range,
+                            // The contract is the transaction's only input, so the primary module
+                            // has to top the transaction up when the federation's fees exceed the
+                            // contract - and a wallet with nothing in it cannot top it up at all.
+                            // This must end in a state rather than a panic: the executor polls
+                            // this transition, a panic in it takes the whole client down, and
+                            // because nothing commits it would panic again on every restart.
+                            Err(err) => {
+                                warn!(
+                                    target: LOG_CLIENT_MODULE_LN,
+                                    err = %err.fmt_compact(),
+                                    amount = %contract_amount,
+                                    operation_id = %old_state.operation_id.fmt_short(),
+                                    "Not claiming incoming contract, its amount does not cover the claim fee"
+                                );
+
+                                return LightningReceiveStateMachine {
+                                    operation_id: old_state.operation_id,
+                                    state: LightningReceiveStates::Canceled(
+                                        LightningReceiveError::Uneconomical,
+                                    ),
+                                };
+                            }
+                        };
                         LightningReceiveStateMachine {
                             operation_id: old_state.operation_id,
                             state: LightningReceiveStates::Funded(LightningReceiveFunded {
@@ -304,7 +338,7 @@ impl LightningReceiveConfirmedInvoice {
         contract: IncomingContractAccount,
         keypair: Keypair,
         global_context: DynGlobalClientContext,
-    ) -> OutPointRange {
+    ) -> Result<OutPointRange, TransactionSubmitError> {
         let input = contract.claim();
         let client_input = ClientInput::<LightningInput> {
             input,
@@ -320,7 +354,6 @@ impl LightningReceiveConfirmedInvoice {
                 ClientInputBundle::new_no_sm(vec![client_input]),
             )
             .await
-            .expect("Cannot claim input, additional funding needed")
     }
 }
 
