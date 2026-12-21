@@ -39,6 +39,21 @@ fn ensure_wallet_loaded<E>(
     }
 }
 
+fn wallet_rpc_urls(url: &SafeUrl, wallet_name: &str) -> (String, String) {
+    let host = url.host_str().unwrap_or("127.0.0.1");
+    let path = url.path().trim_end_matches('/');
+    let base_url = if let Some(port) = url.port() {
+        format!("{}://{host}:{port}{path}", url.scheme())
+    } else {
+        format!("{}://{host}{path}", url.scheme())
+    };
+
+    (
+        format!("{base_url}/wallet/"),
+        format!("{base_url}/wallet/{wallet_name}"),
+    )
+}
+
 #[derive(Debug)]
 pub struct BitcoindClient {
     client: ::bitcoincore_rpc::Client,
@@ -54,29 +69,13 @@ impl BitcoindClient {
         network: bitcoin::Network,
     ) -> Result<Self, BitcoinRpcError> {
         let auth = Auth::UserPass(username, password);
-        let url_str = if let Some(port) = url.port() {
-            format!(
-                "{}://{}:{port}",
-                url.scheme(),
-                url.host_str().unwrap_or("127.0.0.1")
-            )
-        } else {
-            format!(
-                "{}://{}",
-                url.scheme(),
-                url.host_str().unwrap_or("127.0.0.1")
-            )
-        };
-
-        let default_url_str = format!("{url_str}/wallet/");
+        let (default_url_str, wallet_url_str) = wallet_rpc_urls(url, wallet_name);
         let default_client = ::bitcoincore_rpc::Client::new(&default_url_str, auth.clone())
             .map_err(|source| BitcoinRpcError::InvalidUrl {
                 url: default_url_str.clone(),
                 source: Box::new(source),
             })?;
         Self::load_or_create_watch_only_wallet(&default_client, wallet_name)?;
-
-        let wallet_url_str = format!("{url_str}/wallet/{wallet_name}");
         let client = ::bitcoincore_rpc::Client::new(&wallet_url_str, auth).map_err(|source| {
             BitcoinRpcError::InvalidUrl {
                 url: wallet_url_str.clone(),
