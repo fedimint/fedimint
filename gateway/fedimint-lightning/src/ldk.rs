@@ -1091,6 +1091,11 @@ impl ILnRpcClient for GatewayLdkClient {
                         .config
                         .forwarding_fee_proportional_millionths,
                 )),
+                // A channel that is not ready yet may be opening, but it may also
+                // be shutting down before its funding transaction is deep enough.
+                // ldk-node doesn't report which, so LDK channels are not marked as
+                // opening.
+                pending_open: None,
             });
         }
 

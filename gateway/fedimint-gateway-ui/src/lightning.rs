@@ -1098,9 +1098,11 @@ where
                         }
                     }
 
-                    // Total capacity summary
-                    @let total_outbound_sats: u64 = channels.iter().map(|ch| ch.outbound_liquidity_sats).sum();
-                    @let total_inbound_sats: u64 = channels.iter().map(|ch| ch.inbound_liquidity_sats).sum();
+                    // Total capacity summary. The liquidity of opening channels
+                    // can't be used yet, so they don't count.
+                    @let open_channels = channels.iter().filter(|ch| ch.pending_open.is_none());
+                    @let total_outbound_sats: u64 = open_channels.clone().map(|ch| ch.outbound_liquidity_sats).sum();
+                    @let total_inbound_sats: u64 = open_channels.map(|ch| ch.inbound_liquidity_sats).sum();
                     div class="d-flex gap-4 mb-3" {
                         div class="d-flex align-items-center" {
                             span style="display:inline-block;width:12px;height:12px;background:#28a745;margin-right:6px;border-radius:2px;" {}
@@ -1138,7 +1140,8 @@ where
                                     @let row_id = format!("close-form-{}", ch.remote_pubkey);
                                     // Keyed by sanitized funding outpoint so multiple channels
                                     // with the same peer don't collide on a single collapse id.
-                                    @let fees_row_id = ch.funding_outpoint.as_ref().map(|op| {
+                                    // Fees can only be set on established channels.
+                                    @let fees_row_id = ch.funding_outpoint.as_ref().filter(|_| ch.pending_open.is_none()).map(|op| {
                                         let sanitized: String = op.to_string().chars()
                                             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                                             .collect();
@@ -1266,14 +1269,19 @@ where
                                                     aria-controls=(fees_row_id)
                                                 { "$" }
                                             }
-                                            // X button toggles a per-row collapse
-                                            button class="btn btn-sm btn-outline-danger"
-                                                type="button"
-                                                data-bs-toggle="collapse"
-                                                data-bs-target=(format!("#{row_id}"))
-                                                aria-expanded="false"
-                                                aria-controls=(row_id)
-                                            { "X" }
+                                            // X button toggles a per-row collapse. Closing
+                                            // addresses the peer, not this channel, and only
+                                            // reaches established channels, so an opening
+                                            // channel offers no close.
+                                            @if ch.pending_open.is_none() {
+                                                button class="btn btn-sm btn-outline-danger"
+                                                    type="button"
+                                                    data-bs-toggle="collapse"
+                                                    data-bs-target=(format!("#{row_id}"))
+                                                    aria-expanded="false"
+                                                    aria-controls=(row_id)
+                                                { "X" }
+                                            }
                                         }
                                     }
 
@@ -1382,77 +1390,79 @@ where
                                         }
                                     }
 
-                                    tr class="collapse" id=(row_id) {
-                                        td colspan="10" {
-                                            div class="card card-body" {
-                                                form
-                                                    hx-post=(CLOSE_CHANNEL_ROUTE)
-                                                    hx-target="#channels-container"
-                                                    hx-swap="outerHTML"
-                                                    hx-indicator=(format!("#close-spinner-{}", ch.remote_pubkey))
-                                                    hx-disabled-elt="button[type='submit']"
-                                                {
-                                                    // always required
-                                                    input type="hidden"
-                                                        name="pubkey"
-                                                        value=(ch.remote_pubkey.to_string()) {}
-
-                                                    div class="form-check mb-3" {
-                                                        input class="form-check-input"
-                                                            type="checkbox"
-                                                            name="force"
-                                                            value="true"
-                                                            id=(format!("force-{}", ch.remote_pubkey))
-                                                            onchange=(format!(
-                                                                "const input = document.getElementById('sats-vb-{}'); \
-                                                                input.disabled = this.checked;",
-                                                                ch.remote_pubkey
-                                                            )) {}
-                                                        label class="form-check-label"
-                                                            for=(format!("force-{}", ch.remote_pubkey)) {
-                                                            "Force Close"
-                                                        }
-                                                    }
-
-                                                    // -------------------------------------------
-                                                    // CONDITIONAL sats/vbyte input
-                                                    // -------------------------------------------
-                                                    @if is_lnd {
-                                                        div class="mb-3" id=(format!("sats-vb-div-{}", ch.remote_pubkey)) {
-                                                            label class="form-label" for=(format!("sats-vb-{}", ch.remote_pubkey)) {
-                                                                "Sats per vbyte"
-                                                            }
-                                                            input
-                                                                type="number"
-                                                                min="1"
-                                                                step="1"
-                                                                class="form-control"
-                                                                id=(format!("sats-vb-{}", ch.remote_pubkey))
-                                                                name="sats_per_vbyte"
-                                                                required
-                                                                placeholder="Enter fee rate" {}
-
-                                                            small class="text-muted" {
-                                                                "Required for LND fee estimation"
-                                                            }
-                                                        }
-                                                    } @else {
-                                                        // LDK → auto-filled, hidden
+                                    @if ch.pending_open.is_none() {
+                                        tr class="collapse" id=(row_id) {
+                                            td colspan="10" {
+                                                div class="card card-body" {
+                                                    form
+                                                        hx-post=(CLOSE_CHANNEL_ROUTE)
+                                                        hx-target="#channels-container"
+                                                        hx-swap="outerHTML"
+                                                        hx-indicator=(format!("#close-spinner-{}", ch.remote_pubkey))
+                                                        hx-disabled-elt="button[type='submit']"
+                                                    {
+                                                        // always required
                                                         input type="hidden"
-                                                            name="sats_per_vbyte"
-                                                            value="1" {}
-                                                    }
+                                                            name="pubkey"
+                                                            value=(ch.remote_pubkey.to_string()) {}
 
-                                                    // spinner for this specific channel
-                                                    div class="htmx-indicator mt-2"
-                                                        id=(format!("close-spinner-{}", ch.remote_pubkey)) {
-                                                        div class="spinner-border spinner-border-sm text-danger" role="status" {}
-                                                        span { " Closing..." }
-                                                    }
+                                                        div class="form-check mb-3" {
+                                                            input class="form-check-input"
+                                                                type="checkbox"
+                                                                name="force"
+                                                                value="true"
+                                                                id=(format!("force-{}", ch.remote_pubkey))
+                                                                onchange=(format!(
+                                                                    "const input = document.getElementById('sats-vb-{}'); \
+                                                                    input.disabled = this.checked;",
+                                                                    ch.remote_pubkey
+                                                                )) {}
+                                                            label class="form-check-label"
+                                                                for=(format!("force-{}", ch.remote_pubkey)) {
+                                                                "Force Close"
+                                                            }
+                                                        }
 
-                                                    button type="submit"
-                                                        class="btn btn-danger btn-sm" {
-                                                        "Confirm Close"
+                                                        // -------------------------------------------
+                                                        // CONDITIONAL sats/vbyte input
+                                                        // -------------------------------------------
+                                                        @if is_lnd {
+                                                            div class="mb-3" id=(format!("sats-vb-div-{}", ch.remote_pubkey)) {
+                                                                label class="form-label" for=(format!("sats-vb-{}", ch.remote_pubkey)) {
+                                                                    "Sats per vbyte"
+                                                                }
+                                                                input
+                                                                    type="number"
+                                                                    min="1"
+                                                                    step="1"
+                                                                    class="form-control"
+                                                                    id=(format!("sats-vb-{}", ch.remote_pubkey))
+                                                                    name="sats_per_vbyte"
+                                                                    required
+                                                                    placeholder="Enter fee rate" {}
+
+                                                                small class="text-muted" {
+                                                                    "Required for LND fee estimation"
+                                                                }
+                                                            }
+                                                        } @else {
+                                                            // LDK → auto-filled, hidden
+                                                            input type="hidden"
+                                                                name="sats_per_vbyte"
+                                                                value="1" {}
+                                                        }
+
+                                                        // spinner for this specific channel
+                                                        div class="htmx-indicator mt-2"
+                                                            id=(format!("close-spinner-{}", ch.remote_pubkey)) {
+                                                            div class="spinner-border spinner-border-sm text-danger" role="status" {}
+                                                            span { " Closing..." }
+                                                        }
+
+                                                        button type="submit"
+                                                            class="btn btn-danger btn-sm" {
+                                                            "Confirm Close"
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2291,3 +2301,6 @@ where
 
     Html(transactions_fragment_markup(&transactions_result, start_secs, end_secs).into_string())
 }
+
+#[cfg(test)]
+mod tests;
