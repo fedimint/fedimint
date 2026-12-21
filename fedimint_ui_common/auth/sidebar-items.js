@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["csrf_protection_middleware","is_request_origin_allowed"],"struct":["UserAuth"]};
+window.SIDEBAR_ITEMS = {"enum":["AuthRejection"],"fn":["csrf_protection_middleware","is_request_origin_allowed"],"struct":["UserAuth"]};
