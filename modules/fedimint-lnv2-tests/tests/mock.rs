@@ -86,6 +86,8 @@ fn dropped_connection() -> ServerError {
 pub struct MockGatewayConnection {
     keypair: Keypair,
     receive_enabled: bool,
+    max_inbound_payment_msat: Option<u64>,
+    max_outbound_payment_msat: Option<u64>,
     /// Requests that fail before the mock answers, counted down per endpoint.
     routing_info_failures: Arc<AtomicUsize>,
     bolt11_invoice_failures: Arc<AtomicUsize>,
@@ -118,6 +120,14 @@ impl MockGatewayConnection {
             ..Self::default()
         }
     }
+
+    pub fn with_capacity(inbound_msat: u64, outbound_msat: u64) -> Self {
+        MockGatewayConnection {
+            max_inbound_payment_msat: Some(inbound_msat),
+            max_outbound_payment_msat: Some(outbound_msat),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for MockGatewayConnection {
@@ -125,6 +135,8 @@ impl Default for MockGatewayConnection {
         MockGatewayConnection {
             keypair: gateway_keypair(),
             receive_enabled: true,
+            max_inbound_payment_msat: Some(u64::MAX),
+            max_outbound_payment_msat: Some(u64::MAX),
             routing_info_failures: Arc::new(AtomicUsize::new(0)),
             bolt11_invoice_failures: Arc::new(AtomicUsize::new(0)),
             invoice_payment_hashes: Arc::new(Mutex::new(Vec::new())),
@@ -153,6 +165,8 @@ impl GatewayConnection for MockGatewayConnection {
             expiration_delta_minimum: 144,
             receive_fee: PaymentFee::TRANSACTION_FEE_DEFAULT,
             receive_enabled: self.receive_enabled,
+            max_inbound_payment_msat: self.max_inbound_payment_msat,
+            max_outbound_payment_msat: self.max_outbound_payment_msat,
         }))
     }
 
