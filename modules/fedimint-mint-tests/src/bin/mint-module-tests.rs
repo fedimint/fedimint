@@ -79,7 +79,7 @@ pub async fn test_restore_gap_test(fed: &Federation) -> Result<()> {
         };
         info!(target: LOG_DEVIMINT, i, reissure_amount, "Reissue");
 
-        let notes = cmd!(client, "spend", reissure_amount)
+        let notes = cmd!(client, "module", "mint", "spend", reissure_amount)
             .out_json()
             .await?
             .get("notes")
@@ -89,7 +89,9 @@ pub async fn test_restore_gap_test(fed: &Federation) -> Result<()> {
             .to_owned();
 
         // Test we can reissue our own notes
-        cmd!(client, "reissue", notes).out_json().await?;
+        cmd!(client, "module", "mint", "reissue", notes)
+            .out_json()
+            .await?;
     }
 
     let secret = cmd!(client, "print-secret").out_json().await?["secret"]
@@ -274,7 +276,7 @@ async fn test_recovery_after_activity(fed: &Federation) -> Result<()> {
         let balance = client.balance().await?;
         let spend_amount = balance / 3;
 
-        let notes = cmd!(client, "spend", spend_amount)
+        let notes = cmd!(client, "module", "mint", "spend", spend_amount)
             .out_json()
             .await?
             .get("notes")
@@ -283,7 +285,9 @@ async fn test_recovery_after_activity(fed: &Federation) -> Result<()> {
             .unwrap()
             .to_owned();
 
-        cmd!(client, "reissue", notes).out_json().await?;
+        cmd!(client, "module", "mint", "reissue", notes)
+            .out_json()
+            .await?;
         info!(target: LOG_DEVIMINT, i, spend_amount, "Spent and reissued to self");
     }
 
@@ -314,7 +318,7 @@ async fn test_recovery_with_post_backup_activity(fed: &Federation) -> Result<()>
 
     let balance = client.balance().await?;
     let spend_amount = balance / 2;
-    let notes = cmd!(client, "spend", spend_amount)
+    let notes = cmd!(client, "module", "mint", "spend", spend_amount)
         .out_json()
         .await?
         .get("notes")
@@ -322,7 +326,9 @@ async fn test_recovery_with_post_backup_activity(fed: &Federation) -> Result<()>
         .as_str()
         .unwrap()
         .to_owned();
-    cmd!(client, "reissue", notes).out_json().await?;
+    cmd!(client, "module", "mint", "reissue", notes)
+        .out_json()
+        .await?;
 
     let pre_balance = client.balance().await?;
     info!(target: LOG_DEVIMINT, pre_balance, "Balance after post-backup activity");

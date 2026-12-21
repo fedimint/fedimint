@@ -50,14 +50,14 @@ $ fedimint-cli info
 }
 ```
 
-The `spend` subcommand allows sending notes to another client. This will select the smallest possible set of the client's notes that represents a given amount.
-The notes are base64 encoded into a note and printed as the `note` field.
+The `module mint spend` subcommand allows sending notes to another client. This will select the smallest possible set of the client's notes that represents a given amount.
+The notes are base64 encoded and printed as the `notes` field.
 
 ```shell
-$ fedimint-cli spend 100000
+$ fedimint-cli module mint spend 100000
 
 {
-  "note": "BgAAAAAAAAAgAAAAAAAAAAEAAAAAAAAAwdt..."
+  "notes": "BgAAAAAAAAAgAAAAAAAAAAEAAAAAAAAAwdt..."
 }
 ```
 
@@ -80,7 +80,7 @@ $ fedimint-cli validate BgAAAAAAAAAgAAAAAAAAAAEAAAAAAAAAwdt...
 A receiving client can now reissue these notes to claim them and avoid double spends:
 
 ```shell
-$ fedimint-cli reissue BgAAAAAAAAAgAAAAAAAAAAEAAAAAAAAAwdt...
+$ fedimint-cli module mint reissue BgAAAAAAAAAgAAAAAAAAAAEAAAAAAAAAwdt...
 
 {
   "id": {
@@ -120,7 +120,7 @@ $ lncli addinvoice --amt_msat 100000
 Pay the invoice by copying the `payment_request` field:
 
 ```shell
-$ fedimint-cli ln-pay "lnbcrt1u1p3vdl3ds..."
+$ fedimint-cli module ln pay "lnbcrt1u1p3vdl3ds..."
 ```
 
 Confirm the invoice was paid, copy the `r_hash` field from the `lncli addinvoice` command above:
@@ -137,7 +137,7 @@ $ lncli lookupinvoice 1072fe19b3a53b3d778f6d5b0b...
 
 To receive a lightning payment inside use `fedimint-cli` to create an invoice:
 ```shell
-$ fedimint-cli ln-invoice --amount 1000
+$ fedimint-cli module ln invoice 1000
 
 {
   "invoice": "lnbcrt10n1pjq2zwxdqjv...",
@@ -154,7 +154,7 @@ $ lncli payinvoice --force lnbcrt10n1pjq2zwxdqjv...
 Have mint client check that payment succeeded and display new balances:
 
 ```shell
-$ fedimint-cli await-invoice "5b37007b6a1fcb74e71631dcdb9d96504...."
+$ fedimint-cli module ln await-invoice "5b37007b6a1fcb74e71631dcdb9d96504...."
 $ fedimint-cli info
 ```
 

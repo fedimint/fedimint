@@ -305,6 +305,8 @@ async fn transfer(
     let (deposit_address, operation_id) = receive_client.get_deposit_addr().await?;
     let withdraw_res = cmd!(
         send_client,
+        "module",
+        "wallet",
         "withdraw",
         "--address",
         &deposit_address,
