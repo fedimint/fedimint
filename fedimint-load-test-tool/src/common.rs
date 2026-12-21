@@ -43,9 +43,15 @@ pub async fn get_invite_code_cli(peer: PeerId) -> anyhow::Result<InviteCode> {
 }
 
 pub async fn get_notes_cli(amount: &Amount) -> anyhow::Result<OOBNotes> {
-    cmd!(FedimintCli, "spend", amount.msats.to_string())
-        .out_json()
-        .await?["notes"]
+    cmd!(
+        FedimintCli,
+        "module",
+        "mint",
+        "spend",
+        amount.msats.to_string()
+    )
+    .out_json()
+    .await?["notes"]
         .as_str()
         .map(OOBNotes::from_str)
         .transpose()?
