@@ -6,13 +6,13 @@ use fedimint_core::config::FederationId;
 use fedimint_core::fedimint_build_code_version_env;
 use fedimint_core::time::now;
 use fedimint_core::util::SafeUrl;
-use fedimint_eventlog::{EventKind, EventLogId};
+use fedimint_eventlog::EventLogId;
 use fedimint_gateway_client::{
     connect_federation, get_balances, get_info, get_invite_codes, get_mnemonic, leave_federation,
     payment_log, payment_summary, stop,
 };
 use fedimint_gateway_common::{
-    ConnectFedPayload, LeaveFedPayload, PaymentLogPayload, PaymentSummaryPayload,
+    ConnectFedPayload, EventFilter, LeaveFedPayload, PaymentLogPayload, PaymentSummaryPayload,
 };
 use fedimint_ln_common::client::GatewayApi;
 
@@ -69,7 +69,7 @@ pub enum GeneralCommands {
         federation_id: FederationId,
 
         #[clap(long)]
-        event_kinds: Vec<EventKind>,
+        event_kinds: Vec<EventFilter>,
     },
     /// Create a bcrypt hash of a password, for use in gateway deployment
     CreatePasswordHash {

@@ -3158,8 +3158,8 @@ async fn gateway_read_payment_log() -> anyhow::Result<()> {
                     pagination_size: 20,
                     federation_id: fed2.id(),
                     event_kinds: vec![
-                        IncomingPaymentSucceeded::KIND,
-                        CompleteLightningPaymentSucceeded::KIND,
+                        IncomingPaymentSucceeded::KIND.into(),
+                        CompleteLightningPaymentSucceeded::KIND.into(),
                     ],
                 })
                 .await?;
