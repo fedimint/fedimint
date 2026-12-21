@@ -4945,6 +4945,7 @@ dependencies = [
  "fedimint-core",
  "maud",
  "serde",
+ "serde_json",
  "subtle",
  "tokio",
 ]
