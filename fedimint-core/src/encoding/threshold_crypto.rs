@@ -26,6 +26,11 @@ impl Decodable for threshold_crypto::PublicKeySet {
         modules: &ModuleDecoderRegistry,
     ) -> Result<Self, DecodeError> {
         let num_coeff = u64::consensus_decode_partial(r, modules)?;
+        if num_coeff == 0 {
+            return Err(DecodeError::from_str(
+                "PublicKeySet must have at least one coefficient",
+            ));
+        }
         (0..num_coeff)
             .map(|_| {
                 let bytes: [u8; 48] = Decodable::consensus_decode_partial(r, modules)?;
