@@ -1915,11 +1915,12 @@ impl Client {
         task_group: &TaskGroup,
         client_span: &Span,
     ) -> Result<ApiVersionSet, ApiVersionDiscoveryError> {
-        if let Some(v) = db
-            .begin_transaction_nc()
-            .await
-            .get_value(&CachedApiVersionSetKey)
-            .await
+        if let Some(cached) = Self::load_cached_api_version_set(
+            db,
+            &Self::supported_api_versions_summary_static(config, module_init),
+            NumPeers::from(config.global.api_endpoints.len()),
+        )
+        .await
         {
             client_span.in_scope(|| {
                 debug!(
@@ -1960,7 +1961,7 @@ impl Client {
                 },
             );
 
-            return Ok(v.0);
+            return Ok(cached);
         }
 
         info!(
@@ -1977,6 +1978,81 @@ impl Client {
             true,
         )
         .await
+    }
+
+    /// The cached common api versions, with any module the client supports
+    /// but the cache lacks added from the stored peer summaries. The repair
+    /// stays in memory and the background refresh rewrites the cache, since
+    /// a write here could put an older set over a refresh that just
+    /// committed.
+    async fn load_cached_api_version_set(
+        db: &Database,
+        client_versions: &SupportedApiVersionsSummary,
+        num_peers: NumPeers,
+    ) -> Option<ApiVersionSet> {
+        let cached = db
+            .begin_transaction_nc()
+            .await
+            .get_value(&CachedApiVersionSetKey)
+            .await?
+            .0;
+        if Self::api_version_set_lacks_modules(client_versions, &cached)
+            && let Some(healed) = Self::heal_cached_api_version_set(
+                client_versions,
+                &cached,
+                &Self::load_peers_last_api_versions(db, num_peers).await,
+            )
+        {
+            info!(
+                target: LOG_CLIENT,
+                "Cached common api versions lacked supported modules, adding them from stored peer versions"
+            );
+            return Some(healed);
+        }
+        Some(cached)
+    }
+
+    fn api_version_set_lacks_modules(
+        client_versions: &SupportedApiVersionsSummary,
+        cached: &ApiVersionSet,
+    ) -> bool {
+        client_versions
+            .modules
+            .keys()
+            .any(|instance_id| !cached.modules.contains_key(instance_id))
+    }
+
+    /// Recompute `cached` from the stored peer summaries if it lacks a module
+    /// the client supports.
+    fn heal_cached_api_version_set(
+        client_versions: &SupportedApiVersionsSummary,
+        cached: &ApiVersionSet,
+        peer_versions: &BTreeMap<PeerId, SupportedApiVersionsSummary>,
+    ) -> Option<ApiVersionSet> {
+        if !Self::api_version_set_lacks_modules(client_versions, cached) {
+            return None;
+        }
+
+        match fedimint_client_module::api_version_discovery::discover_common_api_versions_set(
+            client_versions,
+            peer_versions,
+        ) {
+            Ok(recomputed) => {
+                let mut healed = cached.clone();
+                for (instance_id, version) in recomputed.modules {
+                    healed.modules.entry(instance_id).or_insert(version);
+                }
+                (healed.modules.len() > cached.modules.len()).then_some(healed)
+            }
+            Err(err) => {
+                warn!(
+                    target: LOG_CLIENT,
+                    err = %err.fmt_compact(),
+                    "Could not recompute the cached common api versions"
+                );
+                None
+            }
+        }
     }
 
     async fn refresh_common_api_version_static(
