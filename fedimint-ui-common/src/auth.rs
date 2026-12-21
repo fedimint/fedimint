@@ -171,14 +171,15 @@ impl IntoResponse for AuthRejection {
                                         background: #fef2f2;
                                         font-size: 0.9rem;
                                     }
-                                    a { color: #b91c1c; font-weight: 600; }
                                 "#))
                             }
                         }
+                        // The frames that show sensitive data are sandboxed and
+                        // may not navigate the page they are in, so a link to the
+                        // login page could not work. Reloading the page is a
+                        // normal page load, which redirects to the login page.
                         body {
-                            "Your session has expired. "
-                            a href=(session_expired_login) target="_top" { "Sign in again" }
-                            "."
+                            "Your session has expired. Reload the page to sign in again."
                         }
                     }
                 };

@@ -85,16 +85,15 @@ async fn user_auth_adapts_rejection_for_browser_htmx_json_and_iframe() {
             .and_then(|v| v.to_str().ok()),
         Some("application/json")
     );
-    let body = String::from_utf8(
-        to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(body.contains("Session expired"));
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+            .expect("valid JSON");
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["error"], "Session expired. Please sign in again.");
+    assert_eq!(body["redirect"], "/login?session_expired=1");
 
-    // 4. Sandboxed iframe request -> 401 compact HTML with target="_top"
+    // 4. Iframe request -> 401 compact HTML. The frame is sandboxed, so it tells
+    //    the user what to do instead of linking to the login page.
     let (mut parts, ()) = Request::builder()
         .uri("/ui/mnemonic/iframe")
         .header("sec-fetch-dest", "iframe")
@@ -114,5 +113,6 @@ async fn user_auth_adapts_rejection_for_browser_htmx_json_and_iframe() {
             .to_vec(),
     )
     .unwrap();
-    assert!(body.contains("target=\"_top\""));
+    assert!(body.contains("Reload the page to sign in again."));
+    assert!(!body.contains("<a "));
 }
