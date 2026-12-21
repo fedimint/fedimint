@@ -176,6 +176,26 @@ pub struct GatewayOpts {
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     invoice_rate_limit_per_second: u32,
+
+    /// Maximum burst of login attempts from a single IP accepted before rate
+    /// limiting kicks in
+    #[arg(
+        long = "login-rate-limit-burst",
+        env = envs::FM_GATEWAY_LOGIN_RATE_LIMIT_BURST_ENV,
+        default_value_t = super::DEFAULT_LOGIN_RATE_LIMIT_BURST,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    login_rate_limit_burst: u32,
+
+    /// Sustained number of login attempts per minute from a single IP
+    /// accepted before rate limiting kicks in
+    #[arg(
+        long = "login-rate-limit-per-minute",
+        env = envs::FM_GATEWAY_LOGIN_RATE_LIMIT_PER_MINUTE_ENV,
+        default_value_t = super::DEFAULT_LOGIN_RATE_LIMIT_PER_MINUTE,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    login_rate_limit_per_minute: u32,
 }
 
 impl GatewayOpts {
@@ -287,6 +307,8 @@ impl GatewayOpts {
             metrics_listen,
             invoice_rate_limit_burst: self.invoice_rate_limit_burst,
             invoice_rate_limit_per_second: self.invoice_rate_limit_per_second,
+            login_rate_limit_burst: self.login_rate_limit_burst,
+            login_rate_limit_per_minute: self.login_rate_limit_per_minute,
         })
     }
 }
@@ -317,4 +339,6 @@ pub struct GatewayParameters {
     pub metrics_listen: SocketAddr,
     pub invoice_rate_limit_burst: u32,
     pub invoice_rate_limit_per_second: u32,
+    pub login_rate_limit_burst: u32,
+    pub login_rate_limit_per_minute: u32,
 }
