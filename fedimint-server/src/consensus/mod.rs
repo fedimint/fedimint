@@ -469,8 +469,6 @@ pub async fn run(
         peer_availability::persist_peer_availability(db.clone(), availability.clone()),
     );
 
-    // FIXME: (@leonardo) How should this be handled ?
-    // Using the `Connector::default()` for now!
     let stop = ConsensusEngine {
         db,
         federation_api: DynGlobalApi::new(

@@ -14,12 +14,13 @@ use fedimint_core::session_outcome::SignedSessionOutcome;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_logging::LOG_CONSENSUS;
 use parity_scale_codec::{Decode, Encode, IoReader};
-use tracing::{error, trace};
+use tracing::{debug, error, trace};
 
 use super::super::db::SignedSessionOutcomeKey;
 use super::super::peer_availability::PeerActivity;
 use super::data_provider::UnitData;
 use super::keychain::Keychain;
+use crate::net::p2p_connection::MAX_P2P_MESSAGE_SIZE;
 
 #[cfg(test)]
 mod tests;
@@ -148,10 +149,22 @@ impl aleph_bft::Network<NetworkData> for Network {
                         .get_value(&SignedSessionOutcomeKey(their_session))
                         .await
                     {
-                        self.connections.send(
-                            Recipient::Peer(peer_id),
-                            P2PMessage::SignedSessionOutcome(SerdeModuleEncoding::from(&outcome)),
-                        );
+                        let message =
+                            P2PMessage::SignedSessionOutcome(SerdeModuleEncoding::from(&outcome));
+
+                        // A message above the P2P cap would fail to send and tear
+                        // down the connection to the lagging peer, which recovers
+                        // such an outcome through the federation API instead.
+                        if message.consensus_encode_to_vec().len() > MAX_P2P_MESSAGE_SIZE {
+                            debug!(
+                                target: LOG_CONSENSUS,
+                                %peer_id,
+                                session_index = their_session,
+                                "Signed session outcome exceeds the P2P message size, leaving it to API recovery"
+                            );
+                        } else {
+                            self.connections.send(Recipient::Peer(peer_id), message);
+                        }
                     }
                 }
                 P2PMessage::SignedSessionOutcome(encoded_outcome) => {
