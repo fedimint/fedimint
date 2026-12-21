@@ -64,12 +64,6 @@ impl JsonWithKind {
     /// However empty module structs, like `struct FooConfigLocal;` (unit
     /// struct), will fail to deserialize with this value, as they expect
     /// `Value::Null`.
-    ///
-    /// We can turn manually empty object into null, and that's what
-    /// we do in this function. This fixes the deserialization into
-    /// unit type, but in turn breaks deserialization into `struct Foo{}`,
-    /// which is arguably much less common, but valid.
-    ///
     /// TODO: In the future, we should have a typed and erased versions of
     /// module construction traits, and then we can try with and
     /// without the workaround to have both cases working.
@@ -820,9 +814,12 @@ impl Debug for DkgMessageG1 {
 
 #[derive(PartialEq, Eq, Clone, Encodable, Decodable)]
 pub enum DkgMessageG2 {
+    /// Hash of the `Commitment` payload that will follow
     Hash(sha256::Hash),
-    Commitment(Vec<G2Projective>),
-    Share(Scalar),
+    /// One polynomial commitment per key
+    Commitment(Vec<Vec<G2Projective>>),
+    /// One share per key for the receiving peer
+    Share(Vec<Scalar>),
 }
 
 impl Debug for DkgMessageG2 {
