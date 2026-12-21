@@ -1,0 +1,20 @@
+id: no-unwrap-db-commit
+valid:
+  - dbtx.commit_tx_result().await?;
+  - let res = dbtx.commit_tx_result().await;
+  - |
+      db.autocommit(|dbtx, _| Box::pin(async move { Ok(()) }), None).await
+  - |
+      #[test]
+      fn exercise() { dbtx.commit_tx().await; }
+  - |
+      #[cfg(test)]
+      mod tests { async fn exercise() { dbtx.commit_tx_result().await.unwrap(); } }
+invalid:
+  - dbtx.commit_tx().await;
+  - dbtx.commit_tx_result().await.unwrap();
+  - dbtx.commit_tx_result().await.expect("cannot fail");
+  - |
+      dbtx.commit_tx_result()
+          .await
+          .expect("only place we write this key");

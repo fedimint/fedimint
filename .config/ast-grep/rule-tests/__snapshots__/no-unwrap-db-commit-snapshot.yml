@@ -1,0 +1,29 @@
+id: no-unwrap-db-commit
+snapshots:
+  dbtx.commit_tx().await;:
+    labels:
+    - source: dbtx.commit_tx().await
+      style: primary
+      start: 0
+      end: 22
+  "dbtx.commit_tx_result()\n    .await\n    .expect(\"only place we write this key\");\n":
+    labels:
+    - source: |-
+        dbtx.commit_tx_result()
+            .await
+            .expect("only place we write this key")
+      style: primary
+      start: 0
+      end: 78
+  dbtx.commit_tx_result().await.expect("cannot fail");:
+    labels:
+    - source: dbtx.commit_tx_result().await.expect("cannot fail")
+      style: primary
+      start: 0
+      end: 51
+  dbtx.commit_tx_result().await.unwrap();:
+    labels:
+    - source: dbtx.commit_tx_result().await.unwrap()
+      style: primary
+      start: 0
+      end: 38

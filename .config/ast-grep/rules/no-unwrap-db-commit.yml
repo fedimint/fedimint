@@ -1,0 +1,71 @@
+id: no-unwrap-db-commit
+language: rust
+severity: error
+message: >-
+  A database commit can fail (write conflict, SnapshotTooOld, ...), so it must not
+  panic. Use `autocommit` if consistency matters, or handle the `commit_tx_result()`
+  error (e.g. drop the transaction) if the operation is retried anyway.
+rule:
+  all:
+    - any:
+        # `commit_tx()` panics internally on a failed commit.
+        - pattern: $DBTX.commit_tx().await
+        - pattern: $DBTX.commit_tx_result().await.unwrap()
+        - pattern: $DBTX.commit_tx_result().await.expect($MSG)
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: function_item
+              follows:
+                kind: attribute_item
+                regex: '(test|cfg\([^)]*test)'
+                stopBy: neighbor
+            - kind: mod_item
+              follows:
+                kind: attribute_item
+                regex: 'cfg\([^)]*test'
+                stopBy: neighbor
+ignores:
+  # A failed commit in test code just fails the test.
+  - '**/tests/**'
+  - '**/tests.rs'
+  - '**/*_tests/**'
+  - '**/*_tests.rs'
+  - '**/test_utils.rs'
+  - '**/fedimint_migration_tests/**'
+  - '**/fedimint-testing-core/**'
+  - '**/fedimint-testing/**'
+  # Defines and forwards the commit API itself, including the panicking `commit_tx`.
+  - '**/fedimint-core/src/db/mod.rs'
+  # TODO: existing call sites that still unwrap a commit. Fix each file and remove it from this list.
+  - '**/fedimint-cli/src/db.rs'
+  - '**/fedimint-client-module/src/api.rs'
+  - '**/fedimint-client-module/src/module/init/recovery.rs'
+  - '**/fedimint-client-rpc/src/lib.rs'
+  - '**/fedimint-client/src/backup.rs'
+  - '**/fedimint-client/src/client.rs'
+  - '**/fedimint-client/src/client/builder.rs'
+  - '**/fedimint-client/src/client/global_ctx.rs'
+  - '**/fedimint-client/src/meta.rs'
+  - '**/fedimint-dbtool/src/lib.rs'
+  - '**/fedimint-eventlog/src/lib.rs'
+  - '**/fedimint-load-test-tool/src/common.rs'
+  - '**/fedimint-recurringd/src/lib.rs'
+  - '**/fedimint-server/src/consensus/aleph_bft/backup.rs'
+  - '**/fedimint-server/src/consensus/api.rs'
+  - '**/fedimint-server/src/consensus/engine.rs'
+  - '**/fedimint-server/src/consensus/peer_availability.rs'
+  - '**/fedimint-server/src/net/api/announcement.rs'
+  - '**/fedimint-server/src/net/api/guardian_metadata.rs'
+  - '**/gateway/fedimint-gateway-server/src/lib.rs'
+  - '**/modules/fedimint-dummy-client/src/lib.rs'
+  - '**/modules/fedimint-gwv2-client/src/lib.rs'
+  - '**/modules/fedimint-ln-client/src/lib.rs'
+  - '**/modules/fedimint-ln-client/src/recurring/mod.rs'
+  - '**/modules/fedimint-lnv2-client/src/lib.rs'
+  - '**/modules/fedimint-lnv2-server/src/lib.rs'
+  - '**/modules/fedimint-mint-client/src/lib.rs'
+  - '**/modules/fedimint-mintv2-client/src/lib.rs'
+  - '**/modules/fedimint-wallet-client/src/lib.rs'
+  - '**/modules/fedimint-walletv2-client/src/lib.rs'
