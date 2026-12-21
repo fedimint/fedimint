@@ -686,6 +686,10 @@ async fn verify_onchain_send_is_listed(gw: &Gatewayd, bitcoind: &Bitcoind) -> an
     let rows = rows_for_txid(txid, window_start, before_send - Duration::from_secs(2)).await?;
     anyhow::ensure!(rows.is_empty(), "Send listed before it happened: {rows:?}");
 
+    // LDK broadcasts in the background, so being listed doesn't mean the
+    // transaction reached bitcoind. Mining before that would leave it
+    // unconfirmed.
+    bitcoind.poll_get_transaction(txid).await?;
     bitcoind.mine_blocks(1).await?;
     // Blocks mined in quick succession on regtest get times ahead of the clock
     let window_end = now() + Duration::from_mins(10);

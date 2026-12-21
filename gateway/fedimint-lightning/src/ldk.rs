@@ -1242,9 +1242,11 @@ impl ILnRpcClient for GatewayLdkClient {
     ) -> Result<ListTransactionsResponse, LightningRpcError> {
         // A single read of LDK's payments decides which remembered sends LDK
         // lists by now. Looking them up separately would list a send twice if a
-        // wallet sync recorded it in between.
-        let payments = self.node.list_payments();
+        // wallet sync recorded it in between. The lock is taken before the read:
+        // a concurrent request that reads after a sync could otherwise drop a
+        // send that this request's earlier read does not list yet.
         let mut unlisted_sends = self.unlisted_onchain_sends.write().await;
+        let payments = self.node.list_payments();
         drop_listed_sends(
             &mut unlisted_sends,
             payments.iter().filter_map(|details| match details.kind {

@@ -2304,17 +2304,12 @@ impl ILnRpcClient for GatewayLndClient {
                 ..Default::default()
             })
             .await
-            .map_err(|err| LightningRpcError::FailedToListTransactions {
-                failure_reason: err.to_string(),
-            })?
-            .into_inner()
-            .transactions;
-        payments.extend(
-            onchain_transactions
-                .iter()
-                .filter_map(onchain_payment_details)
-                .filter(|payment| (start_secs..end_secs).contains(&payment.timestamp_secs)),
-        );
+            .map(|response| response.into_inner().transactions);
+        payments.extend(onchain_payments_or_none(
+            onchain_transactions,
+            start_secs,
+            end_secs,
+        ));
         payments.sort_by_key(|p| p.timestamp_secs);
 
         Ok(ListTransactionsResponse {
@@ -2414,6 +2409,34 @@ impl Display for PrettyPaymentHash<'_> {
 #[derive(Debug, thiserror::Error)]
 #[error("Will not process feature bit vectors larger than 1000 byte")]
 struct FeatureVectorTooLargeError;
+
+/// Returns the on-chain payments within `start_secs..end_secs`, or none if LND
+/// could not list its on-chain transactions.
+///
+/// LND can only select them by block height, so all of them are read, and a
+/// large enough wallet exceeds the size limit of the reply. The on-chain rows
+/// are then left out, but the Lightning payments are still listed.
+fn onchain_payments_or_none(
+    transactions: Result<Vec<Transaction>, tonic_lnd::tonic::Status>,
+    start_secs: u64,
+    end_secs: u64,
+) -> Vec<PaymentDetails> {
+    match transactions {
+        Ok(transactions) => transactions
+            .iter()
+            .filter_map(onchain_payment_details)
+            .filter(|payment| (start_secs..end_secs).contains(&payment.timestamp_secs))
+            .collect(),
+        Err(err) => {
+            warn!(
+                target: LOG_LIGHTNING,
+                err = %err.fmt_compact(),
+                "Failed to list on-chain transactions, omitting them from the transaction list"
+            );
+            Vec::new()
+        }
+    }
+}
 
 /// Converts a transaction of LND's on-chain wallet. Returns `None` if LND
 /// returned an unparsable transaction id.
