@@ -125,7 +125,19 @@ pub(crate) async fn handle_cli_command(
                 .await_final_receive_operation_state(operation_id)
                 .await?;
 
-            Ok(json(state))
+            match mint.receive(ecash.clone(), Value::Null).await {
+                Ok(operation_id) => {
+                    let state = mint
+                        .await_final_receive_operation_state(operation_id)
+                        .await?;
+
+                    Ok(json(state))
+                }
+                Err(ReceiveECashError::WrongModuleInstance { actual, expected }) => {
+                    Err(CliCommandError::WrongModuleInstance { actual, expected })
+                }
+                Err(e) => Err(CliCommandError::Receive(e)),
+            }
         }
         Opts::Dev {
             command: DevOpts::Decode { ecash },
@@ -196,6 +208,18 @@ pub(crate) enum CliCommandError {
     /// The e-cash could not be received.
     #[error(transparent)]
     Receive(#[from] ReceiveECashError),
+
+    /// The e-cash was issued by a different module instance.
+    /// The error includes the correct module instance id to use.
+    #[error(
+        "The ECash was issued by module instance {actual}, but this is module instance {expected}. Please try: fedimint-cli -m mintv2:{actual} receive <ecash>"
+    )]
+    WrongModuleInstance {
+        /// The module instance that issued the e-cash.
+        actual: ModuleInstanceId,
+        /// The module instance that received the e-cash (incorrect).
+        expected: ModuleInstanceId,
+    },
 
     /// The receive operation could not be looked up.
     #[error(transparent)]
