@@ -2304,7 +2304,9 @@ pub async fn guardian_backup_test(dev_fed: DevFed, process_mgr: &ProcessManager)
 
     log_binary_versions().await?;
 
-    let DevFed { mut fed, .. } = dev_fed;
+    let DevFed {
+        mut fed, bitcoind, ..
+    } = dev_fed;
 
     fed.await_all_peers()
         .await
@@ -2394,6 +2396,15 @@ pub async fn guardian_backup_test(dev_fed: DevFed, process_mgr: &ProcessManager)
         .expect("could not restart fedimintd");
 
     poll("Peer catches up again", || async {
+        // The restored peer only learns the block count from completed sessions,
+        // and an idle federation takes much longer to complete one than this
+        // poll waits. Every block is a block count vote, which keeps the
+        // federation busy and completes the session at full pace.
+        bitcoind
+            .mine_blocks_no_wait(1)
+            .await
+            .map_err(ControlFlow::Continue)?;
+
         let block_counts = all_peer_block_count(&client, fed.member_ids())
             .await
             .map_err(ControlFlow::Continue)?;
