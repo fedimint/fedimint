@@ -2,7 +2,7 @@
     client: &amp;<a class="struct" href="../fedimint_ln_common/client/struct.GatewayApi.html" title="struct fedimint_ln_common::client::GatewayApi">GatewayApi</a>,
     base_url: &amp;<a class="struct" href="../fedimint_core/util/struct.SafeUrl.html" title="struct fedimint_core::util::SafeUrl">SafeUrl</a>,
     federation_id: <a class="struct" href="../fedimint_core/config/struct.FederationId.html" title="struct fedimint_core::config::FederationId">FederationId</a>,
-) -&gt; <a class="type" href="../fedimint_connectors/type.ServerResult.html" title="type fedimint_connectors::ServerResult">ServerResult</a>&lt;<a class="struct" href="../fedimint_gateway_common/federation_status/struct.FederationStatusResponse.html" title="struct fedimint_gateway_common::federation_status::FederationStatusResponse">FederationStatusResponse</a>&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Queries one federation’s public, sanitized gateway capability and
+) -&gt; <a class="type" href="../fedimint_connectors/type.ServerResult.html" title="type fedimint_connectors::ServerResult">ServerResult</a>&lt;FederationStatusResponse&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Queries one federation’s public, sanitized gateway capability and
 registration status.</p>
 <p>Gateway UI, CLI, and server use one release, so the request does not
 negotiate endpoint versions. Transport failures, malformed responses, and

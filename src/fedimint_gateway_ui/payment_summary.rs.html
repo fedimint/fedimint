@@ -7,8 +7,8 @@
 <a href=#7 id=7 data-nosnippet>7</a><span class="kw">use </span>fedimint_core::time::now;
 <a href=#8 id=8 data-nosnippet>8</a><span class="kw">use </span>fedimint_eventlog::{Event, EventKind, EventLogId};
 <a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span>fedimint_gateway_common::{
-<a href=#10 id=10 data-nosnippet>10</a>    FederationInfo, PaymentLogPayload, PaymentLogResponse, PaymentStats, PaymentSummaryPayload,
-<a href=#11 id=11 data-nosnippet>11</a>    PaymentSummaryResponse,
+<a href=#10 id=10 data-nosnippet>10</a>    EventFilter, FederationInfo, PaymentLogPayload, PaymentLogResponse, PaymentStats,
+<a href=#11 id=11 data-nosnippet>11</a>    PaymentSummaryPayload, PaymentSummaryResponse,
 <a href=#12 id=12 data-nosnippet>12</a>};
 <a href=#13 id=13 data-nosnippet>13</a><span class="kw">use </span>fedimint_gwv2_client::events::{
 <a href=#14 id=14 data-nosnippet>14</a>    CompleteLightningPaymentSucceeded, IncomingPaymentFailed, IncomingPaymentStarted,
@@ -402,7 +402,7 @@
 <a href=#402 id=402 data-nosnippet>402</a>            end_position: params.end_position,
 <a href=#403 id=403 data-nosnippet>403</a>            pagination_size,
 <a href=#404 id=404 data-nosnippet>404</a>            federation_id,
-<a href=#405 id=405 data-nosnippet>405</a>            event_kinds: event_kinds.clone(),
+<a href=#405 id=405 data-nosnippet>405</a>            event_kinds: event_kinds.iter().cloned().map(EventFilter::from).collect(),
 <a href=#406 id=406 data-nosnippet>406</a>        })
 <a href=#407 id=407 data-nosnippet>407</a>        .<span class="kw">await</span>;
 <a href=#408 id=408 data-nosnippet>408</a>

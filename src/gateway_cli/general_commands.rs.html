@@ -6,13 +6,13 @@
 <a href=#6 id=6 data-nosnippet>6</a><span class="kw">use </span>fedimint_core::fedimint_build_code_version_env;
 <a href=#7 id=7 data-nosnippet>7</a><span class="kw">use </span>fedimint_core::time::now;
 <a href=#8 id=8 data-nosnippet>8</a><span class="kw">use </span>fedimint_core::util::SafeUrl;
-<a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span>fedimint_eventlog::{EventKind, EventLogId};
+<a href=#9 id=9 data-nosnippet>9</a><span class="kw">use </span>fedimint_eventlog::EventLogId;
 <a href=#10 id=10 data-nosnippet>10</a><span class="kw">use </span>fedimint_gateway_client::{
 <a href=#11 id=11 data-nosnippet>11</a>    connect_federation, get_balances, get_info, get_invite_codes, get_mnemonic, leave_federation,
 <a href=#12 id=12 data-nosnippet>12</a>    payment_log, payment_summary, stop,
 <a href=#13 id=13 data-nosnippet>13</a>};
 <a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span>fedimint_gateway_common::{
-<a href=#15 id=15 data-nosnippet>15</a>    ConnectFedPayload, LeaveFedPayload, PaymentLogPayload, PaymentSummaryPayload,
+<a href=#15 id=15 data-nosnippet>15</a>    ConnectFedPayload, EventFilter, LeaveFedPayload, PaymentLogPayload, PaymentSummaryPayload,
 <a href=#16 id=16 data-nosnippet>16</a>};
 <a href=#17 id=17 data-nosnippet>17</a><span class="kw">use </span>fedimint_ln_common::client::GatewayApi;
 <a href=#18 id=18 data-nosnippet>18</a>
@@ -69,7 +69,7 @@
 <a href=#69 id=69 data-nosnippet>69</a>        </span>federation_id: FederationId,
 <a href=#70 id=70 data-nosnippet>70</a>
 <a href=#71 id=71 data-nosnippet>71</a>        <span class="attr">#[clap(long)]
-<a href=#72 id=72 data-nosnippet>72</a>        </span>event_kinds: Vec&lt;EventKind&gt;,
+<a href=#72 id=72 data-nosnippet>72</a>        </span>event_kinds: Vec&lt;EventFilter&gt;,
 <a href=#73 id=73 data-nosnippet>73</a>    },
 <a href=#74 id=74 data-nosnippet>74</a>    <span class="doccomment">/// Create a bcrypt hash of a password, for use in gateway deployment
 <a href=#75 id=75 data-nosnippet>75</a>    </span>CreatePasswordHash {
