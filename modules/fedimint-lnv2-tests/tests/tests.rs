@@ -9,6 +9,7 @@ use anyhow::Context as _;
 use assert_matches::assert_matches;
 use async_stream::stream;
 use bitcoin::hashes::{Hash as _, sha256};
+use fedimint_api_client::api::FederationApiExt;
 use fedimint_client::ClientHandleArc;
 use fedimint_client::error::GlobalRpcError;
 use fedimint_client::transaction::{
@@ -680,6 +681,32 @@ async fn receive_refuses_a_gateway_with_receives_turned_off() -> anyhow::Result<
         Some(ReceiveWithTermsError::Receive(
             ReceiveError::ReceiveDisabled
         ))
+    );
+
+    // The mock gateway is only passed explicitly above. Register it so the
+    // selection methods have a gateway to choose from.
+    for peer in fed.online_peer_ids() {
+        let _: bool = fed
+            .new_admin_api(peer)
+            .await?
+            .with_module(lightning.id)
+            .request_admin(
+                "add_gateway",
+                fedimint_core::module::ApiRequestErased::new(mock::gateway()),
+                fedimint_core::module::ApiAuth::new("pass".to_string()),
+            )
+            .await?;
+    }
+
+    // `select_gateway` only checks that the gateway is online, so it can hand
+    // back a gateway that will refuse the invoice. `select_receive_gateway`
+    // skips that gateway and reports that none of the registered gateways
+    // currently accept receives.
+    let (selected, _) = lightning.select_gateway(None).await?;
+    assert_eq!(selected, mock::gateway());
+    assert_eq!(
+        lightning.select_receive_gateway().await.err(),
+        Some(SelectGatewayError::NoGatewayAcceptsReceives)
     );
 
     // Sending is unaffected by the receive policy.
