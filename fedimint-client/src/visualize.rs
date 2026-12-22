@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use fedimint_client_module::oplog::OperationLogEntry;
 use fedimint_client_module::sm::{ActiveStateMeta, DynState, IState, InactiveStateMeta};
@@ -17,6 +17,7 @@ use fedimint_client_module::transaction::{
 };
 use fedimint_core::TransactionId;
 use fedimint_core::core::{ModuleInstanceId, OperationId};
+use fedimint_core::time::UnixTimestamp;
 use time::OffsetDateTime;
 
 use crate::Client;
@@ -25,7 +26,7 @@ use crate::error::OperationNotFoundError;
 /// Visualization data for a single operation and its state machines.
 pub struct OperationVisData {
     pub operation_id: OperationId,
-    pub creation_time: Option<SystemTime>,
+    pub creation_time: Option<UnixTimestamp>,
     pub operation_type: String,
     pub has_outcome: bool,
     pub states: Vec<StateVisData>,
@@ -36,8 +37,8 @@ pub struct StateVisData {
     pub is_active: bool,
     pub module_id: ModuleInstanceId,
     pub module_kind: String,
-    pub created_at: SystemTime,
-    pub exited_at: Option<SystemTime>,
+    pub created_at: UnixTimestamp,
+    pub exited_at: Option<UnixTimestamp>,
     pub visualization: String,
 }
 
@@ -52,7 +53,7 @@ pub struct OperationTransactionsVisData {
 pub struct TransactionVisData {
     pub txid: TransactionId,
     pub status: TransactionVisStatus,
-    pub created_at: Option<SystemTime>,
+    pub created_at: Option<UnixTimestamp>,
     pub inputs: Vec<TxIoVisData>,
     pub outputs: Vec<TxIoVisData>,
 }
@@ -79,8 +80,8 @@ pub fn module_kind_name(kinds: &BTreeMap<ModuleInstanceId, String>, id: ModuleIn
 
 // ─── Formatting helpers ─────────────────────────────────────────────────────
 
-/// Format a `SystemTime` as ISO8601 with second precision.
-pub fn systime_to_iso8601_secs(t: &SystemTime) -> String {
+/// Format a `UnixTimestamp` as ISO8601 with second precision.
+pub fn systime_to_iso8601_secs(t: &UnixTimestamp) -> String {
     use time::format_description::well_known::iso8601::{
         Config, FormattedComponents, TimePrecision,
     };
@@ -94,20 +95,22 @@ pub fn systime_to_iso8601_secs(t: &SystemTime) -> String {
             .encode();
 
     OffsetDateTime::from_unix_timestamp_nanos(
-        t.duration_since(UNIX_EPOCH)
-            .expect("before unix epoch")
+        t.duration_since_epoch()
             .as_nanos()
             .try_into()
             .expect("time overflowed"),
     )
-    .expect("couldn't convert SystemTime to OffsetDateTime")
-    .format(&time::format_description::well_known::Iso8601::<ISO8601_SECS>)
-    .expect("couldn't format as ISO8601")
+    .ok()
+    .and_then(|time| {
+        time.format(&time::format_description::well_known::Iso8601::<ISO8601_SECS>)
+            .ok()
+    })
+    .unwrap_or_else(|| "out of calendar range".to_owned())
 }
 
 /// Format a microsecond Unix timestamp as ISO8601 with second precision.
 pub fn usecs_to_iso8601_secs(ts: u64) -> String {
-    systime_to_iso8601_secs(&(UNIX_EPOCH + Duration::from_micros(ts)))
+    systime_to_iso8601_secs(&(UnixTimestamp::from_duration_since_epoch(Duration::from_micros(ts))))
 }
 
 /// Format a `Duration` for display (e.g. "42ms" or "1.234s").
@@ -198,8 +201,7 @@ impl fmt::Display for StateVisData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let status = if self.is_active { "active" } else { "done  " };
         let dur = self.exited_at.and_then(|ex| {
-            ex.duration_since(self.created_at)
-                .ok()
+            ex.checked_duration_since(self.created_at)
                 .map(|d| format!(" ({})", duration_display(d)))
         });
 
@@ -325,7 +327,7 @@ impl Client {
         &self,
         explicit: Option<OperationId>,
         limit: Option<usize>,
-    ) -> Result<Vec<(OperationId, Option<SystemTime>, OperationLogEntry)>, OperationNotFoundError>
+    ) -> Result<Vec<(OperationId, Option<UnixTimestamp>, OperationLogEntry)>, OperationNotFoundError>
     {
         if let Some(id) = explicit {
             let entry = self
@@ -351,7 +353,7 @@ impl Client {
         operation_id: Option<OperationId>,
         limit: Option<usize>,
     ) -> Result<Vec<OperationVisData>, OperationNotFoundError> {
-        let ops: Vec<(OperationId, Option<SystemTime>, OperationLogEntry)> =
+        let ops: Vec<(OperationId, Option<UnixTimestamp>, OperationLogEntry)> =
             self.resolve_operations(operation_id, limit).await?;
         let kinds = self.sm_module_to_string_map().await;
 
@@ -404,7 +406,7 @@ impl Client {
         operation_id: Option<OperationId>,
         limit: Option<usize>,
     ) -> Result<Vec<OperationTransactionsVisData>, OperationNotFoundError> {
-        let ops: Vec<(OperationId, Option<SystemTime>, OperationLogEntry)> =
+        let ops: Vec<(OperationId, Option<UnixTimestamp>, OperationLogEntry)> =
             self.resolve_operations(operation_id, limit).await?;
         let kinds = self.sm_module_to_string_map().await;
 

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::SystemTime;
 
 use bitcoin::hex::DisplayHex as _;
 use fedimint_api_client::api::ApiVersionSet;
@@ -14,12 +13,10 @@ use fedimint_core::db::{
     IDatabaseTransactionOpsCore, IDatabaseTransactionOpsCoreTyped, MODULE_GLOBAL_PREFIX,
     apply_migrations_dbtx, create_database_version_dbtx, get_current_database_version,
 };
-use fedimint_core::encoding::{
-    Decodable, DecodeError, Encodable, decode_field_from_finite_reader,
-    decode_legacy_system_time_from_finite_reader, encode_legacy_system_time, with_decoding_context,
-};
-use fedimint_core::module::registry::{ModuleDecoderRegistry, ModuleRegistry};
+use fedimint_core::encoding::{Decodable, Encodable};
+use fedimint_core::module::registry::ModuleRegistry;
 use fedimint_core::module::{Amounts, SupportedApiVersionsSummary};
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::{ChainId, PeerId, TransactionId, impl_db_lookup, impl_db_record};
 use fedimint_eventlog::{
     DB_KEY_PREFIX_EVENT_LOG, DB_KEY_PREFIX_UNORDERED_EVENT_LOG, EventLogId, UnordedEventLogId,
@@ -207,36 +204,10 @@ impl_db_record!(
 );
 
 /// Key used to lookup operation log entries in chronological order
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Encodable, Decodable, Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChronologicalOperationLogKey {
-    pub creation_time: std::time::SystemTime,
+    pub creation_time: UnixTimestamp,
     pub operation_id: OperationId,
-}
-
-impl Encodable for ChronologicalOperationLogKey {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        encode_legacy_system_time(&self.creation_time, writer)?;
-        self.operation_id.consensus_encode(writer)
-    }
-}
-
-impl Decodable for ChronologicalOperationLogKey {
-    fn consensus_decode_partial_from_finite_reader<D: std::io::Read>(
-        decoder: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            creation_time: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: ChronologicalOperationLogKey{ ... creation_time ... }",
-            )?,
-            operation_id: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: ChronologicalOperationLogKey{ ... operation_id ... }",
-            )?,
-        })
-    }
 }
 
 #[derive(Debug, Encodable)]
@@ -500,36 +471,10 @@ pub(crate) struct MetaFieldPrefix;
 #[derive(Encodable, Decodable, Debug)]
 pub struct MetaServiceInfoKey;
 
-#[derive(Debug)]
+#[derive(Encodable, Decodable, Debug)]
 pub struct MetaServiceInfo {
-    pub last_updated: SystemTime,
+    pub last_updated: UnixTimestamp,
     pub revision: u64,
-}
-
-impl Encodable for MetaServiceInfo {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        encode_legacy_system_time(&self.last_updated, writer)?;
-        self.revision.consensus_encode(writer)
-    }
-}
-
-impl Decodable for MetaServiceInfo {
-    fn consensus_decode_partial_from_finite_reader<D: std::io::Read>(
-        decoder: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            last_updated: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: MetaServiceInfo{ ... last_updated ... }",
-            )?,
-            revision: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: MetaServiceInfo{ ... revision ... }",
-            )?,
-        })
-    }
 }
 
 #[derive(
@@ -636,7 +581,7 @@ pub fn get_core_client_database_migrations()
                                 time: op_id_max_time
                                     .get(&op_key_v0.operation_id)
                                     .copied()
-                                    .unwrap_or_else(fedimint_core::time::now),
+                                    .unwrap_or_else(UnixTimestamp::now),
                             }
                         }),
                     );
@@ -1064,8 +1009,8 @@ pub async fn remove_old_and_persist_new_inactive_states(
                 state: bytes,
             },
             &InactiveStateMeta {
-                created_at: fedimint_core::time::now(),
-                exited_at: fedimint_core::time::now(),
+                created_at: UnixTimestamp::now(),
+                exited_at: UnixTimestamp::now(),
             },
         )
         .await;

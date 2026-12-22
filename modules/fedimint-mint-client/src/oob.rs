@@ -1,18 +1,14 @@
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use fedimint_client_module::DynGlobalClientContext;
 use fedimint_client_module::module::OutPointRange;
 use fedimint_client_module::sm::{ClientSMDatabaseTransaction, State, StateTransition};
 use fedimint_client_module::transaction::{ClientInput, ClientInputBundle, ClientInputSM};
 use fedimint_core::core::OperationId;
-use fedimint_core::encoding::{
-    Decodable, DecodeError, Encodable, decode_field_from_finite_reader,
-    decode_legacy_system_time_from_finite_reader, encode_legacy_system_time, with_decoding_context,
-};
+use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::Amounts;
-use fedimint_core::module::registry::ModuleDecoderRegistry;
-use fedimint_core::{Amount, TransactionId, runtime};
+use fedimint_core::time::UnixTimestamp;
+use fedimint_core::{Amount, TransactionId};
 use fedimint_mint_common::MintInput;
 
 use crate::input::{
@@ -75,75 +71,17 @@ pub struct MintOOBStateMachine {
     pub(crate) state: MintOOBStates,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Encodable, Decodable, Debug, Clone, Eq, PartialEq, Hash)]
 pub struct MintOOBStatesCreated {
     pub(crate) amount: Amount,
     pub(crate) spendable_note: SpendableNote,
-    pub(crate) timeout: SystemTime,
+    pub(crate) timeout: UnixTimestamp,
 }
 
-impl Encodable for MintOOBStatesCreated {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        self.amount.consensus_encode(writer)?;
-        self.spendable_note.consensus_encode(writer)?;
-        encode_legacy_system_time(&self.timeout, writer)
-    }
-}
-
-impl Decodable for MintOOBStatesCreated {
-    fn consensus_decode_partial_from_finite_reader<D: std::io::Read>(
-        decoder: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            amount: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: MintOOBStatesCreated{ ... amount ... }",
-            )?,
-            spendable_note: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: MintOOBStatesCreated{ ... spendable_note ... }",
-            )?,
-            timeout: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: MintOOBStatesCreated{ ... timeout ... }",
-            )?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Encodable, Decodable, Debug, Clone, Eq, PartialEq, Hash)]
 pub struct MintOOBStatesCreatedMulti {
     pub(crate) spendable_notes: Vec<(Amount, SpendableNote)>,
-    pub(crate) timeout: SystemTime,
-}
-
-impl Encodable for MintOOBStatesCreatedMulti {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        self.spendable_notes.consensus_encode(writer)?;
-        encode_legacy_system_time(&self.timeout, writer)
-    }
-}
-
-impl Decodable for MintOOBStatesCreatedMulti {
-    fn consensus_decode_partial_from_finite_reader<D: std::io::Read>(
-        decoder: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            spendable_notes: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: MintOOBStatesCreatedMulti{ ... spendable_notes ... }",
-            )?,
-            timeout: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: MintOOBStatesCreatedMulti{ ... timeout ... }",
-            )?,
-        })
-    }
+    pub(crate) timeout: UnixTimestamp,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Decodable, Encodable)]
@@ -265,16 +203,13 @@ impl MintOOBStatesCreated {
                     Box::pin(transition_user_cancel(state, dbtx, user_cancel_gc.clone()))
                 },
             ),
-            StateTransition::new(
-                await_timeout_cancel(self.timeout),
-                move |dbtx, (), state| {
-                    Box::pin(transition_timeout_cancel(
-                        state,
-                        dbtx,
-                        timeout_cancel_gc.clone(),
-                    ))
-                },
-            ),
+            StateTransition::new(self.timeout.sleep_until(), move |dbtx, (), state| {
+                Box::pin(transition_timeout_cancel(
+                    state,
+                    dbtx,
+                    timeout_cancel_gc.clone(),
+                ))
+            }),
         ]
     }
 }
@@ -299,16 +234,13 @@ impl MintOOBStatesCreatedMulti {
                     ))
                 },
             ),
-            StateTransition::new(
-                await_timeout_cancel(self.timeout),
-                move |dbtx, (), state| {
-                    Box::pin(transition_timeout_cancel_multi(
-                        state,
-                        dbtx,
-                        timeout_cancel_gc.clone(),
-                    ))
-                },
-            ),
+            StateTransition::new(self.timeout.sleep_until(), move |dbtx, (), state| {
+                Box::pin(transition_timeout_cancel_multi(
+                    state,
+                    dbtx,
+                    timeout_cancel_gc.clone(),
+                ))
+            }),
         ]
     }
 }
@@ -360,12 +292,6 @@ async fn transition_user_cancel_multi(
             refund_txid,
             spendable_notes,
         }),
-    }
-}
-
-async fn await_timeout_cancel(deadline: SystemTime) {
-    if let Ok(time_until_deadline) = deadline.duration_since(fedimint_core::time::now()) {
-        runtime::sleep(time_until_deadline).await;
     }
 }
 

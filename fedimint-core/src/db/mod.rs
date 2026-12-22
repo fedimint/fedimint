@@ -887,6 +887,18 @@ where
         Ok(Self::adapt_prefix_stream(stream, self.prefix.len()))
     }
 
+    async fn raw_find_by_range_sorted_descending(
+        &mut self,
+        range: Range<&[u8]>,
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        let range = self.get_full_range(range);
+        let stream = self
+            .inner
+            .raw_find_by_range_sorted_descending(range.start.as_slice()..range.end.as_slice())
+            .await?;
+        Ok(Self::adapt_prefix_stream(stream, self.prefix.len()))
+    }
+
     async fn raw_remove_by_prefix(&mut self, key_prefix: &[u8]) -> DatabaseResult<()> {
         let key = self.get_full_key(key_prefix);
         self.inner.raw_remove_by_prefix(&key).await
@@ -947,6 +959,20 @@ pub trait IDatabaseTransactionOpsCore: MaybeSend {
     /// exclusively above.
     async fn raw_find_by_range(&mut self, range: Range<&[u8]>) -> DatabaseResult<PrefixStream<'_>>;
 
+    /// Like [`Self::raw_find_by_range`], but returns entries in descending key
+    /// order. Backends can override the buffering default with a reverse seek.
+    async fn raw_find_by_range_sorted_descending(
+        &mut self,
+        range: Range<&[u8]>,
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        let entries = self
+            .raw_find_by_range(range)
+            .await?
+            .collect::<Vec<_>>()
+            .await;
+        Ok(Box::pin(futures::stream::iter(entries.into_iter().rev())))
+    }
+
     /// Delete keys matching prefix
     async fn raw_remove_by_prefix(&mut self, key_prefix: &[u8]) -> DatabaseResult<()>;
 }
@@ -999,6 +1025,13 @@ where
 
     async fn raw_find_by_range(&mut self, range: Range<&[u8]>) -> DatabaseResult<PrefixStream<'_>> {
         (**self).raw_find_by_range(range).await
+    }
+
+    async fn raw_find_by_range_sorted_descending(
+        &mut self,
+        range: Range<&[u8]>,
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        (**self).raw_find_by_range_sorted_descending(range).await
     }
 
     async fn raw_remove_by_prefix(&mut self, key_prefix: &[u8]) -> DatabaseResult<()> {
@@ -1056,6 +1089,13 @@ where
         (**self).raw_find_by_range(range).await
     }
 
+    async fn raw_find_by_range_sorted_descending(
+        &mut self,
+        range: Range<&[u8]>,
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        (**self).raw_find_by_range_sorted_descending(range).await
+    }
+
     async fn raw_remove_by_prefix(&mut self, key_prefix: &[u8]) -> DatabaseResult<()> {
         (**self).raw_remove_by_prefix(key_prefix).await
     }
@@ -1103,6 +1143,15 @@ pub trait IDatabaseTransactionOpsCoreTyped<'a> {
         K::Value: MaybeSend + MaybeSync;
 
     async fn find_by_range<K>(
+        &mut self,
+        key_range: Range<K>,
+    ) -> Pin<Box<maybe_add_send!(dyn Stream<Item = (K, K::Value)> + '_)>>
+    where
+        K: DatabaseKey + DatabaseRecord + MaybeSend + MaybeSync,
+        K::Value: MaybeSend + MaybeSync;
+
+    /// Scan the half-open key range, starting just below its upper bound.
+    async fn find_by_range_sorted_descending<K>(
         &mut self,
         key_range: Range<K>,
     ) -> Pin<Box<maybe_add_send!(dyn Stream<Item = (K, K::Value)> + '_)>>
@@ -1234,6 +1283,30 @@ where
         let decoders = self.decoders().clone();
         Box::pin(
             self.raw_find_by_range(Range {
+                start: &key_range.start.to_bytes(),
+                end: &key_range.end.to_bytes(),
+            })
+            .await
+            .expect("Unrecoverable error occurred while listing entries from the database")
+            .map(move |(key_bytes, value_bytes)| {
+                let key = decode_key_expect(&key_bytes, &decoders);
+                let value = decode_value_expect(&value_bytes, &decoders, &key_bytes);
+                (key, value)
+            }),
+        )
+    }
+
+    async fn find_by_range_sorted_descending<K>(
+        &mut self,
+        key_range: Range<K>,
+    ) -> Pin<Box<maybe_add_send!(dyn Stream<Item = (K, K::Value)> + '_)>>
+    where
+        K: DatabaseKey + DatabaseRecord + MaybeSend + MaybeSync,
+        K::Value: MaybeSend + MaybeSync,
+    {
+        let decoders = self.decoders().clone();
+        Box::pin(
+            self.raw_find_by_range_sorted_descending(Range {
                 start: &key_range.start.to_bytes(),
                 end: &key_range.end.to_bytes(),
             })
@@ -1515,6 +1588,17 @@ impl<Tx: IRawDatabaseTransaction> IDatabaseTransactionOpsCore for BaseDatabaseTr
             .as_mut()
             .ok_or(DatabaseError::TransactionConsumed)?
             .raw_find_by_range(key_range)
+            .await
+    }
+
+    async fn raw_find_by_range_sorted_descending(
+        &mut self,
+        range: Range<&[u8]>,
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        self.raw
+            .as_mut()
+            .ok_or(DatabaseError::TransactionConsumed)?
+            .raw_find_by_range_sorted_descending(range)
             .await
     }
 
@@ -2032,6 +2116,13 @@ where
         key_range: Range<&[u8]>,
     ) -> DatabaseResult<PrefixStream<'_>> {
         self.tx.raw_find_by_range(key_range).await
+    }
+
+    async fn raw_find_by_range_sorted_descending(
+        &mut self,
+        range: Range<&[u8]>,
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        self.tx.raw_find_by_range_sorted_descending(range).await
     }
 
     async fn raw_find_by_prefix(&mut self, key_prefix: &[u8]) -> DatabaseResult<PrefixStream<'_>> {

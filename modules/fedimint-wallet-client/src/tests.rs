@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fedimint_core::db::IDatabaseTransactionOpsCoreTyped;
 use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
+use fedimint_core::time::UnixTimestamp;
 
 use super::{
     Database, DatabaseError, NextPegInTweakIndexKey, OperationId, PegInTweakIndexData,
@@ -15,6 +16,31 @@ use crate::backup::{
 };
 
 mod recovery;
+
+#[test]
+fn pegin_schedule_reads_legacy_optional_timestamps() {
+    use std::time::Duration;
+
+    use fedimint_core::encoding::{Decodable, Encodable};
+
+    let mut row = vec![7; 32]; // Operation ID
+    // Created (42s, 301ns), never checked, next check (43s, 1ns), no claims.
+    row.extend_from_slice(&[42, 0xfd, 1, 45, 0, 1, 43, 1, 0]);
+    let registry = ModuleDecoderRegistry::default();
+    let schedule = PegInTweakIndexData::consensus_decode_whole(&row, &registry).unwrap();
+    assert_eq!(
+        schedule.creation_time.duration_since_epoch(),
+        Duration::new(42, 301)
+    );
+    assert_eq!(schedule.last_check_time, None);
+    assert_eq!(
+        schedule.next_check_time.unwrap().duration_since_epoch(),
+        Duration::new(43, 1)
+    );
+    assert_eq!(schedule.consensus_encode_to_vec(), row);
+    row[36] = 2; // Invalid last-check option flag
+    assert!(PegInTweakIndexData::consensus_decode_whole(&row, &registry).is_err());
+}
 
 #[allow(clippy::too_many_lines)] // shut-up clippy, it's a test
 #[tokio::test(flavor = "multi_thread")]
@@ -194,9 +220,9 @@ fn recovered_entry(tweak_idx: u8) -> (TweakIdx, PegInTweakIndexData) {
         TweakIdx(u64::from(tweak_idx)),
         PegInTweakIndexData {
             operation_id: OperationId([tweak_idx; 32]),
-            creation_time: fedimint_core::time::now(),
+            creation_time: UnixTimestamp::now(),
             last_check_time: None,
-            next_check_time: Some(fedimint_core::time::now()),
+            next_check_time: Some(UnixTimestamp::now()),
             claimed: vec![],
         },
     )

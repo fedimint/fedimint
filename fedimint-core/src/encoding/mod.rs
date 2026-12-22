@@ -21,7 +21,6 @@ use std::borrow::Cow;
 use std::cmp;
 use std::fmt::{Debug, Display};
 use std::io::{self, Error, Read, Write};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::hashes::sha256;
 pub use fedimint_derive::{Decodable, Encodable};
@@ -272,75 +271,6 @@ pub trait Decodable: Sized {
     ) -> Result<Self, DecodeError> {
         let bytes = Vec::<u8>::from_hex(hex).map_err(DecodeError::from_err)?;
         Decodable::consensus_decode_whole(&bytes, modules)
-    }
-}
-
-/// Encodes a timestamp as the legacy `(seconds, nanoseconds)` `SystemTime`
-/// representation.
-///
-/// Existing encoded types use this only to preserve their stored
-/// representation. It panics when `time` precedes the Unix epoch.
-pub fn encode_legacy_system_time<W: std::io::Write>(
-    time: &SystemTime,
-    writer: &mut W,
-) -> Result<(), std::io::Error> {
-    let duration = time
-        .duration_since(UNIX_EPOCH)
-        .expect("timestamps before the Unix epoch are unsupported");
-    duration.consensus_encode_dyn(writer)
-}
-
-/// Decodes a timestamp from the legacy `(seconds, nanoseconds)` representation.
-///
-/// Existing encoded types use this only to preserve their stored
-/// representation.
-pub fn decode_legacy_system_time_from_finite_reader<D: std::io::Read>(
-    decoder: &mut D,
-    modules: &ModuleDecoderRegistry,
-) -> Result<SystemTime, DecodeError> {
-    let duration = Duration::consensus_decode_partial_from_finite_reader(decoder, modules)?;
-    // `UNIX_EPOCH + duration` panics ("overflow when adding duration to instant")
-    // instead of erroring when `duration` is past what `SystemTime` can hold. A
-    // decoder must not abort the process on arbitrary bytes, so use the checked
-    // form. Anything that round-trips today still round-trips.
-    UNIX_EPOCH
-        .checked_add(duration)
-        .ok_or_else(|| DecodeError::from_str("SystemTime overflow: duration too large"))
-}
-
-/// Encodes an optional timestamp in the legacy `SystemTime` representation.
-///
-/// Existing encoded types use this only to preserve their stored
-/// representation.
-pub fn encode_legacy_option_system_time<W: std::io::Write>(
-    time: &Option<SystemTime>,
-    writer: &mut W,
-) -> Result<(), std::io::Error> {
-    match time {
-        Some(time) => {
-            1u8.consensus_encode(writer)?;
-            encode_legacy_system_time(time, writer)
-        }
-        None => 0u8.consensus_encode(writer),
-    }
-}
-
-/// Decodes an optional timestamp in the legacy `SystemTime` representation.
-///
-/// Existing encoded types use this only to preserve their stored
-/// representation.
-pub fn decode_legacy_option_system_time_from_finite_reader<D: std::io::Read>(
-    decoder: &mut D,
-    modules: &ModuleDecoderRegistry,
-) -> Result<Option<SystemTime>, DecodeError> {
-    match u8::consensus_decode_partial_from_finite_reader(decoder, modules)? {
-        0 => Ok(None),
-        1 => Ok(Some(decode_legacy_system_time_from_finite_reader(
-            decoder, modules,
-        )?)),
-        _ => Err(DecodeError::from_str(
-            "Invalid flag for option enum, expected 0 or 1",
-        )),
     }
 }
 
@@ -709,33 +639,6 @@ impl Decodable for String {
             d, modules,
         )?)
         .map_err(DecodeError::from_err)
-    }
-}
-
-impl Encodable for Duration {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        self.as_secs().consensus_encode(writer)?;
-        self.subsec_nanos().consensus_encode(writer)?;
-
-        Ok(())
-    }
-}
-
-impl Decodable for Duration {
-    fn consensus_decode_partial<D: std::io::Read>(
-        d: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        let secs = Decodable::consensus_decode_partial(d, modules)?;
-        let nsecs = Decodable::consensus_decode_partial(d, modules)?;
-        // The encoder writes `subsec_nanos()`, which is always below one billion,
-        // so a larger `nsecs` is never something we wrote. Accepting it makes the
-        // encoding non-canonical and lets `Duration::new` panic when the carried
-        // second overflows `secs`.
-        if 1_000_000_000 <= nsecs {
-            return Err(DecodeError::from_str("Duration nanoseconds out of range"));
-        }
-        Ok(Self::new(secs, nsecs))
     }
 }
 

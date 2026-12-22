@@ -19,6 +19,7 @@ use fedimint_core::db::{
 use fedimint_core::module::CommonModuleInit;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::task::block_in_place;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_logging::LOG_TEST;
 use fedimint_rocksdb::RocksDb;
 use fedimint_server::consensus::db::ServerDbMigrationContext;
@@ -207,7 +208,7 @@ where
                             state,
                         },
                         &ActiveStateMeta {
-                            created_at: fedimint_core::time::now(),
+                            created_at: UnixTimestamp::now(),
                         },
                     )
                     .await;
@@ -222,8 +223,8 @@ where
                             state,
                         },
                         &InactiveStateMeta {
-                            created_at: fedimint_core::time::now(),
-                            exited_at: fedimint_core::time::now(),
+                            created_at: UnixTimestamp::now(),
+                            exited_at: UnixTimestamp::now(),
                         },
                     )
                     .await;

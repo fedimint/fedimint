@@ -16,6 +16,7 @@ use fedimint_client_module::module::recovery::{DynModuleBackup, ModuleBackup};
 use fedimint_core::core::{IntoDynInstance, ModuleInstanceId, ModuleKind};
 use fedimint_core::db::{DatabaseTransaction, IDatabaseTransactionOpsCoreTyped as _};
 use fedimint_core::encoding::{Decodable, Encodable};
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::{backoff_util, retry};
 use fedimint_core::{apply, async_trait_maybe_send};
 use fedimint_logging::{LOG_CLIENT_MODULE_WALLET, LOG_CLIENT_RECOVERY};
@@ -478,7 +479,7 @@ impl RecoveryFromHistory for WalletRecovery {
         &self,
         dbtx: &mut DatabaseTransaction<'_>,
     ) -> Result<Option<fedimint_core::Amount>, ClientModuleError> {
-        let now = fedimint_core::time::now();
+        let now = UnixTimestamp::now();
 
         let mut tweak_idx = TweakIdx(0);
 
