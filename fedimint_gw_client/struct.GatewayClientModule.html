@@ -16,7 +16,7 @@ see <a href="../fedimint_ln_client/struct.LightningClientModule.html" title="str
     route_hints: <a class="struct" href="https://doc.rust-lang.org/nightly/alloc/vec/struct.Vec.html" title="struct alloc::vec::Vec">Vec</a>&lt;<a class="struct" href="../fedimint_ln_common/route_hints/struct.RouteHint.html" title="struct fedimint_ln_common::route_hints::RouteHint">RouteHint</a>&gt;,
     ttl: <a class="struct" href="https://doc.rust-lang.org/nightly/core/time/struct.Duration.html" title="struct core::time::Duration">Duration</a>,
     fees: RoutingFees,
-    lightning_context: <a class="struct" href="../fedimint_lightning/struct.LightningContext.html" title="struct fedimint_lightning::LightningContext">LightningContext</a>,
+    lightning_context: LightningContext,
     api: <a class="struct" href="../fedimint_core/util/struct.SafeUrl.html" title="struct fedimint_core::util::SafeUrl">SafeUrl</a>,
     gateway_keypair: Keypair,
 ) -&gt; <a class="struct" href="../fedimint_ln_common/struct.LightningGatewayAnnouncement.html" title="struct fedimint_ln_common::LightningGatewayAnnouncement">LightningGatewayAnnouncement</a></h4></section><section id="method.create_funding_incoming_contract_output_from_htlc" class="method"><a class="src rightside" href="../src/fedimint_gw_client/lib.rs.html#344-411">Source</a><h4 class="code-header">pub(crate) async fn <a href="#method.create_funding_incoming_contract_output_from_htlc" class="fn">create_funding_incoming_contract_output_from_htlc</a>(
@@ -30,7 +30,7 @@ see <a href="../fedimint_ln_client/struct.LightningClientModule.html" title="str
     route_hints: <a class="struct" href="https://doc.rust-lang.org/nightly/alloc/vec/struct.Vec.html" title="struct alloc::vec::Vec">Vec</a>&lt;<a class="struct" href="../fedimint_ln_common/route_hints/struct.RouteHint.html" title="struct fedimint_ln_common::route_hints::RouteHint">RouteHint</a>&gt;,
     time_to_live: <a class="struct" href="https://doc.rust-lang.org/nightly/core/time/struct.Duration.html" title="struct core::time::Duration">Duration</a>,
     fees: RoutingFees,
-    lightning_context: <a class="struct" href="../fedimint_lightning/struct.LightningContext.html" title="struct fedimint_lightning::LightningContext">LightningContext</a>,
+    lightning_context: LightningContext,
     api: <a class="struct" href="../fedimint_core/util/struct.SafeUrl.html" title="struct fedimint_core::util::SafeUrl">SafeUrl</a>,
     gateway_keypair: Keypair,
 ) -&gt; <a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.bool.html">bool</a></h4></section></summary><div class="docblock"><p>Registers the gateway with a federation and reports whether it
@@ -46,7 +46,7 @@ declines the removal is logged.</p>
 </div></details><details class="toggle method-toggle" open><summary><section id="method.gateway_handle_intercepted_htlc" class="method"><a class="src rightside" href="../src/fedimint_gw_client/lib.rs.html#562-692">Source</a><h4 class="code-header">pub async fn <a href="#method.gateway_handle_intercepted_htlc" class="fn">gateway_handle_intercepted_htlc</a>(
     &amp;self,
     htlc: <a class="struct" href="struct.Htlc.html" title="struct fedimint_gw_client::Htlc">Htlc</a>,
-    current_block_height: impl <a class="trait" href="https://doc.rust-lang.org/nightly/core/future/future/trait.Future.html" title="trait core::future::future::Future">Future</a>&lt;Output = <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.u32.html">u32</a>, <a class="enum" href="../fedimint_lightning/enum.LightningRpcError.html" title="enum fedimint_lightning::LightningRpcError">LightningRpcError</a>&gt;&gt;,
+    current_block_height: impl <a class="trait" href="https://doc.rust-lang.org/nightly/core/future/future/trait.Future.html" title="trait core::future::future::Future">Future</a>&lt;Output = <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.u32.html">u32</a>, LightningRpcError&gt;&gt;,
 ) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="struct" href="../fedimint_core/core/struct.OperationId.html" title="struct fedimint_core::core::OperationId">OperationId</a>, <a class="enum" href="error/enum.HandleInterceptedHtlcError.html" title="enum fedimint_gw_client::error::HandleInterceptedHtlcError">HandleInterceptedHtlcError</a>&gt;</h4></section></summary><div class="docblock"><p>Attempt to fulfill an HTLC by buying its preimage from the federation.</p>
 <p>LND can replay a still-pending HTLC after interceptor reconnect or
 gatewayd restart. Since the operation id is deterministic from the
