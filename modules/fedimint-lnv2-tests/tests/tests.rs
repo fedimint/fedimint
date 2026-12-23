@@ -71,6 +71,7 @@ use fedimint_testing::federation::FederationTest;
 use fedimint_testing::fixtures::Fixtures;
 use futures::StreamExt;
 use serde_json::Value;
+use tokio::sync::Semaphore;
 use tpe::AggregatePublicKey;
 use tracing::warn;
 
@@ -1869,10 +1870,16 @@ async fn scan_holds_the_cursor_until_the_claim_can_be_priced() -> anyhow::Result
     // A client that runs the lightning module and nothing else, because
     // nothing else is in its registry. Its scan runs, and every fee quote it
     // takes fails for want of a primary module to balance against.
+    let tail_scan_iterations = Arc::new(Semaphore::new(0));
     let unpriceable = {
         let mut builder = Client::builder().await;
-
-        builder.with_module(lightning_client_init(MockGatewayConnection::default()));
+        let mut lightning = lightning_client_init(MockGatewayConnection::default());
+        let tail_scan_iterations = Arc::clone(&tail_scan_iterations);
+        lightning.custom_meta_fn = Arc::new(move || {
+            tail_scan_iterations.add_permits(1);
+            Value::Null
+        });
+        builder.with_module(lightning);
 
         builder
             .preview_with_existing_config(funder.endpoints().clone(), funder.config().await, None)
@@ -1891,9 +1898,17 @@ async fn scan_holds_the_cursor_until_the_claim_can_be_priced() -> anyhow::Result
         .await
         .expect_err("The rescan must report an unpriceable recovery");
 
-    // The rescan itself never writes the cursor, so this catches only the tail
-    // scan advancing it. That the hold actually preserved the claim is what
-    // the recovery after the reopen below proves.
+    // The metadata hook runs at the start of each tail iteration. Its second
+    // call follows the first attempt at index one and any cursor commit. The
+    // manual rescan uses the metadata passed by its caller.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        tail_scan_iterations.acquire_many(2),
+    )
+    .await
+    .context("Tail scan did not finish its first iteration at index one")??
+    .forget();
+
     assert_eq!(
         scan_cursor(&unpriceable).await,
         Some(1),
