@@ -12,7 +12,9 @@ use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::secp256k1::{Keypair, SECP256K1};
 use fedimint_core::{OutPoint, TransactionId, impl_db_record};
 use fedimint_logging::TracingSetup;
-use fedimint_mintv2_client::client_db::{self, RecoveryStateKey, SpendableNotePrefix};
+use fedimint_mintv2_client::client_db::{
+    self, RecoveryStateKey, SpendableNotePrefix, SpentNotesCursorKey,
+};
 use fedimint_mintv2_client::issuance::NoteIssuanceRequest;
 use fedimint_mintv2_common::{MintCommonInit, RecoveryItem};
 use fedimint_mintv2_server::db::{
@@ -404,6 +406,14 @@ async fn test_client_db_migrations() -> anyhow::Result<()> {
                         ensure!(
                             state.nonces == BTreeSet::from([nonce_hash(2)]),
                             "the seen nonces must round-trip unchanged"
+                        );
+                    }
+                    // Absent until the spent notes are first removed, which
+                    // is why adding it takes no migration.
+                    client_db::DbKeyPrefix::SpentNotesCursor => {
+                        ensure!(
+                            dbtx.get_value(&SpentNotesCursorKey).await.is_none(),
+                            "the migrations must not make up a cursor"
                         );
                     }
                 }

@@ -10,7 +10,10 @@ use fedimint_mintv2_common::Denomination;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{ECash, MintClientModule, ReceiveECashError, SendECashError, SpendableNote};
+use crate::{
+    ECash, MintClientModule, ReceiveECashError, RemoveSpentNotesError, SendECashError,
+    SpendableNote,
+};
 
 #[derive(Parser, Serialize)]
 enum Opts {
@@ -46,6 +49,10 @@ enum Opts {
         #[clap(long, default_value_t = Account::Primary)]
         account: Account,
     },
+    /// Remove notes that are already spent from the balance of every account,
+    /// such as e-cash that was sent before the client was restored from its
+    /// seed and claimed afterwards.
+    RemoveSpentNotes,
     /// Developer and debugging commands.
     Dev {
         #[clap(subcommand)]
@@ -127,6 +134,7 @@ pub(crate) async fn handle_cli_command(
 
             Ok(json(state))
         }
+        Opts::RemoveSpentNotes => Ok(json(mint.remove_spent_notes().await?)),
         Opts::Dev {
             command: DevOpts::Decode { ecash },
         } => {
@@ -196,6 +204,10 @@ pub(crate) enum CliCommandError {
     /// The e-cash could not be received.
     #[error(transparent)]
     Receive(#[from] ReceiveECashError),
+
+    /// The spent notes could not be looked up.
+    #[error(transparent)]
+    RemoveSpentNotes(#[from] RemoveSpentNotesError),
 
     /// The receive operation could not be looked up.
     #[error(transparent)]
