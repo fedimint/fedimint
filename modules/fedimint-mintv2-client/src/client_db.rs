@@ -16,6 +16,7 @@ use crate::issuance::NoteIssuanceRequest;
 pub enum DbKeyPrefix {
     Note = 0x20,
     RecoveryState = 0x21,
+    SpentNotesCursor = 0x23,
 }
 
 /// Every account's notes share one table, split by the key's leading
@@ -68,4 +69,16 @@ impl_db_record!(
     key = RecoveryStateKey,
     value = RecoveryState,
     db_prefix = DbKeyPrefix::RecoveryState,
+);
+
+/// Index of the first recovery item that
+/// [`crate::MintClientModule::remove_spent_notes`] has yet to check. Absent
+/// until its first run.
+#[derive(Debug, Clone, Encodable, Decodable)]
+pub struct SpentNotesCursorKey;
+
+impl_db_record!(
+    key = SpentNotesCursorKey,
+    value = u64,
+    db_prefix = DbKeyPrefix::SpentNotesCursor,
 );
