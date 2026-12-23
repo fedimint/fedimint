@@ -22,8 +22,8 @@ use fedimint_core::module::{AmountUnit, Amounts, CommonModuleInit, ModuleCommon,
 use fedimint_core::task::{MaybeSend, MaybeSync};
 use fedimint_core::util::{BoxStream, FmtCompact as _};
 use fedimint_core::{
-    Amount, OutPoint, PeerId, apply, async_trait_maybe_send, dyn_newtype_define, maybe_add_send,
-    maybe_add_send_sync,
+    Amount, OutPoint, PeerId, TransactionId, apply, async_trait_maybe_send, dyn_newtype_define,
+    maybe_add_send, maybe_add_send_sync,
 };
 use fedimint_eventlog::{
     DBTransactionEventLogExt, Event, EventKind, EventLogId, EventPersistence, PersistedLogEntry,
@@ -44,7 +44,9 @@ use crate::oplog::{IOperationLog, OperationLogEntry, UpdateStreamOrOutcome};
 use crate::sm::executor::{ActiveStateKey, IExecutor, InactiveStateKey};
 use crate::sm::{self, ActiveStateMeta, Context, DynContext, DynState, InactiveStateMeta, State};
 use crate::transaction::{
-    ClientInputBundle, ClientOutputBundle, FeeQuote, FeeQuoteRequest, TransactionBuilder,
+    ClientInputBundle, ClientOutputBundle, FeeQuote, FeeQuoteRequest,
+    TRANSACTION_SUBMISSION_MODULE_INSTANCE, TransactionBuilder, TxSubmissionStates,
+    TxSubmissionStatesSM,
 };
 use crate::{AddStateMachinesResult, InstancelessDynClientInputBundle, TransactionUpdates, oplog};
 
@@ -552,6 +554,50 @@ where
 
     pub async fn transaction_updates(&self, operation_id: OperationId) -> TransactionUpdates {
         self.client.get().transaction_updates(operation_id).await
+    }
+
+    /// Reads an active submission or a recorded decision for this transaction.
+    /// Legacy errors without a transaction ID cannot establish its outcome.
+    pub async fn get_transaction_submission_state(
+        &self,
+        operation_id: OperationId,
+        txid: TransactionId,
+    ) -> Option<TxSubmissionStates> {
+        let client = self.client.get();
+        let db = self.global_db();
+        let mut dbtx = db.begin_transaction_nc().await;
+        let module_id = TRANSACTION_SUBMISSION_MODULE_INSTANCE;
+        let decode = |state: DynState| {
+            state
+                .as_any()
+                .downcast_ref::<TxSubmissionStatesSM>()
+                .expect("Transaction submission module stores transaction submission states")
+                .state
+                .clone()
+        };
+
+        let decision = client
+            .read_operation_inactive_states(operation_id, module_id, &mut dbtx)
+            .await
+            .map(|(key, _)| decode(key.state))
+            .filter(|state| std::future::ready(matches!(state,
+                TxSubmissionStates::Accepted(id) | TxSubmissionStates::Rejected(id, _) if *id == txid)))
+            .next()
+            .await;
+        if decision.is_some() {
+            return decision;
+        }
+
+        client
+            .read_operation_active_states(operation_id, module_id, &mut dbtx)
+            .await
+            .map(|(key, _)| decode(key.state))
+            .filter(|state| {
+                std::future::ready(matches!(state,
+                TxSubmissionStates::Created(tx) if tx.tx_hash() == txid))
+            })
+            .next()
+            .await
     }
 
     pub async fn await_primary_module_outputs(

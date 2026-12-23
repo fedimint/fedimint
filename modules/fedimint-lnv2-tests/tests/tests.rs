@@ -19,6 +19,9 @@ use fedimint_client_module::error::{ClientModuleError, ModuleLookupError, Operat
 use fedimint_client_module::module::ClientModule;
 use fedimint_client_module::sm::InactiveStateMeta;
 use fedimint_client_module::sm::executor::InactiveStateKey;
+use fedimint_client_module::transaction::{
+    TRANSACTION_SUBMISSION_MODULE_INSTANCE, TxSubmissionStates, TxSubmissionStatesSM,
+};
 use fedimint_core::base32::{FEDIMINT_PREFIX, decode_prefixed};
 use fedimint_core::core::{Account, IntoDynInstance, OperationId};
 use fedimint_core::db::IDatabaseTransactionOpsCoreTyped;
@@ -44,11 +47,13 @@ use fedimint_lnv2_client::{
     FinalReceiveOperationState, FinalSendOperationState, GenerateLnurlError, InvoiceSendStatus,
     LightningClientInit, LightningClientModule, LightningOperationMeta, LnurlReceiveOperationMeta,
     ReceiveError, ReceiveOperationState, ReceiveSMCommon, ReceiveSMState, ReceiveStateMachine,
-    ReceiveWithTermsError, SelectGatewayError, SendOperationState, SendPaymentError,
-    SendWithTermsError, SpendableAmountError,
+    ReceiveWithTermsError, ReclaimReceiveError, SelectGatewayError, SendOperationState,
+    SendPaymentError, SendWithTermsError, SpendableAmountError,
 };
 use fedimint_lnv2_common::config::LightningClientConfig;
-use fedimint_lnv2_common::contracts::{IncomingContract, OutgoingContract, PaymentImage};
+use fedimint_lnv2_common::contracts::{
+    IncomingContract, OutgoingContract, PaymentImage, fee_from_expiration,
+};
 use fedimint_lnv2_common::gateway_api::PaymentFee;
 use fedimint_lnv2_common::lnurl::LnurlRequest;
 use fedimint_lnv2_common::{
@@ -1460,7 +1465,27 @@ async fn funded_receive_is_claimed() -> anyhow::Result<()> {
     fund_incoming_contract(&client, contract).await?;
 
     assert_eq!(sub.ok().await?, ReceiveOperationState::Claiming);
-    assert_eq!(sub.ok().await?, ReceiveOperationState::Claimed);
+
+    // Let the terminal state persist and then overrun the notifier's broadcast
+    // buffer while the original subscriber is paused at Claiming.
+    client.await_no_active_states(operation_id).await;
+    let unrelated_update = TxSubmissionStatesSM {
+        operation_id: OperationId::new_random(),
+        state: TxSubmissionStates::Accepted(TransactionId::from_byte_array([42; 32])),
+    }
+    .into_dyn(TRANSACTION_SUBMISSION_MODULE_INSTANCE);
+    for _ in 0..32_768 {
+        client
+            .executor()
+            .notifier()
+            .notify(unrelated_update.clone());
+    }
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sub.next()).await?,
+        Some(ReceiveOperationState::Claimed)
+    );
+    assert_eq!(sub.next().await, None);
 
     let Some(LnEvent::Receive(receive)) = events.next().await else {
         panic!("Expected Receive event");
@@ -1628,10 +1653,8 @@ async fn park_legacy_record(
     Ok(())
 }
 
-/// Whether a receive event was logged for `operation_id`. An event is staged
-/// in the unordered log before a background task orders it, so both are read
-/// from one snapshot: an event in either place is found.
-async fn logged_receive_event(client: &ClientHandleArc, operation_id: OperationId) -> bool {
+/// Reads ordered and staged receive events from one database snapshot.
+async fn logged_receive_events(client: &ClientHandleArc) -> Vec<ReceivePaymentEvent> {
     let mut dbtx = client.db().begin_transaction_nc().await;
 
     let mut events = dbtx
@@ -1649,12 +1672,13 @@ async fn logged_receive_event(client: &ClientHandleArc, operation_id: OperationI
             .await,
     );
 
-    events.iter().any(|entry| {
-        matches!(
-            try_parse_ln_event(entry),
-            Some(LnEvent::Receive(event)) if event.operation_id == operation_id
-        )
-    })
+    events
+        .iter()
+        .filter_map(|entry| match try_parse_ln_event(entry) {
+            Some(LnEvent::Receive(event)) => Some(event),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1689,6 +1713,21 @@ async fn reclaim_receive_recovers_parked_claim() -> anyhow::Result<()> {
     )
     .await?;
 
+    // Before the upgrade, parking the claim also wrote its receipt.
+    let fee = Amount::from_msats(fee_from_expiration(contract.commitment.expiration_or_fee));
+    let legacy_event = ReceivePaymentEvent {
+        operation_id: original_operation_id,
+        amount: contract.commitment.amount + fee,
+        fee,
+        account: Account::Primary,
+    };
+    let module_id = client
+        .get_first_instance(&KIND)
+        .expect("lnv2 module is registered");
+    client
+        .log_event(Some(module_id), legacy_event.clone())
+        .await;
+
     let reclaim_operation_id = client
         .get_first_module::<LightningClientModule>()?
         .reclaim_receive(original_operation_id)
@@ -1701,6 +1740,7 @@ async fn reclaim_receive_recovers_parked_claim() -> anyhow::Result<()> {
             .await?,
         FinalReceiveOperationState::Claimed
     );
+    assert_eq!(logged_receive_events(&client).await, vec![legacy_event]);
 
     Ok(())
 }
@@ -1797,7 +1837,10 @@ async fn reclaim_receive_fails_when_contract_already_claimed() -> anyhow::Result
     );
 
     assert!(
-        !logged_receive_event(&client, reclaim_operation_id).await,
+        !logged_receive_events(&client)
+            .await
+            .iter()
+            .any(|event| event.operation_id == reclaim_operation_id),
         "A rejected claim must not log a received payment"
     );
 
@@ -1835,11 +1878,50 @@ async fn reclaim_receive_fails_when_contract_already_claimed() -> anyhow::Result
         .await
         .expect_err("Reclaiming an accepted legacy claim should be refused");
 
-    assert!(
-        accepted_reclaim_error
-            .to_string()
-            .contains("there is nothing to reclaim"),
-        "Unexpected error: {accepted_reclaim_error}"
+    assert_matches!(accepted_reclaim_error, ReclaimReceiveError::ClaimAccepted);
+
+    // An older client could lose the acceptance response for this settled
+    // claim and archive an RPC error instead of its actual outcome. A
+    // rejection of another transaction does not resolve that uncertainty.
+    let submission_key = |state| {
+        InactiveStateKeyDb(InactiveStateKey::from_state(
+            TxSubmissionStatesSM {
+                operation_id: claim_operation_id,
+                state,
+            }
+            .into_dyn(TRANSACTION_SUBMISSION_MODULE_INSTANCE),
+        ))
+    };
+    let mut dbtx = client.db().begin_transaction().await;
+    let submission_meta = dbtx
+        .remove_entry(&submission_key(TxSubmissionStates::Accepted(
+            claim_range.txid(),
+        )))
+        .await
+        .expect("Accepted claim submission was archived");
+    dbtx.insert_new_entry(
+        &submission_key(TxSubmissionStates::NonRetryableError(
+            "RPC error awaiting acceptance".to_owned(),
+        )),
+        &submission_meta,
+    )
+    .await;
+    dbtx.insert_new_entry(
+        &submission_key(TxSubmissionStates::Rejected(
+            TransactionId::from_byte_array([43; 32]),
+            "Unrelated submission rejected".to_owned(),
+        )),
+        &submission_meta,
+    )
+    .await;
+    dbtx.commit_tx().await;
+
+    assert_matches!(
+        client
+            .get_first_module::<LightningClientModule>()?
+            .reclaim_receive(claim_operation_id)
+            .await,
+        Err(ReclaimReceiveError::ClaimUndecided)
     );
 
     Ok(())

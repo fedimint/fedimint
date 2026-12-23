@@ -22,7 +22,7 @@ use std::time::Duration;
 use async_stream::stream;
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1;
-use db::{DbKeyPrefix, GatewayKey, IncomingContractStreamIndexKey};
+use db::{DbKeyPrefix, GatewayKey, IncomingContractStreamIndexKey, LegacyReceiveEventKey};
 use fedimint_api_client::api::{DynModuleApi, ServerError};
 use fedimint_client_module::error::{
     ClientModuleError, InsufficientBalanceError, OperationAlreadyExistsError, OperationLookupError,
@@ -1508,7 +1508,7 @@ impl LightningClientModule {
         operation_id: OperationId,
     ) -> Result<UpdateStreamOrOutcome<ReceiveOperationState>, OperationLookupError> {
         let operation = self.client_ctx.get_operation(operation_id).await?;
-        let mut stream = self.notifier.subscribe(operation_id).await;
+        let notifier = self.notifier.clone();
         let client_ctx = self.client_ctx.clone();
 
         Ok(self.client_ctx.outcome_or_updates(&operation, operation_id, |state| match state {
@@ -1519,12 +1519,22 @@ impl LightningClientModule {
                 | ReceiveOperationState::Uneconomical => true,
             }, move || {
             stream! {
+                let mut pending_yielded = false;
                 let mut claiming_yielded = false;
 
                 loop {
-                    if let Some(LightningClientStateMachines::Receive(state)) = stream.next().await {
+                    let mut stream = notifier.subscribe(operation_id).await;
+                    while let Some(update) = stream.next().await {
+                        let LightningClientStateMachines::Receive(state) = update else {
+                            continue;
+                        };
                         match state.state {
-                            ReceiveSMState::Pending => yield ReceiveOperationState::Pending,
+                            ReceiveSMState::Pending => {
+                                if !pending_yielded && !claiming_yielded {
+                                    pending_yielded = true;
+                                    yield ReceiveOperationState::Pending;
+                                }
+                            },
                             // Records written before the claim transaction was
                             // watched for rejection are terminal at claiming, so
                             // the outcome is resolved from the primary module
@@ -1571,6 +1581,8 @@ impl LightningClientModule {
                             }
                         }
                     }
+                    // A lagged broadcast ends this stream. The next subscription
+                    // replays persisted states, including any terminal transition.
                 }
             }
         }))
@@ -1638,11 +1650,9 @@ impl LightningClientModule {
     /// race through the normal federation transaction validation, so at most
     /// one of them can claim the contract.
     ///
-    /// Note that clients from before the claim transaction was watched logged
-    /// the receive payment event when the claim was submitted, i.e. even when
-    /// it was later rejected, so a successful reclaim of such an operation
-    /// logs a second event for the same contract. Event log consumers that
-    /// count both will double count the receive.
+    /// Legacy receives logged a payment event when the claim was submitted.
+    /// A successful reclaim of that receive preserves the original event as
+    /// the sole receipt, including when a failed reclaim is retried.
     ///
     /// # Errors
     ///
@@ -1650,9 +1660,8 @@ impl LightningClientModule {
     /// lightning receive, if its receive state machine is still active, if it
     /// did not fail with a rejected claim transaction, if its state-machine
     /// history is unavailable, or if the recorded claim transaction cannot be
-    /// verified because it created no change outputs. When the recorded claim
-    /// is still undecided - the federation is unreachable, say - this waits
-    /// for the decision rather than erroring.
+    /// verified from its transaction history. If the recorded claim is still
+    /// actively submitting, this waits for its decision.
     pub async fn reclaim_receive(
         &self,
         original_operation_id: OperationId,
@@ -1689,41 +1698,35 @@ impl LightningClientModule {
             })
             .ok_or(ReclaimReceiveError::NotReclaimable)?;
 
-        // A legacy claiming record does not indicate whether its claim
-        // transaction was accepted, so it is checked here to prevent
-        // reclaiming - and thereby double counting - a settled receive. When
-        // the claim has not been decided yet this waits for the decision.
+        let legacy_claim = matches!(&receive_sm.state, ReceiveSMState::ClaimingLegacy(..));
         if let ReceiveSMState::ClaimingLegacy(out_points) = &receive_sm.state {
             let claim_txid = out_points
                 .first()
                 .ok_or(ReclaimReceiveError::NoClaimChange)?
                 .txid;
 
-            let claim_accepted = self
+            let claim_accepted = match self
                 .client_ctx
-                .transaction_updates(original_operation_id)
+                .get_transaction_submission_state(original_operation_id, claim_txid)
                 .await
-                .update_stream
-                .filter_map(|tx_update| {
-                    std::future::ready(match tx_update.state {
-                        TxSubmissionStates::Accepted(txid) if txid == claim_txid => Some(true),
-                        TxSubmissionStates::Rejected(txid, ..) if txid == claim_txid => Some(false),
-                        // Legacy submission state retained for decoding old
-                        // databases: the transaction never entered consensus,
-                        // so the claim was not accepted.
-                        TxSubmissionStates::NonRetryableError(..) => Some(false),
-                        _ => None,
-                    })
-                })
-                .next()
+            {
+                Some(TxSubmissionStates::Accepted(_)) => true,
+                Some(TxSubmissionStates::Rejected(..)) => false,
+                Some(TxSubmissionStates::Created(_)) => receive_sm::await_tx_decision(
+                    || async {
+                        self.client_ctx
+                            .transaction_updates(original_operation_id)
+                            .await
+                            .update_stream
+                    },
+                    claim_txid,
+                )
                 .await
-                // A legacy claiming record is written in the same database
-                // transaction as its claim's submission state, so a decided
-                // or still-active submission always exists and the stream
-                // yields; it only ends if the underlying state broadcast
-                // lags out.
-                .ok_or(ReclaimReceiveError::ClaimUndecided)?;
-
+                .is_ok(),
+                // A historical RPC error could have occurred while waiting for
+                // acceptance. Only a rejection of this transaction permits a reclaim.
+                _ => return Err(ReclaimReceiveError::ClaimUndecided),
+            };
             if claim_accepted {
                 return Err(ReclaimReceiveError::ClaimAccepted);
             }
@@ -1749,6 +1752,16 @@ impl LightningClientModule {
         // the reclaim acts on that account too.
         let db = self.client_ctx.module_db();
         let mut dbtx = db.begin_transaction().await;
+
+        if legacy_claim
+            || dbtx
+                .get_value(&LegacyReceiveEventKey(original_operation_id))
+                .await
+                .is_some()
+        {
+            dbtx.insert_new_entry(&LegacyReceiveEventKey(reclaim_operation_id), &())
+                .await;
+        }
 
         let account = self
             .client_ctx
@@ -2079,8 +2092,8 @@ pub enum ReclaimReceiveError {
     /// cannot be identified.
     #[error("The recorded claim transaction created no change")]
     NoClaimChange,
-    /// The transaction history ended before the recorded claim was decided.
-    #[error("The transaction history stream ended before the claim was decided; retry")]
+    /// The recorded claim's outcome cannot be established from its history.
+    #[error("The recorded claim transaction has no definitive outcome in local history")]
     ClaimUndecided,
     /// The recorded claim transaction was accepted, so the receive settled.
     #[error("The recorded claim transaction was accepted; there is nothing to reclaim")]

@@ -4,6 +4,7 @@ use fedimint_client_module::transaction::{
     ClientInput, ClientInputBundle, TxSubmissionStates, TxSubmissionStatesSM,
 };
 use fedimint_core::core::OperationId;
+use fedimint_core::db::IDatabaseTransactionOpsCoreTyped as _;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::Amounts;
 use fedimint_core::runtime::{Duration, sleep};
@@ -18,6 +19,7 @@ use tpe::AggregateDecryptionKey;
 use tracing::{instrument, warn};
 
 use crate::api::LightningFederationApi;
+use crate::db::LegacyReceiveEventKey;
 use crate::events::ReceivePaymentEvent;
 use crate::{LightningClientContext, LightningOperationMeta};
 
@@ -223,7 +225,14 @@ impl ReceiveStateMachine {
     ) -> ReceiveStateMachine {
         match decision {
             Ok(()) => {
-                Self::log_receive_event(&global_context, &context, dbtx, &old_state).await;
+                if dbtx
+                    .module_tx()
+                    .get_value(&LegacyReceiveEventKey(old_state.common.operation_id))
+                    .await
+                    .is_none()
+                {
+                    Self::log_receive_event(&global_context, &context, dbtx, &old_state).await;
+                }
 
                 old_state.update(ReceiveSMState::Claimed { change })
             }
@@ -294,7 +303,10 @@ const TX_DECISION_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 /// Waiting on such a stream would never return, so this subscribes again;
 /// a new subscription first replays the persisted submission states, so a
 /// decision made while the old stream lagged is still seen.
-async fn await_tx_decision<'s, F, Fut>(subscribe: F, txid: TransactionId) -> Result<(), String>
+pub(crate) async fn await_tx_decision<'s, F, Fut>(
+    subscribe: F,
+    txid: TransactionId,
+) -> Result<(), String>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = BoxStream<'s, TxSubmissionStatesSM>>,
