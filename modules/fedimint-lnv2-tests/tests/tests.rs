@@ -1,4 +1,5 @@
 mod atomicity;
+mod claim_requests;
 mod mock;
 
 use std::pin::pin;
@@ -68,6 +69,7 @@ use serde_json::Value;
 use tpe::AggregatePublicKey;
 use tracing::warn;
 
+use crate::claim_requests::{ClaimRequests, client_with_claim_requests};
 use crate::mock::{MOCK_INVOICE_PREIMAGE, MockGatewayConnection};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1465,27 +1467,7 @@ async fn funded_receive_is_claimed() -> anyhow::Result<()> {
     fund_incoming_contract(&client, contract).await?;
 
     assert_eq!(sub.ok().await?, ReceiveOperationState::Claiming);
-
-    // Let the terminal state persist and then overrun the notifier's broadcast
-    // buffer while the original subscriber is paused at Claiming.
-    client.await_no_active_states(operation_id).await;
-    let unrelated_update = TxSubmissionStatesSM {
-        operation_id: OperationId::new_random(),
-        state: TxSubmissionStates::Accepted(TransactionId::from_byte_array([42; 32])),
-    }
-    .into_dyn(TRANSACTION_SUBMISSION_MODULE_INSTANCE);
-    for _ in 0..32_768 {
-        client
-            .executor()
-            .notifier()
-            .notify(unrelated_update.clone());
-    }
-
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), sub.next()).await?,
-        Some(ReceiveOperationState::Claimed)
-    );
-    assert_eq!(sub.next().await, None);
+    assert_eq!(sub.ok().await?, ReceiveOperationState::Claimed);
 
     let Some(LnEvent::Receive(receive)) = events.next().await else {
         panic!("Expected Receive event");
@@ -1685,7 +1667,7 @@ async fn logged_receive_events(client: &ClientHandleArc) -> Vec<ReceivePaymentEv
 async fn reclaim_receive_recovers_parked_claim() -> anyhow::Result<()> {
     let fixtures = fixtures();
     let fed = fixtures.new_fed_degraded().await;
-    let client = fed.new_client().await;
+    let (client, claim_requests) = client_with_claim_requests(&fed.new_client().await).await?;
 
     // Give the client an initial balance to fund the incoming contract with.
     client
@@ -1728,18 +1710,48 @@ async fn reclaim_receive_recovers_parked_claim() -> anyhow::Result<()> {
         .log_event(Some(module_id), legacy_event.clone())
         .await;
 
-    let reclaim_operation_id = client
-        .get_first_module::<LightningClientModule>()?
-        .reclaim_receive(original_operation_id)
-        .await?;
+    let lightning = client.get_first_module::<LightningClientModule>()?;
+    claim_requests.send_replace(ClaimRequests::RejectSubmission);
+    let failed_reclaim = lightning.reclaim_receive(original_operation_id).await?;
 
     assert_eq!(
-        client
-            .get_first_module::<LightningClientModule>()?
-            .await_final_receive_operation_state(reclaim_operation_id)
+        lightning
+            .await_final_receive_operation_state(failed_reclaim)
             .await?,
-        FinalReceiveOperationState::Claimed
+        FinalReceiveOperationState::Failure
     );
+
+    claim_requests.send_replace(ClaimRequests::HoldAcceptance);
+    let retry = lightning.reclaim_receive(failed_reclaim).await?;
+    let mut sub = lightning
+        .subscribe_receive_operation_state_updates(retry)
+        .await?
+        .into_stream();
+    assert_eq!(sub.ok().await?, ReceiveOperationState::Pending);
+    assert_eq!(sub.ok().await?, ReceiveOperationState::Claiming);
+
+    // Overrun the receiver while acceptance is still blocked, then poll the
+    // same subscription before releasing acceptance. Replaying Pending or
+    // Claiming would produce a ready item here.
+    let unrelated_update = TxSubmissionStatesSM {
+        operation_id: OperationId::new_random(),
+        state: TxSubmissionStates::Accepted(TransactionId::from_byte_array([42; 32])),
+    }
+    .into_dyn(TRANSACTION_SUBMISSION_MODULE_INSTANCE);
+    for _ in 0..32_768 {
+        client
+            .executor()
+            .notifier()
+            .notify(unrelated_update.clone());
+    }
+    assert!(futures::poll!(tokio::task::unconstrained(sub.next())).is_pending());
+
+    claim_requests.send_replace(ClaimRequests::Forward);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sub.next()).await?,
+        Some(ReceiveOperationState::Claimed)
+    );
+    assert_eq!(sub.next().await, None);
     assert_eq!(logged_receive_events(&client).await, vec![legacy_event]);
 
     Ok(())
