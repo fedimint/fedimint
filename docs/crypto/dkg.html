@@ -154,9 +154,15 @@ receiving $C_j$, guardian $i$ checks that
 Each guardian $i$ now evaluates its polynomial at every guardian's point and sends the
 result privately:
 $$s_{i \to j} \;=\; f_i(x_j) \;\in\; K \qquad (\text{kept for } j = i,\ \text{sent over the private link otherwise}).$$
-On receiving the share $s_{j \to i}$ from guardian $j$, guardian $i$ verifies it against
-$j$'s public commitment with the Feldman check
+Each share $s_{j \to i}$ from guardian $j$ is consistent with $j$'s public commitment
+exactly when it passes the Feldman check
 $$s_{j \to i}\, g \;\stackrel{?}{=}\; \sum_{k=0}^{t-1} x_i^{\,k}\, C_{j,k}.$$
+Guardian $i$ does not run this check share by share. It only ever uses the sum of its
+shares (§3.4), so it checks that sum once against the summed commitments, and runs the
+per-sender check only when the sum check fails, to name the guardians that sent invalid
+shares:
+$$\Bigl(\sum_{j=1}^{n} s_{j \to i}\Bigr) g \;\stackrel{?}{=}\;
+\sum_{k=0}^{t-1} x_i^{\,k}\, \Bigl(\sum_{j=1}^{n} C_{j,k}\Bigr).$$
 </p>
 <div class="box">
 <strong>Why the check works.</strong>
@@ -166,13 +172,18 @@ $$\sum_{k=0}^{t-1} x_i^{\,k}\, C_{j,k}
  \;=\; \Bigl(\sum_{k=0}^{t-1} a_{j,k}\, x_i^{\,k}\Bigr) g
  \;=\; f_j(x_i)\, g.$$
 So the check passes exactly when $s_{j\to i} = f_j(x_i)$ — a guardian cannot send a share
-inconsistent with the polynomial it already committed to.
+inconsistent with the polynomial it already committed to. By the same argument, the sum
+check passes exactly when $\sum_j s_{j \to i} = \sum_j f_j(x_i)$: it costs as much as
+checking one share and accepts exactly the key shares the per-sender checks would. What
+it gives up is attribution of errors that cancel: guardians whose shares to $i$ are off
+by amounts that sum to zero pass it, and leave $i$ with the same key share as honest
+shares would.
 </div>
 
 <h3>3.4 Combine</h3>
 <p>
-After collecting a valid share from every guardian, guardian $i$ sums them into its secret
-key share, and sums the per-guardian commitments coefficient-wise into the public
+After collecting a share from every guardian, guardian $i$ sums them into its secret
+key share (and accepts it only if the sum check of §3.3 passes), and sums the per-guardian commitments coefficient-wise into the public
 commitment:
 $$\mathsf{sk}_i \;=\; \sum_{j=1}^{n} s_{j \to i}, \qquad
 \mathsf{PK}_k \;=\; \sum_{j=1}^{n} C_{j,k} \quad (k = 0, \dots, t-1).$$
@@ -210,11 +221,13 @@ decryption key under the single aggregate public key $x\,g$.
       guardians sees a set of shares consistent with every possible secret: $t-1$ shares
       reveal nothing about $x$ (perfect secrecy of Shamir sharing). The public commitment
       reveals $F$ only "in the exponent", i.e. $x\,g$ but not $x$.</li>
-  <li><strong>Verifiability</strong> — the Feldman check (§3.3) lets every guardian confirm
-      each received share is consistent with the sender's committed polynomial, and the
-      hash round (§3.1) fixes each polynomial before any are revealed, raising the bar
-      against a rushing guardian who would otherwise choose its polynomial after seeing the
-      others' (see the caveat below on the limits of this guarantee).</li>
+  <li><strong>Verifiability</strong> — the sum check (§3.3) lets every guardian confirm
+      that its key share is consistent with the public commitment, which is everything the
+      result depends on; it does not establish that each individual share was valid, only
+      that their errors, if any, cancel. The hash round (§3.1) fixes each polynomial before
+      any are revealed, raising the bar against a rushing guardian who would otherwise
+      choose its polynomial after seeing the others' (see the caveat below on the limits of
+      this guarantee).</li>
   <li><strong>Correctness</strong> — once all checks pass, the shares lie on the single
       degree-$(t-1)$ polynomial $F$, so any $t$ of them Lagrange-interpolate to the same key
       $x$, exactly as required by the downstream threshold schemes.</li>
@@ -224,8 +237,10 @@ decryption key under the single aggregate public key $x\,g$.
 <strong>Implementation note — cooperative ceremony with abort.</strong>
 <p>
 The implementation assumes all guardians are present and cooperative: there is no
-complaint-and-disqualification phase, and an invalid hash, commitment, or share causes the
-whole ceremony to abort rather than excluding the offending guardian. This is appropriate
+complaint-and-disqualification phase, and an invalid hash or commitment, or shares that
+fail the sum check, cause the whole ceremony to abort rather than excluding the offending
+guardian. Since no step blames or excludes a dealer, nothing relies on checking each
+share on its own. This is appropriate
 for a one-time setup among a known guardian set — a failed run is simply retried — but it
 means liveness requires every guardian to behave during setup, even though the resulting
 key tolerates up to $f$ faults thereafter.
@@ -235,7 +250,8 @@ More subtly, formally guaranteeing a <em>uniformly</em> distributed key in a dea
 is notoriously delicate: Gennaro, Jarecki, Krawczyk and Rabin showed that plain
 Joint-Feldman admits a small bias in the public key, exploited through the disqualification
 phase. The hash-commit-then-reveal round here fixes each guardian's polynomial before any
-are opened, and aborting on any fault removes the disqualification phase that the classic
+are opened, and aborting on any fault that would change a key share removes the
+disqualification phase that the classic
 attack turns on; the design thus targets an honest-majority-with-abort model rather than a
 formally analysed uniform-key DKG. The residual bias is harmless for the threshold schemes
 built on top, which only require that fewer than $t$ shares hide the key.

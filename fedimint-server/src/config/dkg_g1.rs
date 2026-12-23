@@ -8,7 +8,8 @@ use fedimint_core::config::{DkgMessageG1, P2PMessage};
 use fedimint_core::encoding::Encodable as _;
 use fedimint_core::net::{DynP2PConnections, Recipient};
 use fedimint_core::{NumPeers, PeerId};
-use fedimint_server_core::config::{g1, scalar};
+use fedimint_server_core::config::{eval_poly_g1, g1, scalar};
+use group::Curve;
 use group::ff::Field;
 use rand::rngs::OsRng;
 use tracing::trace;
@@ -50,6 +51,12 @@ impl DkgG1 {
 
     fn initial_message(&self) -> DkgMessageG1 {
         DkgMessageG1::Hash(self.commitment().consensus_hash_sha256())
+    }
+
+    /// Checks the share `s` that `peer` sent us against its polynomial
+    /// commitment.
+    fn is_valid_share(&self, peer: PeerId, s: Scalar) -> bool {
+        eval_poly_g1(&self.commitments[&peer], &self.identity) == g1(&s).to_affine()
     }
 
     /// Runs a single step of the DKG algorithm
@@ -105,18 +112,10 @@ impl DkgG1 {
                 }
             }
             DkgMessageG1::Share(s) => {
-                let polynomial = self.commitments.get(&peer).with_context(|| {
-                    format!("DKG G1: polynomial commitment not found for peer {peer}.")
-                })?;
-
-                let checksum: G1Projective = polynomial
-                    .iter()
-                    .zip((0..).map(|k| scalar(&self.identity).pow(&[k, 0, 0, 0])))
-                    .map(|(c, x)| c * x)
-                    .reduce(|a, b| a + b)
-                    .expect("DKG G1: polynomial commitment from peer is empty.");
-
-                ensure!(g1(&s) == checksum, "DKG G1: share from {peer} is invalid.");
+                ensure!(
+                    self.commitments.contains_key(&peer),
+                    "DKG G1: polynomial commitment not found for peer {peer}."
+                );
 
                 ensure!(
                     self.sk_shares.insert(peer, s).is_none(),
@@ -126,7 +125,7 @@ impl DkgG1 {
                 if self.sk_shares.len() == self.num_peers.total() {
                     let sks = self.sk_shares.values().sum();
 
-                    let pks = (0..self.num_peers.threshold())
+                    let pks: Vec<G1Projective> = (0..self.num_peers.threshold())
                         .map(|i| {
                             self.commitments
                                 .values()
@@ -135,6 +134,26 @@ impl DkgG1 {
                                 .expect("DKG G1: polynomial commitments are empty.")
                         })
                         .collect();
+
+                    // We only ever use the sum of the shares, so checking the sum against
+                    // the summed commitments verifies everything the result depends on,
+                    // at the cost of checking a single share. Invalid shares whose errors
+                    // cancel out go undetected. That leaves our key share exactly as honest
+                    // shares would, and no step uses individual shares or blames a dealer:
+                    // this DKG has no complaint phase and aborts on a failed check. Only on
+                    // failure do we check each share, to name the peers that sent invalid
+                    // ones.
+                    if eval_poly_g1(&pks, &self.identity) != g1(&sks).to_affine() {
+                        let invalid = self
+                            .sk_shares
+                            .iter()
+                            .filter(|(peer, s)| !self.is_valid_share(**peer, **s))
+                            .map(|(peer, _)| peer.to_string())
+                            .collect::<Vec<String>>()
+                            .join(", ");
+
+                        bail!("DKG G1: shares from peers {invalid} are invalid.");
+                    }
 
                     return Ok(DkgStepG1::Result((pks, sks)));
                 }
