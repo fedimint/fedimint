@@ -9,6 +9,7 @@ use fedimint_metrics::prometheus::proto::Metric;
 use futures::future::pending;
 use futures::{pin_mut, poll};
 use iroh_next::endpoint::presets::Minimal;
+use iroh_next::endpoint::{QuicTransportConfig, VarInt};
 use iroh_next::{EndpointAddr, RelayMode, TransportAddr};
 
 use super::{
@@ -16,10 +17,9 @@ use super::{
     IROH_API_CONNECTION_IDLE_TIMEOUT, IROH_API_CONNECTION_IDLE_TIMEOUT_ERROR_CODE,
     IROH_API_CONNECTION_IDLE_TIMEOUT_ERROR_REASON, IROH_API_REQUEST_DURATION_SECONDS,
     IROH_API_REQUEST_RESPONSE_CODE, IrohApiListener, ModuleInstanceId, Semaphore, UNKNOWN_METHOD,
-    acquire_iroh_api_permit, cancel_on_connection_close, handle_iroh_api_connection,
-    handle_iroh_api_stream, is_benign_connection_end, log_benign_connection_end_or_propagate,
-    metric_method, read_iroh_api_request, record_request_metrics, run_handler,
-    validate_limits_and_build_connection_semaphore, write_iroh_api_response,
+    acquire_iroh_api_permit, handle_iroh_api_connection, handle_iroh_api_stream,
+    is_benign_connection_end, log_benign_connection_end_or_propagate, metric_method,
+    record_request_metrics, run_handler, validate_limits_and_build_connection_semaphore,
 };
 use crate::connection_limits::ConnectionLimits;
 use crate::net::api::API_ENDPOINT_TIMEOUT;
@@ -35,6 +35,12 @@ struct ConnectedPair {
 }
 
 async fn connected_pair() -> anyhow::Result<ConnectedPair> {
+    connected_pair_with_client_transport(QuicTransportConfig::default()).await
+}
+
+async fn connected_pair_with_client_transport(
+    transport: QuicTransportConfig,
+) -> anyhow::Result<ConnectedPair> {
     let server_endpoint = iroh_next::Endpoint::builder(Minimal)
         .relay_mode(RelayMode::Disabled)
         .alpns(vec![TEST_ALPN.to_vec()])
@@ -43,6 +49,7 @@ async fn connected_pair() -> anyhow::Result<ConnectedPair> {
         .await?;
     let client_endpoint = iroh_next::Endpoint::builder(Minimal)
         .relay_mode(RelayMode::Disabled)
+        .transport_config(transport)
         .bind()
         .await?;
     let server_addr = EndpointAddr::from_parts(
@@ -236,95 +243,106 @@ async fn accept_timeout_reaps_an_idle_connection_but_spares_a_busy_one() -> anyh
 
 #[tokio::test]
 async fn partial_request_is_dropped_when_its_response_is_abandoned() -> anyhow::Result<()> {
-    const MAX_REQUESTS: usize = 1;
-
     let pair = connected_pair().await?;
-    let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
-    client_send.write_all(b"partial request").await?;
-    let (mut send_stream, mut recv_stream) = pair.server.accept_bi().await?;
-    let request_limit = ConnectionRequestLimit::new(MAX_REQUESTS);
+    let request_limit = ConnectionRequestLimit::new(1);
     let permit = request_limit.acquire(IrohApiListener::Default).await;
-    let handler_task =
-        fedimint_core::runtime::spawn("test-iroh-partial-request-cancellation", async move {
-            let result =
-                read_iroh_api_request(&mut send_stream, &mut recv_stream, IrohApiListener::Default)
-                    .await;
-            drop(permit);
-            result
-        });
+    let (mut client_send, client_recv) = pair.client.open_bi().await?;
+    client_send.write_all(b"partial request").await?;
+    let (send_stream, recv_stream) = pair.server.accept_bi().await?;
 
-    client_recv.stop(iroh_next::endpoint::VarInt::from_u32(0))?;
-    let handler_result = tokio::time::timeout(TEST_TIMEOUT, handler_task)
-        .await
-        .context("handler remained parked on the partial request after STOP_SENDING")??;
-    assert!(handler_result?.is_none());
-    // No permit assertion here: `read_iroh_api_request` only borrows the
-    // streams, so the permit is released by this test's own `drop`, not by
-    // anything under test. Permit release is pinned where the code owns it -
-    // see `iroh_api_stream_answers_a_request_and_releases_its_permit`.
-    assert!(pair.server.close_reason().is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn parked_handler_is_dropped_when_the_connection_closes() -> anyhow::Result<()> {
-    let pair = connected_pair().await?;
-    let (mut client_send, _client_recv) = pair.client.open_bi().await?;
-    client_send.write_all(b"request").await?;
-    client_send.finish()?;
-    let (send_stream, _recv_stream) = pair.server.accept_bi().await?;
-
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let handler = write_iroh_api_response(
+    let handler = handle_iroh_api_stream(
         send_stream,
-        async move {
-            started_tx.send(()).expect("test is still waiting");
-            std::future::pending::<anyhow::Result<Vec<u8>>>().await
-        },
+        recv_stream,
+        permit,
         IrohApiListener::Default,
+        |_| async { panic!("the incomplete request reached the responder") },
     );
-    let server_connection = pair.server.clone();
-    let server_task =
-        fedimint_core::runtime::spawn("test-iroh-connection-cancellation", async move {
-            cancel_on_connection_close(&server_connection, handler).await
-        });
-    tokio::time::timeout(TEST_TIMEOUT, started_rx).await??;
+    pin_mut!(handler);
+    // Drive the adapter into the read with the client's request half still open.
+    assert!(poll!(handler.as_mut()).is_pending());
+    assert_eq!(request_limit.available_permits(), 0);
 
-    pair.client
-        .close(iroh_next::endpoint::VarInt::from_u32(0), b"done");
-    let result = tokio::time::timeout(TEST_TIMEOUT, server_task).await??;
-    assert!(result.is_none(), "handler won the connection-close race");
-    Ok(())
+    drop(client_recv);
+    tokio::time::timeout(TEST_TIMEOUT, handler)
+        .await
+        .context("adapter remained parked on the incomplete request")??;
+    assert_eq!(request_limit.available_permits(), 1);
+    assert_request_round_trip(&pair, &request_limit).await
 }
 
 #[tokio::test]
 async fn parked_handler_is_dropped_when_its_own_request_is_abandoned() -> anyhow::Result<()> {
     let pair = connected_pair().await?;
+    let request_limit = ConnectionRequestLimit::new(1);
+    let permit = request_limit.acquire(IrohApiListener::Default).await;
+    let (mut client_send, client_recv) = pair.client.open_bi().await?;
+    client_send.write_all(b"request").await?;
+    client_send.finish()?;
+    let (send_stream, recv_stream) = pair.server.accept_bi().await?;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let handler_task = tokio::spawn(handle_iroh_api_stream(
+        send_stream,
+        recv_stream,
+        permit,
+        IrohApiListener::Default,
+        |request| async move {
+            assert_eq!(request, b"request");
+            started_tx.send(()).expect("test is still waiting");
+            pending().await
+        },
+    ));
+    tokio::time::timeout(TEST_TIMEOUT, started_rx)
+        .await
+        .context("responder never started")??;
+    assert_eq!(request_limit.available_permits(), 0);
+
+    drop(client_recv);
+    tokio::time::timeout(TEST_TIMEOUT, handler_task)
+        .await
+        .context("adapter remained parked on the responder")???;
+    assert_eq!(request_limit.available_permits(), 1);
+    assert_request_round_trip(&pair, &request_limit).await
+}
+
+#[tokio::test]
+async fn blocked_response_write_is_cancelled_when_the_response_is_abandoned() -> anyhow::Result<()>
+{
+    const RESPONSE_WINDOW: u32 = 64;
+
+    let response_window = VarInt::from_u32(RESPONSE_WINDOW);
+    let transport = QuicTransportConfig::builder()
+        .receive_window(response_window)
+        .stream_receive_window(response_window)
+        .build();
+    let pair = connected_pair_with_client_transport(transport).await?;
+    let request_limit = ConnectionRequestLimit::new(1);
+    let permit = request_limit.acquire(IrohApiListener::Default).await;
     let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
     client_send.write_all(b"request").await?;
     client_send.finish()?;
-    let (send_stream, _recv_stream) = pair.server.accept_bi().await?;
+    let (send_stream, recv_stream) = pair.server.accept_bi().await?;
+    let handler_task = tokio::spawn(handle_iroh_api_stream(
+        send_stream,
+        recv_stream,
+        permit,
+        IrohApiListener::Default,
+        |_| async { Ok(vec![b'x'; 2 * RESPONSE_WINDOW as usize]) },
+    ));
 
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let handler_task = fedimint_core::runtime::spawn(
-        "test-iroh-request-cancellation",
-        write_iroh_api_response(
-            send_stream,
-            async move {
-                started_tx.send(()).expect("test is still waiting");
-                std::future::pending::<anyhow::Result<Vec<u8>>>().await
-            },
-            IrohApiListener::Default,
-        ),
-    );
-    tokio::time::timeout(TEST_TIMEOUT, started_rx).await??;
+    // A response byte proves the write has started. The remaining response
+    // still exceeds the credit advertised by the client.
+    tokio::time::timeout(TEST_TIMEOUT, client_recv.read_exact(&mut [0]))
+        .await
+        .context("adapter never started writing the response")??;
+    assert_eq!(request_limit.available_permits(), 0);
 
-    client_recv.stop(iroh_next::endpoint::VarInt::from_u32(0))?;
+    drop(client_recv);
     tokio::time::timeout(TEST_TIMEOUT, handler_task)
         .await
-        .expect("handler remained parked after STOP_SENDING")??;
-    assert!(pair.server.close_reason().is_none());
-    Ok(())
+        .context("adapter remained parked on the response write")???;
+    assert_eq!(request_limit.available_permits(), 1);
+    assert_request_round_trip(&pair, &request_limit).await
 }
 
 /// A transport fault the peer's QUIC stack raised, which must keep its
@@ -403,67 +421,39 @@ fn wrapped_client_hang_ups_are_benign_but_wrapped_transport_faults_are_not() {
 }
 
 #[tokio::test]
-async fn normal_request_completes_and_writes_its_response() -> anyhow::Result<()> {
+async fn iroh_api_stream_answers_a_request_and_releases_its_permit() -> anyhow::Result<()> {
     let pair = connected_pair().await?;
-    let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
-    client_send.write_all(b"request").await?;
-    client_send.finish()?;
-    let (send_stream, mut recv_stream) = pair.server.accept_bi().await?;
-    assert_eq!(recv_stream.read_to_end(100_000).await?, b"request");
-
-    write_iroh_api_response(
-        send_stream,
-        async move {
-            // Give `stopped()` a deterministic chance to cancel the handler
-            // if it were to resolve before the client actually abandoned it.
-            tokio::task::yield_now().await;
-            Ok(b"response".to_vec())
-        },
-        IrohApiListener::Default,
-    )
-    .await?;
-
-    let response = tokio::time::timeout(TEST_TIMEOUT, client_recv.read_to_end(100_000))
-        .await
-        .context("client never received the response")??;
-    assert_eq!(response, b"response");
-    Ok(())
+    let request_limit = ConnectionRequestLimit::new(1);
+    assert_request_round_trip(&pair, &request_limit).await
 }
 
-/// The tests above cover the read and the write in isolation.
-/// `handle_iroh_api_stream` is where they compose - the read's `stopped()`
-/// future is dropped and the write builds a fresh one - so drive that
-/// sequence once against a real client, with a real permit to release.
-#[tokio::test]
-async fn iroh_api_stream_answers_a_request_and_releases_its_permit() -> anyhow::Result<()> {
-    const MAX_REQUESTS: usize = 1;
-
-    let pair = connected_pair().await?;
-    let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
-    client_send.write_all(b"request").await?;
-    client_send.finish()?;
-    let (send_stream, recv_stream) = pair.server.accept_bi().await?;
-    let request_limit = ConnectionRequestLimit::new(MAX_REQUESTS);
-    let permit = request_limit.acquire(IrohApiListener::Default).await;
-
-    handle_iroh_api_stream(
-        send_stream,
-        recv_stream,
-        permit,
-        IrohApiListener::Default,
-        |request| async move {
-            assert_eq!(request, b"request");
-            Ok(b"response".to_vec())
-        },
-    )
-    .await?;
-
-    let response = tokio::time::timeout(TEST_TIMEOUT, client_recv.read_to_end(100_000))
-        .await
-        .context("client never received the response")??;
-    assert_eq!(response, b"response");
-    assert_eq!(request_limit.available_permits(), MAX_REQUESTS);
-    Ok(())
+async fn assert_request_round_trip(
+    pair: &ConnectedPair,
+    request_limit: &ConnectionRequestLimit,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let permit = request_limit.acquire(IrohApiListener::Default).await;
+        let (mut client_send, mut client_recv) = pair.client.open_bi().await?;
+        client_send.write_all(b"request").await?;
+        client_send.finish()?;
+        let (send_stream, recv_stream) = pair.server.accept_bi().await?;
+        handle_iroh_api_stream(
+            send_stream,
+            recv_stream,
+            permit,
+            IrohApiListener::Default,
+            |request| async move {
+                assert_eq!(request, b"request");
+                Ok(b"response".to_vec())
+            },
+        )
+        .await?;
+        assert_eq!(client_recv.read_to_end(100_000).await?, b"response");
+        assert_eq!(request_limit.available_permits(), 1);
+        Ok(())
+    })
+    .await
+    .context("round trip did not complete")?
 }
 
 fn has_method_label(metric: &Metric, method: &str) -> bool {

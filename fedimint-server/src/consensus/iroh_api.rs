@@ -369,24 +369,6 @@ fn log_benign_connection_end_or_propagate(
     Ok(())
 }
 
-/// Resolves once the client stops waiting for this request: dropping its
-/// `RecvStream` makes the peer send `STOP_SENDING`, which surfaces here.
-/// `noq` does this unless the stream was already read to the end.
-///
-/// This cannot fire spuriously before a response is written. It can also
-/// resolve when the connection is lost, which cancels the request just as
-/// legitimately. Local completion cannot happen before anything is written,
-/// and 0-RTT rejection cannot reach a server: `check_0rtt` returns `Ok`
-/// unconditionally on the server side, so `ZeroRttRejected` is only ever
-/// produced for a client. (Accepted streams *are* flagged 0-RTT while the
-/// handshake is in flight, so the guarantee comes from `check_0rtt`, not
-/// from the server declining to create such streams.) The outcome is
-/// therefore deliberately discarded: every way this resolves here means the
-/// response has nowhere left to go.
-async fn stopped(send_stream: &mut SendStream) {
-    let _ = send_stream.stopped().await;
-}
-
 async fn cancel_on_connection_close(
     connection: &Connection,
     handler: impl Future<Output = anyhow::Result<()>>,
@@ -524,11 +506,7 @@ where
     }
 }
 
-/// Reads one request off a stream and writes back what `respond` makes of it,
-/// racing each half against the client abandoning this request.
-///
-/// The `stopped()` future the read races against is dropped with that read; the
-/// write below builds a fresh one, so the two halves never share a race.
+/// Serves one request while the client is still waiting for its response.
 async fn handle_iroh_api_stream<Respond, RespondFuture>(
     mut send_stream: SendStream,
     mut recv_stream: RecvStream,
@@ -540,55 +518,28 @@ where
     Respond: FnOnce(Vec<u8>) -> RespondFuture,
     RespondFuture: Future<Output = anyhow::Result<Vec<u8>>>,
 {
-    let Some(request) = read_iroh_api_request(&mut send_stream, &mut recv_stream, listener).await?
-    else {
-        return Ok(());
-    };
-    write_iroh_api_response(send_stream, respond(request), listener).await
-}
-
-async fn read_iroh_api_request(
-    send_stream: &mut SendStream,
-    recv_stream: &mut RecvStream,
-    listener: IrohApiListener,
-) -> anyhow::Result<Option<Vec<u8>>> {
+    // Dropping the client's response stream sends STOP_SENDING even if the
+    // request stream has already finished. The server only finishes its
+    // response stream at the end of the select's other branch.
+    let response_stopped = send_stream.stopped();
     tokio::select! {
         biased;
-        () = stopped(send_stream) => {
-            tracing::debug!(
-                target: LOG_NET_API,
-                listener = listener.label(),
-                "Cancelling in-flight Iroh API request while reading, client is no longer waiting for it"
-            );
-            Ok(None)
-        },
-        request = recv_stream.read_to_end(100_000) => Ok(Some(request?)),
-    }
-}
-
-async fn write_iroh_api_response(
-    mut send_stream: SendStream,
-    response: impl Future<Output = anyhow::Result<Vec<u8>>>,
-    listener: IrohApiListener,
-) -> anyhow::Result<()> {
-    // A client that gives up on this one request while keeping the connection
-    // for its others drops its `RecvStream`, which arrives here as `stopped()`.
-    let response = tokio::select! {
-        biased;
-        () = stopped(&mut send_stream) => {
+        _ = response_stopped => {
             tracing::debug!(
                 target: LOG_NET_API,
                 listener = listener.label(),
                 "Cancelling in-flight Iroh API request, client is no longer waiting for it"
             );
-            return Ok(());
+            Ok(())
         },
-        response = response => response?,
-    };
-
-    send_stream.write_all(&response).await?;
-    send_stream.finish()?;
-    Ok(())
+        result = async {
+            let request = recv_stream.read_to_end(100_000).await?;
+            let response = respond(request).await?;
+            send_stream.write_all(&response).await?;
+            send_stream.finish()?;
+            Ok(())
+        } => result,
+    }
 }
 
 async fn handle_iroh_api_request(
