@@ -9,8 +9,8 @@ use fedimint_connectors::ConnectorRegistry;
 use fedimint_core::config::FederationId;
 use fedimint_core::core::OperationId;
 use fedimint_core::db::{
-    AutocommitResultExt, Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped,
-    IRawDatabase,
+    AutocommitResultExt, Database, DatabaseResult, DatabaseTransaction,
+    IDatabaseTransactionOpsCoreTyped, IRawDatabase,
 };
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::invite_code::InviteCode;
@@ -107,7 +107,7 @@ impl RecurringInvoiceServer {
             connectors,
         };
 
-        slf.run_db_migrations().await;
+        slf.run_db_migrations().await?;
 
         Ok(slf)
     }
@@ -646,7 +646,7 @@ impl RecurringInvoiceServer {
         Ok(InvoiceStatus { invoice, status })
     }
 
-    async fn run_db_migrations(&self) {
+    async fn run_db_migrations(&self) -> DatabaseResult<()> {
         let migrations = Self::migrations();
         let schema_version: u64 = self
             .db
@@ -665,8 +665,10 @@ impl RecurringInvoiceServer {
 
             migration_fn(self, dbtx.to_ref_nc()).await;
 
-            dbtx.commit_tx().await;
+            dbtx.commit_tx_result().await?;
         }
+
+        Ok(())
     }
 }
 
