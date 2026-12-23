@@ -35,6 +35,16 @@ pub struct OutgoingPaymentStarted {
     pub max_delay: u64,
 }
 
+impl OutgoingPaymentStarted {
+    /// The fee collected by the gateway for this outgoing payment: the
+    /// outgoing contract amount minus the invoice amount.
+    pub fn fee(&self) -> Option<Amount> {
+        self.outgoing_contract
+            .amount
+            .checked_sub(self.invoice_amount)
+    }
+}
+
 impl Event for OutgoingPaymentStarted {
     const MODULE: Option<ModuleKind> = Some(fedimint_lnv2_common::KIND);
     const KIND: EventKind = EventKind::from_static("outgoing-payment-started");
@@ -173,8 +183,7 @@ pub fn compute_lnv2_stats(
             |start_event, success_event, latency| {
                 if start_event.outgoing_contract.payment_image == success_event.payment_image {
                     start_event
-                        .min_contract_amount
-                        .checked_sub(start_event.invoice_amount)
+                        .fee()
                         .map(|fee| (latency.as_millis() as u64, fee))
                 } else {
                     None
@@ -254,3 +263,6 @@ pub fn compute_lnv2_stats(
     let incoming = StructuredPaymentEvents::new(&incoming_success_stats, incoming_failure_stats);
     (outgoing, incoming)
 }
+
+#[cfg(test)]
+mod tests;
