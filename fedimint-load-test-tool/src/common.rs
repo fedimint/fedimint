@@ -425,7 +425,7 @@ pub async fn try_remint_denomination(
         .await_tx_accepted(txid)
         .await
         .map_err(|e| anyhow!("{e}"))?;
-    dbtx.commit_tx().await;
+    dbtx.commit_tx_result().await?;
     for i in 0..quantity {
         let out_point = OutPoint {
             txid,
