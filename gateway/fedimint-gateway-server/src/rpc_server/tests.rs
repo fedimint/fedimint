@@ -11,19 +11,55 @@ use fedimint_core::task::TaskGroup;
 use fedimint_core::util::SafeUrl;
 use fedimint_gateway_common::{
     ChainSource, FederationStatusRequest, FederationStatusResponse, LightningMode,
+    SendOnchainOutcome,
 };
 use fedimint_gateway_ui::IAdminGateway as _;
+use fedimint_lightning::LightningRpcError;
 use fedimint_testing_core::test_dir;
 use tower::ServiceExt as _;
 
 use super::{
     FEDERATION_STATUS_ENDPOINT, GATEWAY_INFO_ENDPOINT, LIQUIDITY_MANAGER_ROUTES, MNEMONIC_ENDPOINT,
-    V1_API_ENDPOINT, is_allowed_not_configured_api, public_routes, routes, strip_v1_prefix,
+    V1_API_ENDPOINT, is_allowed_not_configured_api, public_routes, routes, send_onchain_outcome,
+    strip_v1_prefix,
 };
 use crate::client::GatewayClientBuilder;
 use crate::config::DatabaseBackend;
+use crate::error::AdminGatewayError;
 use crate::iroh_server::{Handlers, handle_request};
 use crate::{Gateway, GatewayState};
+
+#[test]
+fn refused_onchain_send_is_an_answer_only_if_asked_for() {
+    let refused = || {
+        Err(AdminGatewayError::Lightning(
+            LightningRpcError::OnchainSendRefused {
+                failure_reason: "insufficient funds".to_owned(),
+            },
+        ))
+    };
+
+    assert_eq!(
+        send_onchain_outcome(refused(), true).expect("a refusal is an answer"),
+        SendOnchainOutcome::Refused {
+            refused: "insufficient funds".to_owned()
+        }
+    );
+    // Callers that did not ask would take any answer for a sent transaction
+    assert!(send_onchain_outcome(refused(), false).is_err());
+}
+
+#[test]
+fn onchain_send_with_unknown_outcome_is_never_a_refusal() {
+    for report_refusal in [true, false] {
+        let unknown = Err(AdminGatewayError::Lightning(
+            LightningRpcError::FailedToWithdrawOnchain {
+                failure_reason: "connection lost".to_owned(),
+            },
+        ));
+        assert!(send_onchain_outcome(unknown, report_refusal).is_err());
+    }
+}
 
 #[test]
 fn strip_v1_prefix_covers_both_api_mounts() {
