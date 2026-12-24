@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fedimint_connectors::ConnectorRegistry;
@@ -11,6 +12,7 @@ use fedimint_core::module::CORE_CONSENSUS_VERSION;
 use fedimint_core::runtime::spawn;
 use jsonrpsee::RpcModule;
 use jsonrpsee::server::{Server, ServerHandle};
+use jsonrpsee::types::ErrorObjectOwned;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
@@ -62,6 +64,22 @@ fn serve_config(server: Server, config: ClientConfig) -> ServerHandle {
     module
         .register_method(CLIENT_CONFIG_ENDPOINT, |_, config, _| {
             serde_json::to_value(config).expect("config serializes")
+        })
+        .expect("method name is free");
+    server.start(module)
+}
+
+/// Serves `config` like [`serve_config`], but answers the first request with an
+/// error.
+fn serve_config_after_an_error(server: Server, config: ClientConfig) -> ServerHandle {
+    let mut module = RpcModule::new((config, AtomicBool::new(false)));
+    module
+        .register_method(CLIENT_CONFIG_ENDPOINT, |_, (config, asked), _| {
+            if asked.swap(true, Ordering::Relaxed) {
+                Ok(serde_json::to_value(config).expect("config serializes"))
+            } else {
+                Err(ErrorObjectOwned::owned(500, "not ready yet", None::<()>))
+            }
         })
         .expect("method name is free");
     server.start(module)
@@ -180,6 +198,28 @@ async fn waits_for_the_guardian_that_is_up() {
 async fn does_not_wait_for_a_guardian_that_never_answers() {
     let (_listener, silent) = stalled().await;
     assert_downloads(silent, Duration::ZERO).await;
+}
+
+/// One listed guardian never answers and the other fails once: it is asked
+/// again within the same download, without waiting for the silent one.
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_a_guardian_again_while_another_never_answers() {
+    let (_listener, silent) = stalled().await;
+    let (servers, mut addrs) = working(Duration::ZERO).await;
+    addrs.insert(0, silent);
+    let (config, invite) = federation(&addrs);
+    let mut servers = servers.into_iter();
+    let fails_once = servers.next().expect("three guardians work");
+    let _fails_once = serve_config_after_an_error(fails_once, config.clone());
+    let _handles: Vec<_> = servers
+        .map(|server| serve_config(server, config.clone()))
+        .collect();
+    let connectors = connectors().await;
+    let (downloaded, _) =
+        download_from_invite_code_within(&connectors, &invite, Duration::from_secs(10))
+            .await
+            .expect("the guardian that failed once answers the second time");
+    assert_eq!(downloaded, config);
 }
 
 /// One listed guardian refuses and the other never answers: the download fails

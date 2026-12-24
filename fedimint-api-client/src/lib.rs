@@ -45,13 +45,17 @@ fn client_config_download_backoff() -> backoff_util::FibonacciBackoff {
     }
 }
 
-/// How long a client config download may take in all. Retries of guardians that
-/// are down end well before this. It ends the wait for one that accepts the
+/// How long a client config download may take in all, mostly because someone is
+/// waiting for it. It also ends the wait for a guardian that accepts the
 /// connection and then never answers.
-const CLIENT_CONFIG_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+///
+/// All the retries together can take longer than this, so when no listed
+/// guardian works, the error can be [`ClientConfigDownloadError::Timeout`]
+/// rather than what each guardian answered.
+const CLIENT_CONFIG_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Tries to download the [`ClientConfig`], retrying each step up to fourteen
-/// times after the initial attempt before giving up.
+/// times after the initial attempt, and gives up after 30 seconds in all.
 pub async fn download_from_invite_code(
     endpoints: &ConnectorRegistry,
     invite: &InviteCode,
