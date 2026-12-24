@@ -223,4 +223,8 @@ pub enum ClientConfigDownloadError {
         expected: FederationId,
         found: FederationId,
     },
+
+    /// The guardians did not answer within the time allowed for the download.
+    #[error("Timed out downloading the client config after {}s", .0.as_secs())]
+    Timeout(Duration),
 }

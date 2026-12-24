@@ -39,5 +39,9 @@ tracing = { workspace = true }
 assert_matches = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+jsonrpsee = { workspace = true, features = ["server"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread"] }
+
 [lints]
 workspace = true

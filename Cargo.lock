@@ -3108,6 +3108,7 @@ dependencies = [
  "fedimint-metrics",
  "futures",
  "itertools 0.14.0",
+ "jsonrpsee",
  "jsonrpsee-core",
  "lru 0.19.2",
  "rand 0.8.5",
