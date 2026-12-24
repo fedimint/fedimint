@@ -5,7 +5,7 @@ use fedimint_api_client::api::{
     FederationApiExt, FederationError, FederationGeneralError, FederationResult,
     IModuleFederationApi,
 };
-use fedimint_api_client::query::{FilterMapThreshold, ThresholdAgreement};
+use fedimint_api_client::query::FilterMapThreshold;
 use fedimint_core::envs::BitcoinRpcConfig;
 use fedimint_core::module::{ApiAuth, ApiRequestErased, ModuleConsensusVersion};
 use fedimint_core::task::{MaybeSend, MaybeSync};
@@ -140,15 +140,13 @@ where
         let params = ApiRequestErased::new((address, amount.to_sat()));
 
         // Deliberately not `request_current_consensus`. The quote is a pure
-        // function of the ordered consensus log, so peers in sync always agree;
-        // one that has fallen behind never converges, and `ThresholdConsensus`
-        // would re-request it forever while logging nothing at all.
+        // function of the ordered consensus log, so healthy peers disagree only
+        // for the moment between one and the next applying a new feerate or
+        // transaction. A peer that has fallen behind may never converge, and
+        // `ThresholdConsensus` would re-request it forever while logging nothing
+        // at all.
         let quotes = match self
-            .request_with_strategy(
-                ThresholdAgreement::new(self.all_peers().to_num_peers()),
-                PEG_OUT_FEES_ENDPOINT.to_string(),
-                params.clone(),
-            )
+            .request_threshold_agreement(PEG_OUT_FEES_ENDPOINT.to_string(), params.clone())
             .await?
         {
             Ok(fees) => return Ok(fees),

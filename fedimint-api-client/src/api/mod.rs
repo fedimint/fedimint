@@ -54,7 +54,7 @@ use tokio_stream::wrappers::WatchStream;
 use tracing::{debug, instrument, trace, warn};
 
 use crate::metrics::{CLIENT_API_REQUEST_DURATION_SECONDS, CLIENT_API_REQUESTS_TOTAL};
-use crate::query::{QueryStep, QueryStrategy, ThresholdConsensus};
+use crate::query::{QueryStep, QueryStrategy, ThresholdConsensus, threshold_agreement_with_retry};
 
 pub const VERSION_THAT_INTRODUCED_GET_SESSION_STATUS_V2: ApiVersion = ApiVersion::new(0, 5);
 
@@ -344,6 +344,33 @@ pub trait FederationApiExt: IRawFederationApi {
                 QueryStep::Continue => {}
             }
         }
+    }
+
+    /// Returns the answer a threshold of peers agree on. Peers that disagree
+    /// are asked again for up to about two seconds, and if that doesn't
+    /// settle it the latest answer of each is returned as `Err`.
+    ///
+    /// For a value the caller cannot use without an agreement, where
+    /// [`Self::request_current_consensus`] could wait forever for a peer that
+    /// has fallen behind.
+    async fn request_threshold_agreement<Ret>(
+        &self,
+        method: String,
+        params: ApiRequestErased,
+    ) -> FederationResult<Result<Ret, BTreeMap<PeerId, Ret>>>
+    where
+        Ret: DeserializeOwned + Eq + MaybeSend + MaybeSync,
+    {
+        threshold_agreement_with_retry(self.all_peers(), |peer| {
+            let request = self.request_single_peer(method.clone(), params.clone(), peer);
+            async move {
+                request
+                    .await
+                    .inspect_err(|e| e.report_if_unusual(peer, "RequestThresholdAgreement"))
+            }
+        })
+        .await
+        .map_err(|errors| FederationError::peer_errors(method, params.params, errors))
     }
 
     async fn request_current_consensus<Ret>(
