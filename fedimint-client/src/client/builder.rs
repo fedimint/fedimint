@@ -1183,11 +1183,12 @@ impl ClientBuilder {
 
         let client_arc = ClientHandle::new(client_inner);
 
+        // Modules may use the client from `start` on
+        final_client.set(client_iface.clone());
+
         for (_, _, module) in client_arc.modules.iter_modules() {
             module.start().await;
         }
-
-        final_client.set(client_iface.clone());
 
         if !module_recoveries.is_empty() {
             // Sourced from the config so recovering modules (which aren't yet in
