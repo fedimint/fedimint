@@ -12,7 +12,7 @@ fi
 
 if [ ! -e "$FM_DATA_DIR" ]; then
   1>&2 echo "Creating $FM_DATA_DIR"
-  mkdir -p "$FM_DATA_DIR" && chmod 0600 "$FM_DATA_DIR"
+  mkdir -p "$FM_DATA_DIR" && chmod 0700 "$FM_DATA_DIR"
 fi
 
 mkdir -p "$FM_DATA_DIR"
