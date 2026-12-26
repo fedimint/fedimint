@@ -6,11 +6,13 @@ use std::time::Duration;
 use fedimint_core::TransactionId;
 use fedimint_core::core::{Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::encoding::{Decodable, DecodeError, Encodable};
+use fedimint_core::runtime::sleep;
 use fedimint_core::time::duration_since_epoch;
 use fedimint_core::transaction::{Transaction, TransactionSubmissionOutcome};
 use fedimint_core::util::backoff_util::custom_backoff;
-use fedimint_core::util::retry;
-use fedimint_logging::LOG_CLIENT_NET_API;
+use fedimint_core::util::{BoxStream, retry};
+use fedimint_logging::{LOG_CLIENT, LOG_CLIENT_NET_API};
+use futures::StreamExt as _;
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
@@ -329,3 +331,50 @@ pub fn tx_submission_sm_decoder() -> Decoder {
     decoder_builder.with_decodable_type::<TxSubmissionStatesSM>();
     decoder_builder.build()
 }
+
+/// How long to wait before subscribing again to transaction updates whose
+/// stream ended before the transaction was decided.
+const TX_DECISION_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
+
+/// Waits for acceptance or rejection of `txid`.
+///
+/// Each call to `subscribe` must return a fresh stream for the same operation
+/// that replays persisted submission states before delivering live updates. If
+/// a stream ends before a matching decision is found, as it does when it falls
+/// behind the broadcast of state updates, the wait subscribes again after a
+/// delay. A decision that is unavailable from both history and live updates
+/// leaves the wait pending until it is cancelled.
+pub async fn await_tx_decision<'s, F, Fut>(subscribe: F, txid: TransactionId) -> Result<(), String>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = BoxStream<'s, TxSubmissionStatesSM>>,
+{
+    loop {
+        let decision = subscribe()
+            .await
+            .filter_map(|update| {
+                std::future::ready(match update.state {
+                    TxSubmissionStates::Accepted(id) if id == txid => Some(Ok(())),
+                    TxSubmissionStates::Rejected(id, error) if id == txid => Some(Err(error)),
+                    _ => None,
+                })
+            })
+            .next()
+            .await;
+
+        if let Some(decision) = decision {
+            return decision;
+        }
+
+        warn!(
+            target: LOG_CLIENT,
+            %txid,
+            "The transaction update stream ended before the transaction was decided, subscribing again"
+        );
+
+        sleep(TX_DECISION_RESUBSCRIBE_DELAY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;

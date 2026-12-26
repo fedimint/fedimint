@@ -22,10 +22,11 @@ use std::time::Duration;
 use async_stream::stream;
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1;
-use db::{DbKeyPrefix, GatewayKey, IncomingContractStreamIndexKey};
+use db::{DbKeyPrefix, GatewayKey, IncomingContractStreamIndexKey, LegacyReceiveEventKey};
 use fedimint_api_client::api::{DynModuleApi, ServerError};
 use fedimint_client_module::error::{
-    ClientModuleError, InsufficientBalanceError, OperationLookupError, TransactionSubmitError,
+    ClientModuleError, InsufficientBalanceError, OperationAlreadyExistsError, OperationLookupError,
+    TransactionSubmitError,
 };
 use fedimint_client_module::module::init::{ClientModuleInit, ClientModuleInitArgs};
 use fedimint_client_module::module::recovery::NoModuleBackup;
@@ -35,13 +36,13 @@ use fedimint_client_module::secret::DeriveableSecretClientExt;
 use fedimint_client_module::sm::{Context, DynState, ModuleNotifier, State, StateTransition};
 use fedimint_client_module::transaction::{
     ClientOutput, ClientOutputBundle, ClientOutputSM, FeeQuote, FeeQuoteRequest,
-    TransactionBuilder, max_affordable_send_amount,
+    TransactionBuilder, TxSubmissionStates, await_tx_decision, max_affordable_send_amount,
 };
 use fedimint_client_module::{DynGlobalClientContext, sm_enum_variant_translation};
 use fedimint_core::bolt11::{currency_for_network, currency_matches_network};
 use fedimint_core::config::FederationId;
 use fedimint_core::core::{Account, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
-use fedimint_core::db::{DatabaseTransaction, IDatabaseTransactionOpsCoreTyped};
+use fedimint_core::db::{DatabaseError, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::{
     AmountUnit, Amounts, ApiAuth, ApiVersion, CommonModuleInit, ModuleCommon, ModuleInit,
@@ -77,7 +78,7 @@ use tracing::warn;
 use crate::api::LightningFederationApi;
 use crate::events::SendPaymentEvent;
 use crate::htlc::{CreateHtlcOperationMeta, SpendHtlcOperationMeta};
-use crate::receive_sm::{ReceiveSMCommon, ReceiveSMState, ReceiveStateMachine};
+pub use crate::receive_sm::{ReceiveSMCommon, ReceiveSMState, ReceiveStateMachine};
 use crate::send_sm::{SendSMCommon, SendSMState, SendStateMachine};
 
 /// Number of blocks until outgoing lightning contracts times out and user
@@ -208,7 +209,7 @@ pub type SendResult = Result<OperationId, SendPaymentError>;
 ///     Pending -- payment is confirmed --> Claiming
 ///     Pending -- invoice expires --> Expired
 ///     Claiming -- ecash is minted --> Claimed
-///     Claiming -- minting ecash fails --> Failure
+///     Claiming -- the claim is rejected or minting ecash fails --> Failure
 /// ```
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ReceiveOperationState {
@@ -220,7 +221,11 @@ pub enum ReceiveOperationState {
     Claiming,
     /// The payment has been successful.
     Claimed,
-    /// Either a programming error has occurred or the federation is malicious.
+    /// The claim was rejected, a programming error has occurred, or the
+    /// federation is malicious. When the claim was rejected and the contract
+    /// is still unspent - it is not when another client derived from the same
+    /// seed claimed it first - the operation can be re-driven with
+    /// [`LightningClientModule::reclaim_receive`].
     Failure,
     /// The contract is worth less than the federation charges to claim it, so
     /// it was left unclaimed. Reachable without any payment request of ours:
@@ -235,7 +240,11 @@ pub enum FinalReceiveOperationState {
     Expired,
     /// The payment has been successful.
     Claimed,
-    /// Either a programming error has occurred or the federation is malicious.
+    /// The claim was rejected, a programming error has occurred, or the
+    /// federation is malicious. When the claim was rejected and the contract
+    /// is still unspent - it is not when another client derived from the same
+    /// seed claimed it first - the operation can be re-driven with
+    /// [`LightningClientModule::reclaim_receive`].
     Failure,
     /// The contract is worth less than the federation charges to claim it, so
     /// it was left unclaimed.
@@ -1499,7 +1508,7 @@ impl LightningClientModule {
         operation_id: OperationId,
     ) -> Result<UpdateStreamOrOutcome<ReceiveOperationState>, OperationLookupError> {
         let operation = self.client_ctx.get_operation(operation_id).await?;
-        let mut stream = self.notifier.subscribe(operation_id).await;
+        let notifier = self.notifier.clone();
         let client_ctx = self.client_ctx.clone();
 
         Ok(self.client_ctx.outcome_or_updates(&operation, operation_id, |state| match state {
@@ -1510,11 +1519,27 @@ impl LightningClientModule {
                 | ReceiveOperationState::Uneconomical => true,
             }, move || {
             stream! {
+                let mut pending_yielded = false;
+                let mut claiming_yielded = false;
+
                 loop {
-                    if let Some(LightningClientStateMachines::Receive(state)) = stream.next().await {
+                    let mut stream = notifier.subscribe(operation_id).await;
+                    while let Some(update) = stream.next().await {
+                        let LightningClientStateMachines::Receive(state) = update else {
+                            continue;
+                        };
                         match state.state {
-                            ReceiveSMState::Pending => yield ReceiveOperationState::Pending,
-                            ReceiveSMState::Claiming(out_points) => {
+                            ReceiveSMState::Pending => {
+                                if !pending_yielded && !claiming_yielded {
+                                    pending_yielded = true;
+                                    yield ReceiveOperationState::Pending;
+                                }
+                            },
+                            // Records written before the claim transaction was
+                            // watched for rejection are terminal at claiming, so
+                            // the outcome is resolved from the primary module
+                            // outputs as it was when they were written.
+                            ReceiveSMState::ClaimingLegacy(out_points) => {
                                 yield ReceiveOperationState::Claiming;
 
                                 if client_ctx.await_primary_module_outputs(operation_id, out_points).await.is_ok() {
@@ -1522,6 +1547,28 @@ impl LightningClientModule {
                                 } else {
                                     yield ReceiveOperationState::Failure;
                                 }
+                                return;
+                            },
+                            // The state machine enters this state exactly once,
+                            // but the notifier can replay a state, so it may be
+                            // observed multiple times; it is reported only once.
+                            ReceiveSMState::Claiming { .. } => {
+                                if !claiming_yielded {
+                                    claiming_yielded = true;
+
+                                    yield ReceiveOperationState::Claiming;
+                                }
+                            },
+                            ReceiveSMState::Claimed { change } => {
+                                if client_ctx.await_primary_module_outputs(operation_id, change.into_iter().collect()).await.is_ok() {
+                                    yield ReceiveOperationState::Claimed;
+                                } else {
+                                    yield ReceiveOperationState::Failure;
+                                }
+                                return;
+                            },
+                            ReceiveSMState::Failed => {
+                                yield ReceiveOperationState::Failure;
                                 return;
                             },
                             ReceiveSMState::Expired => {
@@ -1534,6 +1581,8 @@ impl LightningClientModule {
                             }
                         }
                     }
+                    // A lagged broadcast ends this stream. The next subscription
+                    // replays persisted states, including any terminal transition.
                 }
             }
         }))
@@ -1570,6 +1619,169 @@ impl LightningClientModule {
         }
 
         Ok(final_state.expect("Stream contains one final state"))
+    }
+
+    /// Starts a new state machine that retries claiming the incoming contract
+    /// of a receive operation whose claim transaction was rejected.
+    ///
+    /// A rejected claim does not spend the incoming contract. While the
+    /// receive operation reports [`ReceiveOperationState::Failure`], this
+    /// method can retry claiming a contract that is still unspent with the
+    /// keys recorded in the original state machine. The retry still has to
+    /// cover the claim fees, and ends [`ReceiveOperationState::Uneconomical`]
+    /// if it cannot. If another client derived from the same seed already
+    /// claimed the contract, the new claim is rejected and the new operation
+    /// fails the same way. Current clients
+    /// fail the receive visibly when the claim is rejected; clients from
+    /// before the claim transaction was watched parked such operations
+    /// permanently instead. This method re-drives both: it verifies the
+    /// recorded claim transaction was indeed rejected, then starts a fresh
+    /// receive state machine for the same contract under a new operation
+    /// id, which resubmits the claim if the contract is still unclaimed.
+    /// Subscribe to the returned operation id to observe the result. The
+    /// new operation acts on the same account as the original one.
+    ///
+    /// This is a local state-history recovery tool: it requires the client DB
+    /// to still contain the original operation's state-machine history. It
+    /// does not recover seed-only restores where that history is unavailable.
+    ///
+    /// Repeated calls start independent reclaim attempts. This is intentional:
+    /// this is a manual break-glass recovery path, and concurrent attempts
+    /// race through the normal federation transaction validation, so at most
+    /// one of them can claim the contract.
+    ///
+    /// Legacy receives logged a payment event when the claim was submitted.
+    /// A successful reclaim of that receive preserves the original event as
+    /// the sole receipt, including when a failed reclaim is retried.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a [`ReclaimReceiveError`] if the original operation is not a
+    /// lightning receive, if its receive state machine is still active, if it
+    /// did not fail with a rejected claim transaction, if its state-machine
+    /// history is unavailable, or if the recorded claim transaction cannot be
+    /// verified from its transaction history. If the recorded claim is still
+    /// actively submitting, this waits for its decision.
+    pub async fn reclaim_receive(
+        &self,
+        original_operation_id: OperationId,
+    ) -> Result<OperationId, ReclaimReceiveError> {
+        let operation = self.client_ctx.get_operation(original_operation_id).await?;
+
+        let active_states = self
+            .client_ctx
+            .get_own_operation_active_states(original_operation_id)
+            .await;
+
+        if active_states
+            .iter()
+            .any(|(state, _)| matches!(state, LightningClientStateMachines::Receive(_)))
+        {
+            return Err(ReclaimReceiveError::StillActive);
+        }
+
+        let receive_sm = self
+            .client_ctx
+            .get_own_operation_inactive_states(original_operation_id)
+            .await
+            .into_iter()
+            .find_map(|(state, _)| match state {
+                LightningClientStateMachines::Receive(receive_sm)
+                    if matches!(
+                        receive_sm.state,
+                        ReceiveSMState::ClaimingLegacy(..) | ReceiveSMState::Failed
+                    ) =>
+                {
+                    Some(receive_sm)
+                }
+                _ => None,
+            })
+            .ok_or(ReclaimReceiveError::NotReclaimable)?;
+
+        let legacy_claim = matches!(&receive_sm.state, ReceiveSMState::ClaimingLegacy(..));
+        if let ReceiveSMState::ClaimingLegacy(out_points) = &receive_sm.state {
+            let claim_txid = out_points
+                .first()
+                .ok_or(ReclaimReceiveError::NoClaimChange)?
+                .txid;
+
+            let claim_accepted = match self
+                .client_ctx
+                .get_transaction_submission_state(original_operation_id, claim_txid)
+                .await
+            {
+                Some(TxSubmissionStates::Accepted(_)) => true,
+                Some(TxSubmissionStates::Rejected(..)) => false,
+                Some(TxSubmissionStates::Created(_)) => await_tx_decision(
+                    || async {
+                        self.client_ctx
+                            .transaction_updates(original_operation_id)
+                            .await
+                            .update_stream
+                    },
+                    claim_txid,
+                )
+                .await
+                .is_ok(),
+                // A historical RPC error could have occurred while waiting for
+                // acceptance. Only a rejection of this transaction permits a reclaim.
+                _ => return Err(ReclaimReceiveError::ClaimUndecided),
+            };
+            if claim_accepted {
+                return Err(ReclaimReceiveError::ClaimAccepted);
+            }
+        }
+
+        // The original operation meta is reused such that the fee reported by
+        // the receive payment event stays correct for the reclaimed contract.
+        let operation_meta = operation
+            .try_meta::<LightningOperationMeta>()
+            .map_err(ReclaimReceiveError::Meta)?;
+
+        let reclaim_operation_id = OperationId::new_random();
+
+        let receive_sm = LightningClientStateMachines::Receive(ReceiveStateMachine {
+            common: ReceiveSMCommon {
+                operation_id: reclaim_operation_id,
+                ..receive_sm.common
+            },
+            state: ReceiveSMState::Pending,
+        });
+
+        // The claim keys were derived for the original operation's account, so
+        // the reclaim acts on that account too.
+        let db = self.client_ctx.module_db();
+        let mut dbtx = db.begin_transaction().await;
+
+        if legacy_claim
+            || dbtx
+                .get_value(&LegacyReceiveEventKey(original_operation_id))
+                .await
+                .is_some()
+        {
+            dbtx.insert_new_entry(&LegacyReceiveEventKey(reclaim_operation_id), &())
+                .await;
+        }
+
+        let account = self
+            .client_ctx
+            .operation_account_dbtx(&mut dbtx.to_ref_nc(), original_operation_id)
+            .await;
+
+        self.client_ctx
+            .manual_operation_start_dbtx(
+                &mut dbtx.to_ref_nc(),
+                reclaim_operation_id,
+                account,
+                LightningCommonInit::KIND.as_str(),
+                operation_meta,
+                vec![self.client_ctx.make_dyn_state(receive_sm)],
+            )
+            .await?;
+
+        dbtx.commit_tx_result().await?;
+
+        Ok(reclaim_operation_id)
     }
 
     /// Generate an lnurl for the client. You can optionally specify a gateway
@@ -1859,6 +2071,42 @@ pub enum ReceiveWithTermsError {
     /// Any failure [`LightningClientModule::receive`] can report.
     #[error(transparent)]
     Receive(#[from] ReceiveError),
+}
+
+/// A failure of [`LightningClientModule::reclaim_receive`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ReclaimReceiveError {
+    /// The original operation could not be looked up.
+    #[error(transparent)]
+    Operation(#[from] OperationLookupError),
+    /// The original receive still has running state machines, so it is
+    /// already trying to claim and a second attempt would race it.
+    #[error("Cannot reclaim an active lightning receive")]
+    StillActive,
+    /// The original operation has no receive that failed with a rejected
+    /// claim transaction in its state-machine history.
+    #[error("The operation did not fail with a rejected claim transaction")]
+    NotReclaimable,
+    /// The recorded legacy claim has no change outputs, so its transaction
+    /// cannot be identified.
+    #[error("The recorded claim transaction created no change")]
+    NoClaimChange,
+    /// The recorded claim's outcome cannot be established from its history.
+    #[error("The recorded claim transaction has no definitive outcome in local history")]
+    ClaimUndecided,
+    /// The recorded claim transaction was accepted, so the receive settled.
+    #[error("The recorded claim transaction was accepted; there is nothing to reclaim")]
+    ClaimAccepted,
+    /// The original operation's metadata could not be read.
+    #[error("Invalid lightning operation metadata")]
+    Meta(#[source] serde_json::Error),
+    /// An operation for the reclaim attempt already exists.
+    #[error(transparent)]
+    OperationAlreadyExists(#[from] OperationAlreadyExistsError),
+    /// The reclaim operation could not be committed to the database.
+    #[error("Failed to commit the reclaim operation")]
+    Database(#[from] DatabaseError),
 }
 
 #[derive(Error, Debug, Clone, Eq, PartialEq)]

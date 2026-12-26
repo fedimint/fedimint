@@ -4169,6 +4169,7 @@ dependencies = [
  "fedimint-api-client",
  "fedimint-client",
  "fedimint-client-module",
+ "fedimint-connectors",
  "fedimint-core",
  "fedimint-dummy-client",
  "fedimint-dummy-common",

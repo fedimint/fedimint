@@ -420,6 +420,10 @@ async fn test_client_db_migrations() -> anyhow::Result<()> {
                             "the stream index must round-trip unchanged, got {index}"
                         );
                     }
+                    db::DbKeyPrefix::LegacyReceiveEvent => {
+                        // This marker is written by reclaim, so it is absent
+                        // from the v0 snapshot.
+                    }
                     db::DbKeyPrefix::ExternalReservedStart
                     | db::DbKeyPrefix::CoreInternalReservedStart
                     | db::DbKeyPrefix::CoreInternalReservedEnd => {
