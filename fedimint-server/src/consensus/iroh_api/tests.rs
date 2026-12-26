@@ -281,17 +281,20 @@ async fn parked_handler_is_dropped_when_its_own_request_is_abandoned() -> anyhow
     let (send_stream, recv_stream) = pair.server.accept_bi().await?;
 
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let handler_task = tokio::spawn(handle_iroh_api_stream(
-        send_stream,
-        recv_stream,
-        permit,
-        IrohApiListener::Default,
-        |request| async move {
-            assert_eq!(request, b"request");
-            started_tx.send(()).expect("test is still waiting");
-            pending().await
-        },
-    ));
+    let handler_task = fedimint_core::runtime::spawn(
+        "iroh-api-stream-test",
+        handle_iroh_api_stream(
+            send_stream,
+            recv_stream,
+            permit,
+            IrohApiListener::Default,
+            |request| async move {
+                assert_eq!(request, b"request");
+                started_tx.send(()).expect("test is still waiting");
+                pending().await
+            },
+        ),
+    );
     tokio::time::timeout(TEST_TIMEOUT, started_rx)
         .await
         .context("responder never started")??;
@@ -322,13 +325,16 @@ async fn blocked_response_write_is_cancelled_when_the_response_is_abandoned() ->
     client_send.write_all(b"request").await?;
     client_send.finish()?;
     let (send_stream, recv_stream) = pair.server.accept_bi().await?;
-    let handler_task = tokio::spawn(handle_iroh_api_stream(
-        send_stream,
-        recv_stream,
-        permit,
-        IrohApiListener::Default,
-        |_| async { Ok(vec![b'x'; 2 * RESPONSE_WINDOW as usize]) },
-    ));
+    let handler_task = fedimint_core::runtime::spawn(
+        "iroh-api-stream-test",
+        handle_iroh_api_stream(
+            send_stream,
+            recv_stream,
+            permit,
+            IrohApiListener::Default,
+            |_| async { Ok(vec![b'x'; 2 * RESPONSE_WINDOW as usize]) },
+        ),
+    );
 
     // A response byte proves the write has started. The remaining response
     // still exceeds the credit advertised by the client.
