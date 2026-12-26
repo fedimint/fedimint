@@ -12,6 +12,7 @@ use fedimint_core::time::duration_since_epoch;
 use fedimint_core::util::FmtCompact;
 use fedimint_core::{Amount, OutPoint};
 use fedimint_lnv2_common::contracts::{IncomingContract, fee_from_expiration};
+use fedimint_lnv2_common::gateway_api::PaymentFee;
 use fedimint_lnv2_common::{ContractId, LightningInput, LightningInputV0};
 use fedimint_logging::LOG_CLIENT_MODULE_LNV2;
 use tokio::sync::{Semaphore, watch};
@@ -226,9 +227,7 @@ impl ReceiveStateMachine {
             // invoices; lnurl receives have no invoice on the client (and no
             // operation), so the fee is recovered from the fee-encoded expiration.
             Ok(LightningOperationMeta::Receive(meta)) => meta.gateway_fee(),
-            _ => Amount::from_msats(fee_from_expiration(
-                old_state.common.contract.commitment.expiration_or_fee,
-            )),
+            _ => encoded_gateway_fee(&old_state.common.contract),
         };
 
         // Log event when receive completes successfully
@@ -248,6 +247,19 @@ impl ReceiveStateMachine {
             .await;
 
         old_state.update(ReceiveSMState::Claiming(change_range.into_iter().collect()))
+    }
+}
+
+/// The gateway fee encoded in the contract's expiration, or zero if it holds
+/// none: whoever funds a contract chooses the expiration, and that of an
+/// invoice is a time.
+fn encoded_gateway_fee(contract: &IncomingContract) -> Amount {
+    let amount = contract.commitment.amount;
+    let fee = Amount::from_msats(fee_from_expiration(contract.commitment.expiration_or_fee));
+
+    match amount.checked_add(fee) {
+        Some(invoiced) if fee <= PaymentFee::RECEIVE_FEE_LIMIT.fee(invoiced.msats) => fee,
+        _ => Amount::ZERO,
     }
 }
 

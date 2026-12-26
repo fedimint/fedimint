@@ -50,7 +50,7 @@ use fedimint_core::module::{
 use fedimint_core::secp256k1::SECP256K1;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::time::duration_since_epoch;
-use fedimint_core::util::backoff_util::{self, custom_backoff};
+use fedimint_core::util::backoff_util::{self, api_networking_backoff, custom_backoff};
 use fedimint_core::util::{self as util, FmtCompact as _, SafeUrl};
 use fedimint_core::{Amount, PeerId, apply, async_trait_maybe_send, runtime};
 use fedimint_derive_secret::{ChildId, DerivableSecret};
@@ -1195,7 +1195,11 @@ impl LightningClientModule {
         // Quoting the claim against this federation's fee consensus is exact, where a
         // fixed floor is either too permissive or too strict depending on how the
         // federation is configured.
-        if !self.is_worth_claiming(account, contract_amount).await {
+        if !self
+            .is_worth_claiming(account, contract_amount)
+            .await
+            .unwrap_or(false)
+        {
             return Err(ReceiveError::AmountTooSmall);
         }
 
@@ -1347,13 +1351,21 @@ impl LightningClientModule {
     /// actual claim - the lightning input fee at this federation's fee
     /// consensus, the change the primary module has to mint, and the
     /// sub-denomination remainder that cannot be minted at all - rather than
-    /// assuming a floor. A quote that fails outright is the same verdict: the
+    /// assuming a floor. A quote that lacks funds is the same verdict: the
     /// claim spends the contract as the transaction's only input, so a fee
     /// larger than the contract leaves a transaction that cannot be balanced.
-    async fn is_worth_claiming(&self, account: Account, amount: Amount) -> bool {
+    /// Any other error says nothing about the contract.
+    async fn is_worth_claiming(
+        &self,
+        account: Account,
+        amount: Amount,
+    ) -> Result<bool, TransactionSubmitError> {
         match self.receive_fee_quote(account, amount).await {
-            Ok(quote) => quote.total().get_bitcoin() < amount,
-            Err(_) => false,
+            Ok(quote) => Ok(quote.total().get_bitcoin() < amount),
+            Err(err) if err.is_insufficient_funds() => Ok(false),
+            // The primary module will never hold a balance for this account
+            Err(TransactionSubmitError::AccountNotSupported { .. }) => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -1683,9 +1695,9 @@ impl LightningClientModule {
         );
     }
 
-    /// Reads the next incoming contracts the federation funded, starts a
-    /// receive for those paid to our lnurl, and wakes the receives of those we
-    /// already wait for.
+    /// Reads the next incoming contracts the federation funded, wakes the
+    /// receives of those we already wait for, and starts a receive for the
+    /// others that are ours.
     async fn receive_funded_contracts(&self, custom_meta: Value) {
         // Read the stream cursor with a short-lived transaction. It must NOT stay open
         // across the long-poll below: RocksDB's optimistic transactions validate a
@@ -1715,9 +1727,7 @@ impl LightningClientModule {
             let operation_id = OperationId::from_encodable(contract);
 
             if !self.client_ctx.operation_exists(operation_id).await
-                && !self
-                    .start_lnurl_receive(contract, custom_meta.clone())
-                    .await
+                && !self.start_receive(contract, custom_meta.clone()).await
             {
                 continue;
             }
@@ -1743,43 +1753,52 @@ impl LightningClientModule {
     }
 
     /// Starts a receive for a funded contract nobody waits for yet, if it is
-    /// paid to the lnurl of one of our accounts. Returns whether it did.
-    async fn start_lnurl_receive(&self, contract: &IncomingContract, custom_meta: Value) -> bool {
+    /// paid to the lnurl of one of our accounts or to an invoice that another
+    /// client with our secret created, such as this wallet before it was
+    /// restored. Returns whether it did.
+    async fn start_receive(&self, contract: &IncomingContract, custom_meta: Value) -> bool {
         // The stream carries every incoming contract the federation funded, and
-        // anyone can address one to a published lnurl key. Trialling each account's
-        // key both finds the one the contract is locked to and establishes that it
+        // anyone can address one to a published lnurl key. Trialling the keys of each
+        // account both finds the one the contract is locked to and establishes that it
         // is ours at all, before quoting - recovering the keys is local arithmetic,
         // the quote reads the wallet. The stream and its cursor are shared, so an
-        // extra account costs one more trial decryption per contract rather than
+        // extra account costs two more trial decryptions per contract rather than
         // another sweep.
-        let account = runtime::spawn_blocking({
-            let keys = self.keys.map(|keys| keys.lnurl_keypair.secret_key());
+        let key = runtime::spawn_blocking({
+            let keys = self.keys;
             let tpe_agg_pk = self.cfg.tpe_agg_pk;
             let contract = contract.clone();
 
             move || {
-                Account::ALL.into_iter().find(|account| {
-                    recover_contract_keys(
-                        keys[usize::from(account.index())],
-                        &tpe_agg_pk,
-                        &contract,
-                    )
-                    .is_some()
-                })
+                Account::ALL
+                    .into_iter()
+                    .flat_map(|account| {
+                        let keys = keys[usize::from(account.index())];
+                        [keys.lnurl_keypair, keys.keypair]
+                            .map(|keypair| (account, keypair.secret_key()))
+                    })
+                    .find(|(_, sk)| recover_contract_keys(*sk, &tpe_agg_pk, &contract).is_some())
             }
         })
         .await;
 
-        let Some(account) = account else {
+        let Some((account, sk)) = key else {
             return false;
         };
 
         // Skip the contracts the claim fee would swallow, so that unsolicited dust
-        // never becomes an operation in the first place.
-        if !self
-            .is_worth_claiming(account, contract.commitment.amount)
-            .await
-        {
+        // never becomes an operation in the first place. Without a verdict the
+        // contract must not be passed over, there may be no primary module until a
+        // recovery is complete.
+        let is_worth_claiming = util::retry(
+            "quote-incoming-contract-claim",
+            api_networking_backoff(),
+            || self.is_worth_claiming(account, contract.commitment.amount),
+        )
+        .await
+        .expect("Retries until it succeeds");
+
+        if !is_worth_claiming {
             warn!(
                 target: LOG_CLIENT_MODULE_LNV2,
                 amount = %contract.commitment.amount,
@@ -1789,9 +1808,11 @@ impl LightningClientModule {
             return false;
         }
 
+        // Only the client that created an invoice knows it, so its payment is
+        // recorded like one to our lnurl
         self.receive_incoming_contract(
             account,
-            self.keys(account).lnurl_keypair.secret_key(),
+            sk,
             contract.clone(),
             LightningOperationMeta::LnurlReceive(LnurlReceiveOperationMeta {
                 contract: contract.clone(),

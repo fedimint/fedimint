@@ -20,6 +20,7 @@ use fedimint_client_module::error::{ClientModuleError, ModuleLookupError, Operat
 use fedimint_client_module::module::ClientModule;
 use fedimint_core::base32::{FEDIMINT_PREFIX, decode_prefixed};
 use fedimint_core::core::{Account, IntoDynInstance, OperationId};
+use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::encoding::Encodable as _;
 use fedimint_core::module::{AmountUnit, Amounts};
 use fedimint_core::secp256k1::rand::rngs::OsRng;
@@ -42,7 +43,9 @@ use fedimint_lnv2_client::{
     ReceiveOperationState, ReceiveWithTermsError, SelectGatewayError, SendOperationState,
     SendPaymentError, SendWithTermsError, SpendableAmountError,
 };
-use fedimint_lnv2_common::contracts::{IncomingContract, OutgoingContract, PaymentImage};
+use fedimint_lnv2_common::contracts::{
+    IncomingContract, OutgoingContract, PaymentImage, fee_encoded_expiration,
+};
 use fedimint_lnv2_common::gateway_api::PaymentFee;
 use fedimint_lnv2_common::lnurl::LnurlRequest;
 use fedimint_lnv2_common::{
@@ -1247,6 +1250,7 @@ fn incoming_contract_for(
     recipient_pk: PublicKey,
     aggregate_pk: AggregatePublicKey,
     amount: Amount,
+    expiration: u64,
 ) -> IncomingContract {
     let (ephemeral_tweak, ephemeral_pk) = tweak::generate(recipient_pk);
 
@@ -1271,7 +1275,7 @@ fn incoming_contract_for(
         preimage,
         PaymentImage::Hash(preimage.consensus_hash()),
         amount,
-        duration_since_epoch().as_secs().saturating_add(3600),
+        expiration,
         claim_pk,
         mock::gateway_keypair().public_key(),
         ephemeral_pk,
@@ -1292,6 +1296,10 @@ async fn published_lnurl_request(client: &ClientHandleArc) -> anyhow::Result<Lnu
     let payload = url.rsplit("pay/").next().expect("Url carries a payload");
 
     Ok(decode_prefixed(FEDIMINT_PREFIX, payload)?)
+}
+
+fn in_one_hour() -> u64 {
+    duration_since_epoch().as_secs().saturating_add(3600)
 }
 
 /// Funds `contract` straight from `funder`'s balance. No gateway is involved:
@@ -1350,7 +1358,12 @@ async fn unsolicited_dust_contract_does_not_wedge_the_client() -> anyhow::Result
     // Everything the attacker needs is in what the victim publishes.
     let request = published_lnurl_request(&victim).await?;
 
-    let dust = incoming_contract_for(request.recipient_pk, request.aggregate_pk, msats(1));
+    let dust = incoming_contract_for(
+        request.recipient_pk,
+        request.aggregate_pk,
+        msats(1),
+        in_one_hour(),
+    );
     fund_incoming_contract(&attacker, &dust).await?;
 
     // A second, claimable contract behind the dust one. Waiting for its operation
@@ -1360,6 +1373,7 @@ async fn unsolicited_dust_contract_does_not_wedge_the_client() -> anyhow::Result
         request.recipient_pk,
         request.aggregate_pk,
         Amount::from_sats(100),
+        in_one_hour(),
     );
     fund_incoming_contract(&attacker, &claimable).await?;
 
@@ -1557,10 +1571,23 @@ async fn assert_lnurl_payment_arrives(
     client: &ClientHandleArc,
 ) -> anyhow::Result<()> {
     let request = published_lnurl_request(client).await?;
-    let contract = incoming_contract_for(request.recipient_pk, request.aggregate_pk, sats(100));
+    let contract = incoming_contract_for(
+        request.recipient_pk,
+        request.aggregate_pk,
+        sats(100),
+        in_one_hour(),
+    );
     fund_incoming_contract(payer, &contract).await?;
 
-    let operation = OperationId::from_encodable(&contract);
+    assert_claims_untracked(client, &contract).await
+}
+
+/// Waits until `client` claimed a funded contract it had no operation for.
+async fn assert_claims_untracked(
+    client: &ClientHandleArc,
+    contract: &IncomingContract,
+) -> anyhow::Result<()> {
+    let operation = OperationId::from_encodable(contract);
     let state = fedimint_core::runtime::timeout(Duration::from_secs(30), async {
         while !client.operation_exists(operation).await {
             fedimint_core::runtime::sleep(Duration::from_millis(100)).await;
@@ -1573,7 +1600,7 @@ async fn assert_lnurl_payment_arrives(
             .map_err(anyhow::Error::from)
     })
     .await
-    .context("Lnurl payment did not arrive")??;
+    .context("Payment did not arrive")??;
 
     assert_eq!(state, FinalReceiveOperationState::Claimed);
 
@@ -1596,7 +1623,12 @@ async fn funded_contracts_wait_for_a_slow_client_setup() -> anyhow::Result<()> {
     // Somebody else's contract is already in the stream, too small for its owner
     // to claim it
     let request = published_lnurl_request(&payer).await?;
-    let contract = incoming_contract_for(request.recipient_pk, request.aggregate_pk, msats(1));
+    let contract = incoming_contract_for(
+        request.recipient_pk,
+        request.aggregate_pk,
+        msats(1),
+        in_one_hour(),
+    );
     fund_incoming_contract(&payer, &contract).await?;
 
     let db = FaultyDatabase::default();
@@ -1628,6 +1660,99 @@ async fn lnurl_receive_survives_a_failed_commit() -> anyhow::Result<()> {
     assert!(faults.operation_start_failed(), "No commit failed");
 
     assert_lnurl_payment_arrives(&payer, &client).await
+}
+
+/// A wallet restored from its secret claims the invoices it created before,
+/// whether they are paid before or after it is restored.
+#[tokio::test(flavor = "multi_thread")]
+async fn restored_client_claims_invoices_created_before() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_degraded().await;
+    let payer = fed.new_client().await;
+
+    payer
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(10_000), AmountUnit::BITCOIN)
+        .await;
+
+    let lost = fed
+        .join_client_with_db(MemDatabase::new().into(), root_secret())
+        .await;
+    let paid_before = open_receive(&lost, 3600).await?.1;
+    let paid_after = open_receive(&lost, 3600).await?.1;
+    drop(lost);
+
+    fund_incoming_contract(&payer, &paid_before).await?;
+
+    let restored = fed
+        .join_client_with_db(MemDatabase::new().into(), root_secret())
+        .await;
+    let mut events = pin!(ln_event_stream(&restored));
+
+    assert_claims_untracked(&restored, &paid_before).await?;
+
+    fund_incoming_contract(&payer, &paid_after).await?;
+    assert_claims_untracked(&restored, &paid_after).await?;
+
+    // The restored wallet cannot know what the gateway charged
+    for contract in [paid_before, paid_after] {
+        assert_eq!(
+            events.next().await,
+            Some(LnEvent::Receive(ReceivePaymentEvent {
+                operation_id: OperationId::from_encodable(&contract),
+                amount: contract.commitment.amount,
+                fee: Amount::ZERO,
+                account: Account::Primary,
+            }))
+        );
+    }
+
+    Ok(())
+}
+
+/// The gateway fee of an lnurl receive is taken from the contract's expiration,
+/// but only if it can be one: whoever funds the contract chooses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn lnurl_receive_reports_only_plausible_gateway_fees() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let payer = fed.new_client().await;
+
+    payer
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(10_000), AmountUnit::BITCOIN)
+        .await;
+
+    let request = published_lnurl_request(&client).await?;
+    let mut events = pin!(ln_event_stream(&client));
+
+    for (expiration, fee) in [
+        (fee_encoded_expiration(2_500), msats(2_500)),
+        (fee_encoded_expiration(100_000_000), Amount::ZERO),
+        (in_one_hour(), Amount::ZERO),
+    ] {
+        let contract = incoming_contract_for(
+            request.recipient_pk,
+            request.aggregate_pk,
+            sats(100),
+            expiration,
+        );
+        fund_incoming_contract(&payer, &contract).await?;
+        assert_claims_untracked(&client, &contract).await?;
+
+        assert_eq!(
+            events.next().await,
+            Some(LnEvent::Receive(ReceivePaymentEvent {
+                operation_id: OperationId::from_encodable(&contract),
+                amount: sats(100) + fee,
+                fee,
+                account: Account::Primary,
+            }))
+        );
+    }
+
+    Ok(())
 }
 
 fn root_secret() -> RootSecret {
