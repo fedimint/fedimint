@@ -36,7 +36,7 @@ use fedimint_client_module::secret::DeriveableSecretClientExt;
 use fedimint_client_module::sm::{Context, DynState, ModuleNotifier, State, StateTransition};
 use fedimint_client_module::transaction::{
     ClientOutput, ClientOutputBundle, ClientOutputSM, FeeQuote, FeeQuoteRequest,
-    TransactionBuilder, TxSubmissionStates, max_affordable_send_amount,
+    TransactionBuilder, TxSubmissionStates, await_tx_decision, max_affordable_send_amount,
 };
 use fedimint_client_module::{DynGlobalClientContext, sm_enum_variant_translation};
 use fedimint_core::bolt11::{currency_for_network, currency_matches_network};
@@ -1712,7 +1712,7 @@ impl LightningClientModule {
             {
                 Some(TxSubmissionStates::Accepted(_)) => true,
                 Some(TxSubmissionStates::Rejected(..)) => false,
-                Some(TxSubmissionStates::Created(_)) => receive_sm::await_tx_decision(
+                Some(TxSubmissionStates::Created(_)) => await_tx_decision(
                     || async {
                         self.client_ctx
                             .transaction_updates(original_operation_id)
