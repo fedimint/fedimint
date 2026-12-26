@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::db::{
-    Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped as _, IRawDatabaseExt as _,
-    NonCommittable,
+    Database, DatabaseError, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped as _,
+    IRawDatabaseExt as _, NonCommittable,
 };
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::runtime::sleep;
@@ -24,6 +24,8 @@ use super::{
     run_event_log_ordering_task, trim_trimable_log,
 };
 use crate::{EventLogNonTrimableTracker, EventLogTrackerError};
+
+mod failing_commit;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Encodable, Decodable)]
 pub struct TestEventLogIdKey;
@@ -94,6 +96,38 @@ impl EventLogNonTrimableTracker for FailingTracker {
             return Err(EventLogTrackerError::new("tracker failed"));
         }
         Ok(dbtx.get_value(&TestEventLogIdKey).await)
+    }
+}
+
+/// Like [`TestEventLogTracker`], but another transaction stores a position
+/// first, so committing the handled event fails with a write conflict.
+struct ConflictingTracker {
+    db: Database,
+}
+
+#[apply(async_trait_maybe_send!)]
+impl EventLogNonTrimableTracker for ConflictingTracker {
+    async fn store(
+        &mut self,
+        dbtx: &mut DatabaseTransaction<NonCommittable>,
+        pos: EventLogId,
+    ) -> Result<(), EventLogTrackerError> {
+        TestEventLogTracker.store(dbtx, pos).await?;
+
+        let mut conflicting_dbtx = self.db.begin_transaction().await;
+        TestEventLogTracker
+            .store(&mut conflicting_dbtx.to_ref_nc(), EventLogId::LOG_START)
+            .await?;
+        conflicting_dbtx.commit_tx().await;
+
+        Ok(())
+    }
+
+    async fn load(
+        &mut self,
+        dbtx: &mut DatabaseTransaction<NonCommittable>,
+    ) -> Result<Option<EventLogId>, EventLogTrackerError> {
+        TestEventLogTracker.load(dbtx).await
     }
 }
 
@@ -223,6 +257,39 @@ async fn handle_events_tracker_failure() {
         };
         assert_eq!(source.to_string(), "tracker failed");
     }
+}
+
+/// A failed commit must stop the loop with an error and leave the position in
+/// the log where it was.
+#[test_log::test(tokio::test)]
+async fn handle_events_commit_failure() {
+    let tg = TaskGroup::new();
+    let (db, log_event_added_rx, log_ordering_wakeup_tx) = spawn_ordering_task(&tg);
+
+    log_test_event(&db, &log_ordering_wakeup_tx, "0").await;
+
+    let res = handle_events(
+        db.clone(),
+        Box::new(ConflictingTracker { db: db.clone() }),
+        log_event_added_rx,
+        |_dbtx, _event| Box::pin(async { Ok::<(), WrapUp>(()) }),
+    )
+    .await;
+
+    assert!(
+        matches!(
+            res,
+            Err(EventHandlerError::Commit(DatabaseError::WriteConflict))
+        ),
+        "expected `EventHandlerError::Commit`, got {res:?}"
+    );
+    assert_eq!(
+        db.begin_transaction_nc()
+            .await
+            .get_value(&TestEventLogIdKey)
+            .await,
+        Some(EventLogId::LOG_START)
+    );
 }
 
 #[test_log::test(tokio::test)]
