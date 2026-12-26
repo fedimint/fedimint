@@ -476,7 +476,9 @@ where
 
             let mut dbtx = db.begin_transaction().await;
             state.store_dbtx(&mut dbtx.to_ref_nc(), &common_state).await;
-            dbtx.commit_tx().await;
+            dbtx.commit_tx_result()
+                .await
+                .map_err(ClientModuleError::other)?;
 
             self.update_recovery_progress(RecoveryProgress {
                 complete: (common_state.next_session - common_state.start_session)
@@ -492,7 +494,9 @@ where
 
         let mut dbtx = db.begin_transaction().await;
         state.store_dbtx(&mut dbtx.to_ref_nc(), &common_state).await;
-        dbtx.commit_tx().await;
+        dbtx.commit_tx_result()
+            .await
+            .map_err(ClientModuleError::other)?;
 
         debug!(
             target: LOG_CLIENT_RECOVERY,

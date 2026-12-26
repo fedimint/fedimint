@@ -7,10 +7,13 @@ use fedimint_core::core::ModuleInstanceId;
 use fedimint_core::db::{Database, DatabaseTransaction};
 use fedimint_core::module::ApiRequestErased;
 use fedimint_core::task::{MaybeSend, MaybeSync};
+use fedimint_core::util::FmtCompact as _;
 use fedimint_core::{PeerId, apply, async_trait_maybe_send};
+use fedimint_logging::LOG_CLIENT_EVENT_LOG;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
+use tracing::warn;
 
 /// Event log event right before making an api call
 ///
@@ -103,7 +106,13 @@ impl<I> ClientRawFederationApi<I> {
     {
         let mut dbtx = self.db.begin_transaction().await;
         self.log_event_dbtx(&mut dbtx, event).await;
-        dbtx.commit_tx().await;
+        if let Err(err) = dbtx.commit_tx_result().await {
+            warn!(
+                target: LOG_CLIENT_EVENT_LOG,
+                err = %err.fmt_compact(),
+                "Failed to log an event"
+            );
+        }
     }
 
     pub async fn log_event_dbtx<E, Cap>(&self, dbtx: &mut DatabaseTransaction<'_, Cap>, event: E)

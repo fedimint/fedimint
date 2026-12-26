@@ -20,10 +20,11 @@ use std::{fmt, ops};
 
 use fedimint_core::core::{ModuleInstanceId, ModuleKind};
 use fedimint_core::db::{
-    Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped, NonCommittable,
+    Database, DatabaseError, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped, NonCommittable,
 };
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::runtime::{Instant, timeout};
+use fedimint_core::util::FmtCompact as _;
 use fedimint_core::{Amount, apply, async_trait_maybe_send, impl_db_lookup, impl_db_record};
 use fedimint_logging::LOG_CLIENT_EVENT_LOG;
 use futures::{Future, StreamExt};
@@ -31,7 +32,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 /// DB prefixes hardcoded for use of the event log
 /// `fedimint-eventlog` was extracted from `fedimint-client` to help
@@ -692,7 +693,14 @@ async fn trim_trimable_log(db: &Database, current_time_usecs: u64) {
         dbtx.remove_entry(id).await;
     }
 
-    dbtx.commit_tx().await;
+    // The entries are still there the next time the log is trimmed
+    if let Err(err) = dbtx.commit_tx_result().await {
+        warn!(
+            target: LOG_CLIENT_EVENT_LOG,
+            err = %err.fmt_compact(),
+            "Failed to trim the event log"
+        );
+    }
 }
 
 /// How far before the newest unordered event already ordered the ordering task
@@ -711,6 +719,10 @@ const UNORDERED_SCAN_MARGIN: Duration = Duration::from_secs(60);
 /// committed later than [`UNORDERED_SCAN_MARGIN`] after newer ones, or written
 /// across a backwards clock step, is still ordered within this bound.
 const UNORDERED_FULL_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long the ordering task waits before it scans again after it failed to
+/// commit.
+const ORDERING_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// The code that handles new unordered events and rewriters them fully ordered
 /// into the final event log.
@@ -774,6 +786,8 @@ pub async fn run_event_log_ordering_task(
         }
         trace!(target: LOG_CLIENT_EVENT_LOG, num=unordered_events.len(), "Fetched unordered events");
 
+        let first_entry_ids = (next_entry_id, next_entry_id_trimable);
+
         for (unordered_id, entry) in &unordered_events {
             assert!(
                 dbtx.remove_entry(unordered_id).await.is_some(),
@@ -818,10 +832,18 @@ pub async fn run_event_log_ordering_task(
         }
 
         // This thread is the only thread deleting already existing element of unordered
-        // log and inserting new elements into ordered log, so it should never
-        // fail to commit.
-        dbtx.commit_tx().await;
-        if !unordered_events.is_empty() {
+        // log and inserting new elements into ordered log, so it should not conflict,
+        // but a commit can still fail for other reasons. Nothing was written then, so
+        // reuse the same ids and pick the events up again with an early full scan.
+        if let Err(err) = dbtx.commit_tx_result().await {
+            warn!(
+                target: LOG_CLIENT_EVENT_LOG,
+                err = %err.fmt_compact(),
+                "Failed to commit ordered events, retrying"
+            );
+            (next_entry_id, next_entry_id_trimable) = first_entry_ids;
+            next_full_scan = Instant::now() + ORDERING_RETRY_DELAY;
+        } else if !unordered_events.is_empty() {
             log_event_added.send_replace(());
         }
 
@@ -923,12 +945,19 @@ pub enum EventHandlerError<E> {
     /// The tracker could not load or store the position in the log.
     #[error("The event log tracker failed")]
     Tracker(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// The handler's changes and the new position in the log could not be
+    /// committed. Neither was stored, so handling the events again starts with
+    /// the same event.
+    #[error("Could not commit a handled event")]
+    Commit(#[source] DatabaseError),
 }
 
 /// Feeds every entry of the event log, past and future, to `call_fn`.
 ///
 /// `tracker` remembers how far the log has been read so a restart resumes where
-/// it left off; the loop stops when `call_fn` fails or the client shuts down.
+/// it left off; the loop stops when `call_fn` or a database commit fails, or the
+/// client shuts down.
 pub async fn handle_events<F, R, E>(
     db: Database,
     mut tracker: DynEventLogTracker,
@@ -964,7 +993,9 @@ where
                     .await
                     .map_err(|err| EventHandlerError::Tracker(err.into()))?;
 
-                dbtx.commit_tx().await;
+                dbtx.commit_tx_result()
+                    .await
+                    .map_err(EventHandlerError::Commit)?;
             }
             _ => {
                 if log_event_added.changed().await.is_err() {
@@ -1010,7 +1041,9 @@ where
                     .await
                     .map_err(|err| EventHandlerError::Tracker(err.into()))?;
 
-                dbtx.commit_tx().await;
+                dbtx.commit_tx_result()
+                    .await
+                    .map_err(EventHandlerError::Commit)?;
             }
             _ => {
                 if log_event_added.changed().await.is_err() {
