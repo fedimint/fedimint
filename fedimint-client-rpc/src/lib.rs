@@ -14,7 +14,7 @@ use fedimint_client::secret::RootSecretStrategy;
 use fedimint_client::{ClientHandleArc, ClientPreview, RootSecret};
 use fedimint_connectors::ConnectorRegistry;
 use fedimint_core::config::{FederationId, FederationIdPrefix};
-use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
+use fedimint_core::db::{Database, DatabaseError, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::invite_code::{InviteCode, InviteCodeParseError};
 use fedimint_core::task::{MaybeSend, MaybeSync};
@@ -609,7 +609,9 @@ impl RpcGlobalState {
         dbtx.insert_new_entry(&MnemonicKey, &mnemonic.to_entropy())
             .await;
 
-        dbtx.commit_tx().await;
+        dbtx.commit_tx_result()
+            .await
+            .map_err(RpcRequestError::SaveMnemonic)?;
 
         Ok(())
     }
@@ -629,7 +631,9 @@ impl RpcGlobalState {
         dbtx.insert_new_entry(&MnemonicKey, &mnemonic.to_entropy())
             .await;
 
-        dbtx.commit_tx().await;
+        dbtx.commit_tx_result()
+            .await
+            .map_err(RpcRequestError::SaveMnemonic)?;
 
         Ok(words)
     }
@@ -716,6 +720,10 @@ enum RpcRequestError {
     /// not.
     #[error(transparent)]
     Mnemonic(#[from] bip39::Error),
+
+    /// The wallet mnemonic could not be saved.
+    #[error("Could not save the wallet mnemonic")]
+    SaveMnemonic(#[source] DatabaseError),
 
     /// The invite code does not parse.
     #[error(transparent)]
