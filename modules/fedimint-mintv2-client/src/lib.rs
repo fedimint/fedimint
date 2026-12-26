@@ -23,6 +23,7 @@ mod receive;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -88,6 +89,11 @@ use crate::output::{MintOutputStateMachine, OutputSMCommon, OutputSMState};
 use crate::receive::{ReceiveSMState, ReceiveStateMachine};
 
 const TARGET_PER_DENOMINATION: usize = 3;
+
+/// How many surplus notes a transaction spends only to consolidate them. Every
+/// input adds to the size of the transaction, which the federation limits, so a
+/// wallet with many surplus notes consolidates them over several transactions.
+const MAX_CONSOLIDATED_NOTES: usize = 20;
 /// How long a guardian sits out after failing to answer a slice request.
 const PEER_READMISSION: Duration = Duration::from_secs(60);
 /// How long a single peer is given to answer a slice request.
@@ -796,6 +802,8 @@ impl MintClientModule {
         let mut selected_notes = Vec::new();
         let mut target_notes = Vec::new();
         let mut excess_notes = Vec::new();
+        // Surplus notes over the consolidation limit.
+        let mut unconsolidated_notes = Vec::new();
 
         for amount in client_denominations().rev() {
             let notes_amount = dbtx
@@ -809,6 +817,11 @@ impl MintClientModule {
 
             if notes_amount.len() > 2 * TARGET_PER_DENOMINATION {
                 for note in notes_amount.into_iter().skip(TARGET_PER_DENOMINATION) {
+                    if selected_notes.len() == MAX_CONSOLIDATED_NOTES {
+                        unconsolidated_notes.push(note);
+                        continue;
+                    }
+
                     let note_fee = self.cfg.fee_consensus.fee(note.amount());
 
                     let note_value = note
@@ -834,7 +847,16 @@ impl MintClientModule {
             );
         }
 
-        for note in excess_notes.into_iter().chain(target_notes) {
+        let mut remaining_notes = excess_notes;
+        remaining_notes.extend(target_notes);
+
+        // Taking the largest notes first keeps the number of inputs low.
+        if !unconsolidated_notes.is_empty() {
+            remaining_notes.extend(unconsolidated_notes);
+            remaining_notes.sort_by_key(|note| Reverse(note.amount()));
+        }
+
+        for note in remaining_notes {
             let note_amount = note.amount();
             let note_value = note_amount
                 .checked_sub(self.cfg.fee_consensus.fee(note_amount))
@@ -885,11 +907,17 @@ impl MintClientModule {
                     Some(remaining_excess) => excess_input = remaining_excess,
                     None => match notes.next().await {
                         Some(note) => {
-                            if note.amount() <= d.amount() + fee.fee(d.amount()) {
+                            // The note pays its own input fee as well.
+                            let note_value = note
+                                .amount()
+                                .checked_sub(fee.fee(note.amount()))
+                                .expect("All our notes are economical");
+
+                            if note_value <= d.amount() + fee.fee(d.amount()) {
                                 break;
                             }
 
-                            excess_input += note.amount() - (d.amount() + fee.fee(d.amount()));
+                            excess_input += note_value - (d.amount() + fee.fee(d.amount()));
 
                             input_notes.push(note.decode_own());
                         }

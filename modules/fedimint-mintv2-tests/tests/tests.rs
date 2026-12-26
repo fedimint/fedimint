@@ -796,6 +796,76 @@ async fn send_without_funds_reports_insufficient_balance() -> anyhow::Result<()>
     Ok(())
 }
 
+/// Fills the wallet with surplus notes, for tests that need them.
+async fn issue_surplus_notes(client: &ClientHandleArc, n: usize) -> anyhow::Result<()> {
+    let dummy_module = client.get_first_module::<DummyClientModule>()?;
+    let mut operations = Vec::new();
+    let mut dbtx = client.db().begin_transaction().await;
+
+    for _ in 0..n {
+        let operation_id = OperationId::new_random();
+        let outpoint_range = client
+            .finalize_and_submit_transaction_dbtx(
+                &mut dbtx.to_ref_nc(),
+                operation_id,
+                "Issue e-cash via dummy module",
+                |_| (),
+                TransactionBuilder::new(Account::Primary)
+                    .with_inputs(dummy_module.create_input(Amount::from_sats(3_000))),
+            )
+            .await?;
+        operations.push((operation_id, outpoint_range));
+    }
+
+    dbtx.commit_tx().await;
+
+    for (operation_id, outpoint_range) in operations {
+        client
+            .await_primary_bitcoin_module_outputs(
+                operation_id,
+                outpoint_range.into_iter().collect(),
+            )
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn note_count(client: &ClientHandleArc) -> anyhow::Result<u64> {
+    Ok(client
+        .get_first_module::<MintClientModule>()?
+        .get_count_by_denomination(Account::Primary)
+        .await
+        .into_values()
+        .sum())
+}
+
+/// Every transaction consolidates some of the surplus notes.
+#[tokio::test(flavor = "multi_thread")]
+async fn surplus_notes_are_consolidated_over_several_transactions() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let client = fed.new_client().await;
+
+    issue_surplus_notes(&client, 12).await?;
+    let mut notes = note_count(&client).await?;
+
+    for _ in 0..3 {
+        let balance = client.get_balance_for_btc(Account::Primary).await?;
+        issue_ecash(&client, Amount::from_sats(7_000)).await?;
+
+        assert!(
+            client.get_balance_for_btc(Account::Primary).await?
+                > balance + Amount::from_sats(6_900)
+        );
+        let notes_after = note_count(&client).await?;
+        assert!(notes_after < notes, "{notes_after} >= {notes}");
+        notes = notes_after;
+    }
+
+    Ok(())
+}
+
 mod db;
 
 /// Receives `ecash` into `account` and waits until the reissued notes have
