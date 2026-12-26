@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fedimint_core::db::DbMigrationFnContext;
@@ -9,7 +10,7 @@ use tokio::join;
 
 use super::{
     Database, DatabaseTransaction, DatabaseVersion, DatabaseVersionKey, DatabaseVersionKeyV0,
-    DbMigrationError, DbMigrationFn, apply_migrations, apply_migrations_dbtx,
+    DbMigrationError, DbMigrationFn, UndoJournal, apply_migrations, apply_migrations_dbtx,
     create_database_version_dbtx,
 };
 use crate::core::ModuleKind;
@@ -557,6 +558,71 @@ pub async fn verify_remove_by_prefix(db: Database) {
         .await;
 
     assert_eq!(returned_keys, expected_keys);
+}
+
+/// Undoing a journal takes back the writes and commit hooks made through it,
+/// and only those.
+pub async fn verify_undo(db: Database) {
+    let mut dbtx = db.begin_transaction().await;
+    for i in 0..4 {
+        dbtx.insert_entry(&TestKey(i), &TestVal(i)).await;
+    }
+    dbtx.commit_tx().await;
+
+    let hooks = Arc::new(Mutex::new(vec![]));
+    let hook = |name: &'static str| {
+        let hooks = hooks.clone();
+        move || hooks.lock().expect("Not poisoned").push(name)
+    };
+
+    let mut dbtx = db.begin_transaction().await;
+    dbtx.insert_entry(&TestKey(0), &TestVal(10)).await;
+    dbtx.on_commit(hook("before"));
+
+    let mut journal = UndoJournal::default();
+    {
+        let mut undoable = dbtx.to_ref_with_undo(&mut journal);
+        undoable.insert_entry(&TestKey(0), &TestVal(20)).await;
+        undoable.insert_entry(&TestKey(0), &TestVal(30)).await;
+        undoable.remove_entry(&TestKey(1)).await;
+        undoable.insert_entry(&TestKey(4), &TestVal(4)).await;
+        undoable
+            .insert_entry_no_previous(&TestKey(3), &TestVal(50))
+            .await;
+        undoable.remove_entry_no_previous(&TestKey(2)).await;
+        // Writes of a module end up in the journal as well.
+        undoable
+            .to_ref_with_prefix_module_id(1)
+            .0
+            .insert_entry(&TestKey(5), &TestVal(5))
+            .await;
+        undoable.remove_by_prefix(&DbPrefixTestPrefix).await;
+        undoable.insert_entry(&TestKey(2), &TestVal(40)).await;
+        undoable.on_commit(hook("undone"));
+        assert_eq!(undoable.get_value(&TestKey(0)).await, None);
+    }
+    dbtx.undo(journal).await;
+
+    dbtx.insert_entry(&TestKey(6), &TestVal(6)).await;
+    dbtx.on_commit(hook("after"));
+    dbtx.commit_tx().await;
+
+    let mut dbtx = db.begin_transaction_nc().await;
+    let entries = dbtx
+        .find_by_prefix(&DbPrefixTestPrefix)
+        .await
+        .map(|(TestKey(key), TestVal(val))| (key, val))
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(entries, [(0, 10), (1, 1), (2, 2), (3, 3), (6, 6)]);
+    assert_eq!(
+        dbtx.to_ref_with_prefix_module_id(1)
+            .0
+            .get_value(&TestKey(5))
+            .await,
+        None
+    );
+    assert_eq!(*hooks.lock().expect("Not poisoned"), ["before", "after"]);
 }
 
 pub async fn verify_module_db(db: Database, module_db: Database) {

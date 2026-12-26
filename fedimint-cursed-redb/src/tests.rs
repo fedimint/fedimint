@@ -89,6 +89,12 @@ async fn test_dbtx_remove_by_prefix() {
     fedimint_core::db::verify_remove_by_prefix(db).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dbtx_undo() {
+    let (db, _dir) = open_temp_db("fcb-redb-test-undo").await;
+    fedimint_core::db::verify_undo(db).await;
+}
+
 /// Create a v2 database with redb2, close it, then open with our
 /// MemAndRedb (redb3) and verify the data survived the migration.
 #[tokio::test(flavor = "multi_thread")]

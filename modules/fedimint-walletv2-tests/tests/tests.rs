@@ -5,11 +5,13 @@ use std::time::Duration;
 use assert_matches::assert_matches;
 use async_stream::stream;
 use bitcoin::Amount;
-use fedimint_client::ClientHandleArc;
 use fedimint_client::db::DbKeyPrefix;
 use fedimint_client::error::OperationLookupError;
-use fedimint_core::core::{Account, OperationId};
-use fedimint_core::db::IDatabaseTransactionOpsCoreTyped;
+use fedimint_client::secret::{PlainRootSecretStrategy, RootSecretStrategy};
+use fedimint_client::{ClientHandleArc, RootSecret};
+use fedimint_core::core::{Account, ModuleInstanceId, OperationId};
+use fedimint_core::db::mem_impl::MemDatabase;
+use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::impl_db_record;
 use fedimint_core::task::{sleep, sleep_in_test};
@@ -19,6 +21,7 @@ use fedimint_eventlog::{Event, EventLogEntry, EventLogId};
 use fedimint_logging::LOG_TEST;
 use fedimint_testing::btc::BitcoinTest;
 use fedimint_testing::fixtures::Fixtures;
+use fedimint_walletv2_client::db::NextOutputIndexKey;
 use fedimint_walletv2_client::events::{
     ReceivePaymentEvent, ReceivePaymentUpdateEvent, SendPaymentEvent, SendPaymentStatus,
     SendPaymentUpdateEvent,
@@ -889,6 +892,205 @@ async fn first_address_search_survives_concurrent_db_writes() -> anyhow::Result<
 }
 
 mod db;
+
+fn root_secret() -> RootSecret {
+    RootSecret::StandardDoubleDerive(PlainRootSecretStrategy::to_root_secret(&[0x42; 64]))
+}
+
+async fn close(client: ClientHandleArc) {
+    Arc::try_unwrap(client)
+        .expect("no other owner")
+        .shutdown()
+        .await;
+}
+
+/// Moves the position of the output scanner past every output there is, as if
+/// an earlier scan had passed over them all.
+async fn pass_over_all_outputs(db: &Database, wallet_module_id: ModuleInstanceId) {
+    let (module_db, _) = db.with_prefix_module_id(wallet_module_id);
+    let mut dbtx = module_db.begin_transaction().await;
+    dbtx.insert_entry(&NextOutputIndexKey, &1_000).await;
+    dbtx.commit_tx().await;
+}
+
+async fn count_operations(client: &ClientHandleArc) -> usize {
+    client
+        .operation_log()
+        .paginate_operations_rev(100, None)
+        .await
+        .len()
+}
+
+/// A deposit that an earlier scan passed over without claiming it is claimed
+/// the next time the client starts, and only once however often it starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passed_over_deposit_is_claimed_once_after_a_restart() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let bitcoin = fixtures.bitcoin();
+    let other_client = fed.new_client().await;
+
+    initialize_consensus(&other_client, &bitcoin).await?;
+
+    let db: Database = MemDatabase::new().into();
+    let client = fed.join_client_with_db(db.clone(), root_secret()).await;
+    let wallet_module_id = client
+        .get_first_instance(&KIND)
+        .expect("the fixture federation runs walletv2");
+    let address = client
+        .get_first_module::<WalletClientModule>()?
+        .receive(Account::Primary)
+        .await?;
+    close(client).await;
+
+    // Nobody claims the deposit of a client that stays closed.
+    let closed_client = fed.new_client().await;
+    let closed_client_address = closed_client
+        .get_first_module::<WalletClientModule>()?
+        .receive(Account::Primary)
+        .await?;
+    close(closed_client).await;
+
+    for address in [&address, &closed_client_address] {
+        bitcoin
+            .send_and_mine_block(address, Amount::from_int_btc(1))
+            .await;
+    }
+    await_finality_delay(&other_client, &bitcoin).await?;
+
+    pass_over_all_outputs(&db, wallet_module_id).await;
+
+    let client = fed.open_client_with_db(db.clone(), root_secret()).await;
+    await_federation_total_value(&other_client, Amount::from_sat(99_000_000)).await?;
+    client.wait_for_all_active_state_machines().await;
+
+    let balance = client.get_balance_for_btc(Account::Primary).await?;
+    assert!(balance > fedimint_core::Amount::from_sats(99_000_000));
+    close(client).await;
+
+    for _ in 0..2 {
+        pass_over_all_outputs(&db, wallet_module_id).await;
+
+        let client = fed.open_client_with_db(db.clone(), root_secret()).await;
+        sleep_in_test("a second claim would show up", Duration::from_secs(10)).await;
+
+        assert_eq!(client.get_balance_for_btc(Account::Primary).await?, balance);
+        assert_eq!(count_operations(&client).await, 1);
+        close(client).await;
+    }
+
+    assert_eq!(count_operations(&other_client).await, 0);
+
+    Ok(())
+}
+
+/// Outputs that do not cover their fees are not claimed, and do not hold up the
+/// deposits after them.
+#[tokio::test(flavor = "multi_thread")]
+async fn outputs_that_do_not_cover_the_fees_are_passed_over() -> anyhow::Result<()> {
+    if Fixtures::is_real_test() {
+        info!("Skipping test as bitcoind refuses to send outputs below its dust limit");
+        return Ok(());
+    }
+
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let bitcoin = fixtures.bitcoin();
+    let other_client = fed.new_client().await;
+
+    initialize_consensus(&other_client, &bitcoin).await?;
+
+    let db: Database = MemDatabase::new().into();
+    let client = fed.join_client_with_db(db.clone(), root_secret()).await;
+    let address = client
+        .get_first_module::<WalletClientModule>()?
+        .receive(Account::Primary)
+        .await?;
+
+    bitcoin
+        .send_and_mine_block(&address, Amount::from_int_btc(1))
+        .await;
+    await_finality_delay(&other_client, &bitcoin).await?;
+    await_federation_total_value(&other_client, Amount::from_sat(99_000_000)).await?;
+    client.wait_for_all_active_state_machines().await;
+
+    let balance = client.get_balance_for_btc(Account::Primary).await?;
+    assert!(balance > fedimint_core::Amount::from_sats(99_000_000));
+    close(client).await;
+
+    let wallet = other_client.get_first_module::<WalletClientModule>()?;
+    let fee = wallet.receive_fee().await?;
+
+    // Outputs below, at and above the fee threshold.
+    for value in [
+        fee,
+        fee + Amount::from_sat(34),
+        fee + Amount::from_sat(100),
+        Amount::from_int_btc(1),
+    ] {
+        bitcoin.send_and_mine_block(&address, value).await;
+    }
+    await_finality_delay(&other_client, &bitcoin).await?;
+    assert_eq!(wallet.receive_fee().await?, fee);
+
+    let client = fed.open_client_with_db(db, root_secret()).await;
+    await_federation_total_value(&other_client, Amount::from_sat(199_000_000)).await?;
+    client.wait_for_all_active_state_machines().await;
+
+    assert_eq!(
+        client.get_balance_for_btc(Account::Primary).await?,
+        fedimint_core::Amount::from_msats(2 * balance.msats)
+    );
+    assert_eq!(count_operations(&client).await, 2);
+
+    Ok(())
+}
+
+/// A client that restarts while a claim is under way is credited the deposit
+/// once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_during_a_claim_credits_the_deposit_once() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let bitcoin = fixtures.bitcoin();
+    let other_client = fed.new_client().await;
+
+    initialize_consensus(&other_client, &bitcoin).await?;
+
+    let db: Database = MemDatabase::new().into();
+    let client = fed.join_client_with_db(db.clone(), root_secret()).await;
+    let address = client
+        .get_first_module::<WalletClientModule>()?
+        .receive(Account::Primary)
+        .await?;
+    close(client).await;
+
+    bitcoin
+        .send_and_mine_block(&address, Amount::from_int_btc(1))
+        .await;
+    await_finality_delay(&other_client, &bitcoin).await?;
+
+    let client = fed.open_client_with_db(db.clone(), root_secret()).await;
+    {
+        let mut events = pin!(wallet_event_stream(&client));
+        assert_matches!(events.next().await, Some(WalletEvent::Receive(_)));
+    }
+    let claim_under_way = !client.get_active_operations().await.is_empty();
+    close(client).await;
+    assert!(claim_under_way);
+
+    let client = fed.open_client_with_db(db, root_secret()).await;
+    await_federation_total_value(&other_client, Amount::from_sat(99_000_000)).await?;
+    sleep_in_test("a second claim would show up", Duration::from_secs(10)).await;
+    client.wait_for_all_active_state_machines().await;
+
+    let balance = client.get_balance_for_btc(Account::Primary).await?;
+    assert!(balance > fedimint_core::Amount::from_sats(99_000_000));
+    assert!(balance < fedimint_core::Amount::from_sats(100_000_000));
+    info!("Operations: {}", count_operations(&client).await);
+
+    Ok(())
+}
 
 /// Awaiting an operation that was never started reports the shared
 /// operation-lookup error, not an opaque one.

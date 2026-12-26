@@ -1061,6 +1061,119 @@ where
     }
 }
 
+/// The writes and commit hooks made through a
+/// [`DatabaseTransaction::to_ref_with_undo`], for
+/// [`DatabaseTransaction::undo`] to take back.
+#[derive(Default)]
+pub struct UndoJournal {
+    /// Every key written, with the value it had before, in order of the writes
+    previous_values: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// How many commit hooks were registered before the first write
+    on_commit_hooks_len: usize,
+}
+
+impl fmt::Debug for UndoJournal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UndoJournal")
+            .field("writes", &self.previous_values.len())
+            .field("on_commit_hooks_len", &self.on_commit_hooks_len)
+            .finish()
+    }
+}
+
+/// Records the previous value of everything written to `inner`
+#[derive(Debug)]
+struct UndoDatabaseTransaction<'a, Inner> {
+    inner: Inner,
+    journal: &'a mut UndoJournal,
+}
+
+#[apply(async_trait_maybe_send!)]
+impl<Inner> IDatabaseTransactionOpsCore for UndoDatabaseTransaction<'_, Inner>
+where
+    Inner: IDatabaseTransactionOpsCore,
+{
+    async fn raw_insert_bytes(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> DatabaseResult<Option<Vec<u8>>> {
+        let previous = self.inner.raw_insert_bytes(key, value).await?;
+        self.journal
+            .previous_values
+            .push((key.to_vec(), previous.clone()));
+        Ok(previous)
+    }
+
+    async fn raw_get_bytes(&mut self, key: &[u8]) -> DatabaseResult<Option<Vec<u8>>> {
+        self.inner.raw_get_bytes(key).await
+    }
+
+    async fn raw_remove_entry(&mut self, key: &[u8]) -> DatabaseResult<Option<Vec<u8>>> {
+        let previous = self.inner.raw_remove_entry(key).await?;
+        self.journal
+            .previous_values
+            .push((key.to_vec(), previous.clone()));
+        Ok(previous)
+    }
+
+    async fn raw_find_by_prefix(&mut self, key_prefix: &[u8]) -> DatabaseResult<PrefixStream<'_>> {
+        self.inner.raw_find_by_prefix(key_prefix).await
+    }
+
+    async fn raw_find_by_prefix_sorted_descending(
+        &mut self,
+        key_prefix: &[u8],
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        self.inner
+            .raw_find_by_prefix_sorted_descending(key_prefix)
+            .await
+    }
+
+    async fn raw_find_by_range(&mut self, range: Range<&[u8]>) -> DatabaseResult<PrefixStream<'_>> {
+        self.inner.raw_find_by_range(range).await
+    }
+
+    async fn raw_remove_by_prefix(&mut self, key_prefix: &[u8]) -> DatabaseResult<()> {
+        let removed = self
+            .inner
+            .raw_find_by_prefix(key_prefix)
+            .await?
+            .map(|(key, value)| (key, Some(value)))
+            .collect::<Vec<_>>()
+            .await;
+        self.inner.raw_remove_by_prefix(key_prefix).await?;
+        self.journal.previous_values.extend(removed);
+        Ok(())
+    }
+}
+
+impl<Inner> IDatabaseTransactionOps for UndoDatabaseTransaction<'_, Inner> where
+    Inner: IDatabaseTransactionOps
+{
+}
+
+#[apply(async_trait_maybe_send!)]
+impl<Inner> IDatabaseTransaction for UndoDatabaseTransaction<'_, Inner>
+where
+    Inner: IDatabaseTransaction,
+{
+    async fn commit_tx(&mut self) -> DatabaseResult<()> {
+        panic!("Illegal to commit a transaction that can be undone");
+    }
+
+    fn is_global(&self) -> bool {
+        self.inner.is_global()
+    }
+
+    fn global_dbtx(
+        &mut self,
+        _access_token: GlobalDBTxAccessToken,
+    ) -> &mut dyn IDatabaseTransaction {
+        panic!("Illegal to call global_dbtx on UndoDatabaseTransaction");
+    }
+}
+
 /// Additional operations (only some) database transactions expose, on top of
 /// [`IDatabaseTransactionOpsCore`]
 ///
@@ -1805,6 +1918,54 @@ impl<'tx, Cap> DatabaseTransaction<'tx, Cap> {
             },
             capability: self.capability,
         }
+    }
+
+    /// Get [`DatabaseTransaction`] to `self` that records in `journal` what
+    /// [`Self::undo`] needs to take back everything done through it
+    ///
+    /// # Panics
+    /// If `self` is not global: a module-prefixed transaction could be written
+    /// to past the journal through [`Self::global_dbtx`].
+    pub fn to_ref_with_undo<'a>(
+        &'a mut self,
+        journal: &'a mut UndoJournal,
+    ) -> DatabaseTransaction<'a, NonCommittable>
+    where
+        'tx: 'a,
+    {
+        assert!(self.is_global(), "Only a global transaction can be undone");
+        journal.on_commit_hooks_len = self.on_commit_hooks.len();
+
+        DatabaseTransaction {
+            tx: Box::new(UndoDatabaseTransaction {
+                inner: &mut self.tx,
+                journal,
+            }),
+            decoders: self.decoders.clone(),
+            commit_tracker: match self.commit_tracker {
+                MaybeRef::Owned(ref mut o) => MaybeRef::Borrowed(o),
+                MaybeRef::Borrowed(ref mut b) => MaybeRef::Borrowed(b),
+            },
+            on_commit_hooks: match self.on_commit_hooks {
+                MaybeRef::Owned(ref mut o) => MaybeRef::Borrowed(o),
+                MaybeRef::Borrowed(ref mut b) => MaybeRef::Borrowed(b),
+            },
+            capability: PhantomData,
+        }
+    }
+
+    /// Take back every write and commit hook made through the
+    /// [`Self::to_ref_with_undo`] that filled `journal`, leaving the rest of
+    /// the transaction as it was
+    pub async fn undo(&mut self, journal: UndoJournal) {
+        for (key, previous) in journal.previous_values.into_iter().rev() {
+            match previous {
+                Some(value) => self.tx.raw_insert_bytes(&key, &value).await,
+                None => self.tx.raw_remove_entry(&key).await,
+            }
+            .expect("Unrecoverable error when undoing writes to the database");
+        }
+        self.on_commit_hooks.truncate(journal.on_commit_hooks_len);
     }
 
     /// Get [`DatabaseTransaction`] isolated to a `prefix` of `self`
