@@ -435,8 +435,8 @@ impl MintInputStateRefundedBundle {
         old_state: MintInputStateMachine,
         global_context: DynGlobalClientContext,
     ) -> MintInputStateMachine {
-        let spendable_notes = match old_state.state {
-            MintInputStates::RefundedBundle(created) => created.spendable_notes,
+        let spendable_notes = match &old_state.state {
+            MintInputStates::RefundedBundle(created) => created.spendable_notes.clone(),
             _ => panic!("Invalid state transition"),
         };
 
@@ -459,7 +459,8 @@ impl MintInputStateRefundedBundle {
                 Ok(change_range) => {
                     refund_txids.push(change_range.txid());
                 }
-                Err(err) => {
+                // The note is worth less than the fee to refund it.
+                Err(err) if err.is_insufficient_funds() => {
                     warn!(
                         target: LOG_CLIENT_MODULE_MINT,
                         err = %err.fmt_compact(),
@@ -467,6 +468,16 @@ impl MintInputStateRefundedBundle {
                         input = %refund_input.input,
                         "Failed to remint a single note"
                     );
+                }
+                // The refund transaction was not submitted for another reason, so
+                // try again later.
+                Err(err) => {
+                    dbtx.abort_transition(format!(
+                        "Failed to refund a single note: {}",
+                        err.fmt_compact()
+                    ));
+
+                    return old_state;
                 }
             }
         }
@@ -554,3 +565,6 @@ pub struct MintInputStateError {
 pub struct MintInputStateRefundSuccess {
     refund_txid: TransactionId,
 }
+
+#[cfg(test)]
+mod tests;

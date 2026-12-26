@@ -1,22 +1,33 @@
 use std::collections::BTreeMap;
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::ensure;
 use assert_matches::assert_matches;
 use async_stream::stream;
-use fedimint_client::error::OperationLookupError;
+use fedimint_client::error::{OperationLookupError, TransactionSubmitError};
+use fedimint_client::module::module::OutPointRange;
 use fedimint_client::secret::{PlainRootSecretStrategy, RootSecretStrategy};
-use fedimint_client::transaction::TransactionBuilder;
+use fedimint_client::transaction::{
+    ClientInput, ClientInputBundle, ClientOutput, ClientOutputBundle, ClientOutputSM,
+    NeverClientStateMachine, TransactionBuilder,
+};
 use fedimint_client::{ClientHandleArc, ModuleRecoveryCompleted, RootSecret};
 use fedimint_core::Amount;
 use fedimint_core::base32::{self, FEDIMINT_PREFIX};
 use fedimint_core::config::FederationId;
-use fedimint_core::core::{Account, OperationId};
+use fedimint_core::core::{Account, IntoDynInstance as _, OperationId};
 use fedimint_core::db::mem_impl::MemDatabase;
+use fedimint_core::db::{Database, DatabaseTransaction, IDatabaseTransactionOpsCore as _};
 use fedimint_core::module::{AmountUnit, Amounts};
 use fedimint_core::secp256k1::{Keypair, SECP256K1};
-use fedimint_dummy_client::{DummyClientInit, DummyClientModule};
+use fedimint_cursed_redb::MemAndRedb;
+use fedimint_dummy_client::output_sm::{
+    DummyOutputSMCommon, DummyOutputSMState, DummyOutputStateMachine,
+};
+use fedimint_dummy_client::{DummyClientInit, DummyClientModule, DummyStateMachine};
+use fedimint_dummy_common::{DummyInput, DummyOutput};
 use fedimint_dummy_server::DummyInit;
 use fedimint_eventlog::{Event, EventLogEntry, EventLogId};
 use fedimint_mintv2_client::{
@@ -26,6 +37,7 @@ use fedimint_mintv2_client::{
 };
 use fedimint_mintv2_common::{Denomination, KIND};
 use fedimint_mintv2_server::MintInit;
+use fedimint_rocksdb::RocksDb;
 use fedimint_testing::federation::FederationTest;
 use fedimint_testing::fixtures::Fixtures;
 use futures::StreamExt;
@@ -862,6 +874,200 @@ async fn surplus_notes_are_consolidated_over_several_transactions() -> anyhow::R
         assert!(notes_after < notes, "{notes_after} >= {notes}");
         notes = notes_after;
     }
+
+    Ok(())
+}
+
+async fn all_entries(dbtx: &mut DatabaseTransaction<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    dbtx.raw_find_by_prefix(&[])
+        .await
+        .expect("Reading works")
+        .collect()
+        .await
+}
+
+/// A transaction that fails leaves the database transaction it was built in as
+/// it was, whatever it failed at and also if the caller goes on and commits.
+async fn failed_transaction_leaves_the_database_unchanged(db: Database) -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let root_secret =
+        RootSecret::StandardDoubleDerive(PlainRootSecretStrategy::to_root_secret(&[0x42; 64]));
+    let client = fed.join_client_with_db(db, root_secret).await;
+    issue_surplus_notes(&client, 7).await?;
+
+    failed_transactions_change_nothing(&client).await?;
+
+    // The notes can be spent.
+    client
+        .get_first_module::<MintClientModule>()?
+        .send(
+            Account::Primary,
+            Amount::from_sats(5_000),
+            Value::Null,
+            false,
+        )
+        .await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_transaction_leaves_the_memory_database_unchanged() -> anyhow::Result<()> {
+    failed_transaction_leaves_the_database_unchanged(MemDatabase::new().into()).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_transaction_leaves_rocksdb_unchanged() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = RocksDb::build(dir.path().join("db")).open().await?;
+
+    failed_transaction_leaves_the_database_unchanged(Database::new(db, Default::default())).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_transaction_leaves_redb_unchanged() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = MemAndRedb::new(dir.path().join("db")).await?;
+
+    failed_transaction_leaves_the_database_unchanged(Database::new(db, Default::default())).await
+}
+
+async fn failed_transactions_change_nothing(client: &ClientHandleArc) -> anyhow::Result<()> {
+    let dummy = client.get_first_module::<DummyClientModule>()?;
+    let other_unit = AmountUnit::new_custom(1);
+    let output = |amount: Amount, unit: AmountUnit| {
+        ClientOutputBundle::<_, NeverClientStateMachine>::new_no_sm(vec![ClientOutput {
+            output: DummyOutput { amount, unit },
+            amounts: Amounts::new_custom(unit, amount),
+        }])
+        .into_dyn(dummy.id)
+    };
+    let from_wallet = output(Amount::from_sats(500), AmountUnit::BITCOIN);
+    let expect_failure = async |builder, is_expected: fn(&TransactionSubmitError) -> bool| {
+        let balance = client.get_balance_for_btc(Account::Primary).await?;
+        let paying_operation = OperationId::new_random();
+        let failing_operation = OperationId::new_random();
+        let mut dbtx = client.db().begin_transaction().await;
+
+        // An earlier transaction in the same database transaction stays.
+        client
+            .finalize_and_submit_transaction_dbtx(
+                &mut dbtx.to_ref_nc(),
+                paying_operation,
+                "Paying the dummy module",
+                |_| (),
+                TransactionBuilder::new(Account::Primary).with_outputs(from_wallet.clone()),
+            )
+            .await?;
+
+        let before = all_entries(&mut dbtx.to_ref_nc()).await;
+        let error = client
+            .finalize_and_submit_transaction_dbtx(
+                &mut dbtx.to_ref_nc(),
+                failing_operation,
+                "Failing",
+                |_| (),
+                builder,
+            )
+            .await
+            .expect_err("The transaction fails");
+        ensure!(is_expected(&error), "Unexpected error: {error:?}");
+        ensure!(all_entries(&mut dbtx.to_ref_nc()).await == before);
+
+        dbtx.commit_tx().await;
+        client.await_no_active_states(paying_operation).await;
+        ensure!(!client.has_active_states(failing_operation).await);
+        ensure!(!client.operation_exists(failing_operation).await);
+        let spent = balance - client.get_balance_for_btc(Account::Primary).await?;
+        ensure!(
+            (Amount::from_sats(500)..Amount::from_sats(520)).contains(&spent),
+            "Spent {spent}"
+        );
+        anyhow::Ok(())
+    };
+
+    // The wallet holds too little.
+    expect_failure(
+        TransactionBuilder::new(Account::Primary)
+            .with_outputs(output(Amount::from_sats(1_000_000), AmountUnit::BITCOIN)),
+        TransactionSubmitError::is_insufficient_funds,
+    )
+    .await?;
+
+    // The notes are taken, then another unit has no funds.
+    expect_failure(
+        TransactionBuilder::new(Account::Primary)
+            .with_outputs(from_wallet.clone())
+            .with_outputs(output(Amount::from_sats(1), other_unit)),
+        TransactionSubmitError::is_insufficient_funds,
+    )
+    .await?;
+
+    // The notes are taken, then another module fails.
+    let keypair = Keypair::from_seckey_slice(SECP256K1, &[1u8; 32])?;
+    let other_input =
+        ClientInputBundle::<_, NeverClientStateMachine>::new_no_sm(vec![ClientInput {
+            input: DummyInput {
+                amount: Amount::from_sats(1),
+                unit: other_unit,
+                pub_key: keypair.public_key(),
+            },
+            amounts: Amounts::new_custom(other_unit, Amount::from_sats(1)),
+            keys: vec![keypair],
+        }])
+        .into_dyn(dummy.id);
+    dummy.fail_next_receives(1);
+    expect_failure(
+        TransactionBuilder::new(Account::Primary)
+            .with_outputs(from_wallet.clone())
+            .with_inputs(other_input),
+        |error| matches!(error, TransactionSubmitError::PrimaryModule(_)),
+    )
+    .await?;
+    assert_eq!(dummy.failures_left(), 0);
+
+    // The transaction is balanced, but too large.
+    let mut too_large = TransactionBuilder::new(Account::Primary);
+    for _ in 0..1_000 {
+        too_large = too_large.with_inputs(dummy.create_input(Amount::from_sats(1)));
+    }
+    expect_failure(too_large, |error| {
+        matches!(error, TransactionSubmitError::TransactionTooLarge { .. })
+    })
+    .await?;
+
+    // Some of its state machines are written, then one is refused, because it
+    // starts in a final state.
+    let amount = Amount::from_sats(500);
+    let final_state_machine = ClientOutputBundle::new(
+        vec![ClientOutput {
+            output: DummyOutput {
+                amount,
+                unit: AmountUnit::BITCOIN,
+            },
+            amounts: Amounts::new_bitcoin(amount),
+        }],
+        vec![ClientOutputSM {
+            state_machines: Arc::new(move |range: OutPointRange| {
+                vec![DummyStateMachine::Output(DummyOutputStateMachine {
+                    common: DummyOutputSMCommon {
+                        operation_id: OperationId([1; 32]),
+                        out_point: range.into_iter().next().expect("One output"),
+                        amount,
+                        unit: AmountUnit::BITCOIN,
+                    },
+                    state: DummyOutputSMState::Rejected,
+                })]
+            }),
+        }],
+    )
+    .into_dyn(dummy.id);
+    expect_failure(
+        TransactionBuilder::new(Account::Primary).with_outputs(final_state_machine),
+        |error| matches!(error, TransactionSubmitError::StateMachines(_)),
+    )
+    .await?;
 
     Ok(())
 }

@@ -23,6 +23,7 @@ use fedimint_core::fmt_utils::AbbreviateJson;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::BoxFuture;
+use fedimint_core::util::backoff_util::{FibonacciBackoff, custom_backoff};
 use fedimint_core::{apply, async_trait_maybe_send};
 use fedimint_eventlog::{DBTransactionEventLogExt as _, Event, EventKind, EventPersistence};
 use fedimint_logging::LOG_CLIENT_REACTOR;
@@ -39,6 +40,17 @@ use crate::{AddStateMachinesError, AddStateMachinesResult, DynGlobalClientContex
 
 /// After how many attempts a DB transaction is aborted with an error
 const MAX_DB_ATTEMPTS: Option<usize> = Some(100);
+
+/// A state transition gave up without a result, see
+/// [`ClientSMDatabaseTransaction::abort_transition`]
+struct TransitionAborted {
+    reason: String,
+}
+
+/// Delays between attempts of an aborted state transition
+fn transition_retry_backoff() -> FibonacciBackoff {
+    custom_backoff(Duration::from_secs(1), Duration::from_mins(10), None)
+}
 
 /// Prefixes for executor DB entries
 pub(crate) enum ExecutorDbPrefixes {
@@ -752,23 +764,33 @@ impl ExecutorInner {
                                 let module_contexts = &module_contexts;
                                 let global_context_gen = &global_context_gen;
 
-                                let outcome = db
-                                    .autocommit::<'_, '_, _, _, Infallible>(
+                                let mut backoff = transition_retry_backoff();
+                                let outcome = loop {
+                                let result = db
+                                    .autocommit::<'_, '_, _, _, TransitionAborted>(
                                         |dbtx, _| {
                                             let state = state.clone();
                                             let state_module_instance_id = state.module_instance_id();
                                             let transition_fn = transition_fn.clone();
                                             let transition_outcome = outcome.clone();
                                             Box::pin(async move {
-                                                let new_state = transition_fn(
-                                                    &mut ClientSMDatabaseTransaction::new(
-                                                        &mut dbtx.to_ref(),
+                                                let (new_state, abort_reason) = {
+                                                    let mut dbtx = dbtx.to_ref();
+                                                    let mut sm_dbtx = ClientSMDatabaseTransaction::new(
+                                                        &mut dbtx,
                                                         state.module_instance_id(),
-                                                    ),
-                                                    transition_outcome.clone(),
-                                                    state.clone(),
-                                                )
-                                                .await;
+                                                    );
+                                                    let new_state = transition_fn(
+                                                        &mut sm_dbtx,
+                                                        transition_outcome.clone(),
+                                                        state.clone(),
+                                                    )
+                                                    .await;
+                                                    (new_state, sm_dbtx.abort_reason())
+                                                };
+                                                if let Some(reason) = abort_reason {
+                                                    return Err(TransitionAborted { reason });
+                                                }
                                                 dbtx.remove_entry(&ActiveStateKeyDb(ActiveStateKey::from_state(
                                                     state.clone(),
                                                 )))
@@ -824,8 +846,25 @@ impl ExecutorInner {
                                         },
                                         None,
                                     )
-                                    .await
-                                    .expect("autocommit should keep trying to commit (max_attempt: None) and body doesn't return errors");
+                                    .await;
+
+                                match result {
+                                    Ok(outcome) => break outcome,
+                                    Err(AutocommitError::ClosureError { error: TransitionAborted { reason }, .. }) => {
+                                        let delay = backoff.next().expect("Keeps retrying");
+                                        warn!(
+                                            target: LOG_CLIENT_REACTOR,
+                                            %reason,
+                                            delay_secs = delay.as_secs(),
+                                            "State transition aborted, retrying later",
+                                        );
+                                        fedimint_core::runtime::sleep(delay).await;
+                                    }
+                                    Err(AutocommitError::CommitFailed { .. }) => {
+                                        unreachable!("autocommit keeps trying to commit (max_attempts: None)")
+                                    }
+                                }
+                                };
 
                                 debug!(
                                     target: LOG_CLIENT_REACTOR,
