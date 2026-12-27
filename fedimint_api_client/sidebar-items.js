@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["client_config_download_backoff","download_from_invite_code","try_download_client_config"],"mod":["api","metrics","query"]};
+window.SIDEBAR_ITEMS = {"constant":["CLIENT_CONFIG_DOWNLOAD_TIMEOUT"],"fn":["client_config_download_backoff","download_api_endpoints","download_from_invite_code","download_from_invite_code_within","try_download_agreed_client_config","try_download_client_config"],"mod":["api","metrics","query"]};
