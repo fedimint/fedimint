@@ -187,7 +187,9 @@ pub enum RecoveryError {
     /// A module's recovery gave up.
     ///
     /// The failure is in-memory only and is never persisted: reopening the
-    /// client retries the recovery from its last persisted progress.
+    /// client retries the recovery from its last persisted progress, and
+    /// [`Client::retry_failed_recoveries`](crate::Client::retry_failed_recoveries)
+    /// does so without reopening it.
     #[error("Recovery of module {module_instance_id} failed")]
     Failed {
         /// The module whose recovery failed.

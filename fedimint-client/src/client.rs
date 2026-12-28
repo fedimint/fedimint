@@ -78,7 +78,7 @@ use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt as _};
 use global_ctx::ModuleGlobalClientContext;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tokio_stream::wrappers::WatchStream;
 use tracing::{Span, debug, info, warn};
 
@@ -141,6 +141,17 @@ pub(crate) struct PrimaryModuleCandidates {
 pub(crate) type ModuleRecoveryFuture =
     Pin<Box<maybe_add_send!(dyn Future<Output = Result<Option<Amount>, ClientModuleError>>)>>;
 
+/// A single attempt to recover a module, together with the channel it reports
+/// its progress on.
+pub(crate) type ModuleRecoveryAttempt = (ModuleRecoveryFuture, watch::Receiver<RecoveryProgress>);
+
+/// Starts an attempt to recover a module from the given progress.
+///
+/// Called once for the initial attempt, and again for every retry requested
+/// with [`Client::retry_failed_recoveries`].
+pub(crate) type ModuleRecoveryFactory =
+    Box<maybe_add_send!(dyn FnMut(RecoveryProgress) -> ModuleRecoveryAttempt)>;
+
 /// The state of a single module's recovery, as tracked by the client.
 ///
 /// [`RecoveryProgress`] can only ever express how far a recovery got, never
@@ -174,9 +185,14 @@ pub(crate) enum RecoveryStatus {
     /// The recovery terminally failed at `last_progress`, which is kept so the
     /// progress-reporting APIs can keep describing the module. `error` is
     /// shared, because every waiter on the recovery is handed the same failure.
+    ///
+    /// It stays failed until `retry` is notified. Every failure comes with a
+    /// `retry` of its own, so however often one is notified, it starts a single
+    /// new attempt and has no effect on a later failure.
     Failed {
         last_progress: RecoveryProgress,
         error: Arc<ClientModuleError>,
+        retry: Arc<Notify>,
     },
 }
 
@@ -2197,11 +2213,12 @@ impl Client {
     /// soon as any one of them fails terminally.
     ///
     /// A [`RecoveryError::Failed`] does not mean the recovery task is done: the
-    /// failed module's progress stays pending forever (so
+    /// failed module's progress stays pending (so
     /// [`Self::has_pending_recoveries`] keeps returning `true`) and the
-    /// recovery task stays parked. The failure is in-memory only and is not
-    /// persisted, so reopening the client retries the recovery from its last
-    /// persisted, non-terminal progress.
+    /// recovery task stays parked until [`Self::retry_failed_recoveries`] is
+    /// called. The failure is in-memory only and is not persisted, so reopening
+    /// the client also retries the recovery from its last persisted,
+    /// non-terminal progress.
     ///
     /// A bit of a heavy approach.
     pub async fn wait_for_all_recoveries(&self) -> Result<(), RecoveryError> {
@@ -2210,6 +2227,71 @@ impl Client {
             |_module_instance_id| true,
         )
         .await
+    }
+
+    /// Retry the recovery of every module whose recovery is currently failed
+    ///
+    /// Starts one new attempt per failed module, which resumes from the
+    /// recovery state the module persisted. Modules that are still recovering
+    /// or already recovered are left alone, so this does nothing if no recovery
+    /// failed. Requesting a retry of the same failure more than once still
+    /// starts a single attempt.
+    ///
+    /// Returns as soon as the new attempts are running, without waiting for
+    /// their outcome. Waiting for it with [`Self::wait_for_all_recoveries`] or
+    /// [`Self::wait_for_module_kind_recovery`] afterwards does not report the
+    /// failures that were just retried anymore. An attempt that fails again is
+    /// reported like the first one, and is not retried until this is called
+    /// again.
+    ///
+    /// Returns [`RecoveryError::ClientStopped`] if the client is shutting down.
+    /// An attempt that already started still runs to its end in that case.
+    pub async fn retry_failed_recoveries(&self) -> Result<(), RecoveryError> {
+        let mut status_receiver = self.client_recovery_status_receiver.clone();
+        let retries: Vec<Arc<Notify>> = status_receiver
+            .borrow()
+            .values()
+            .filter_map(|status| match status {
+                RecoveryStatus::Failed { retry, .. } => Some(retry.clone()),
+                RecoveryStatus::InProgress(_) => None,
+            })
+            .collect();
+
+        if retries.is_empty() {
+            return Ok(());
+        }
+
+        for retry in &retries {
+            // Unlike `notify_waiters`, this is remembered if the recovery task
+            // isn't waiting for it yet.
+            retry.notify_one();
+        }
+
+        let retries_running = async {
+            status_receiver
+                .wait_for(|statuses| {
+                    // Compared by identity, since a new attempt may already
+                    // have failed again by the time this gets to look.
+                    !statuses.values().any(|status| {
+                        matches!(
+                            status,
+                            RecoveryStatus::Failed { retry, .. }
+                                if retries.iter().any(|requested| Arc::ptr_eq(requested, retry))
+                        )
+                    })
+                })
+                .await
+                .map(|_statuses| ())
+        };
+
+        // Other recoveries can keep the status channel open during a shutdown,
+        // while nothing is left to accept the retry.
+        self.task_group
+            .make_handle()
+            .cancel_on_shutdown(retries_running)
+            .await
+            .map_err(|_shutting_down| RecoveryError::ClientStopped)?
+            .map_err(|_closed| RecoveryError::ClientStopped)
     }
 
     /// Wait for the recovery of every module accepted by `module_filter` to
@@ -2233,9 +2315,9 @@ impl Client {
                         .map(|(_module_instance_id, status)| status)
                 };
 
-                // A failure is terminal, so waiting for the modules that are
-                // still recovering would only delay an outcome that can no
-                // longer change.
+                // A failure is terminal unless a retry is requested, so waiting
+                // for the modules that are still recovering would only delay
+                // an outcome that won't change on its own.
                 matching().any(|status| matches!(status, RecoveryStatus::Failed { .. }))
                     || matching().all(RecoveryStatus::is_successfully_done)
             })
@@ -2323,11 +2405,7 @@ impl Client {
     fn spawn_module_recoveries_task(
         &self,
         recovery_sender: watch::Sender<BTreeMap<ModuleInstanceId, RecoveryStatus>>,
-        module_recoveries: BTreeMap<ModuleInstanceId, ModuleRecoveryFuture>,
-        module_recovery_progress_receivers: BTreeMap<
-            ModuleInstanceId,
-            watch::Receiver<RecoveryProgress>,
-        >,
+        module_recoveries: BTreeMap<ModuleInstanceId, ModuleRecoveryFactory>,
         // Sourced from the config rather than `self.modules`, since modules
         // currently being recovered are not yet initialized in the registry.
         module_kinds: BTreeMap<ModuleInstanceId, ModuleKind>,
@@ -2337,15 +2415,17 @@ impl Client {
         // A module can finish its own final database commit before the client
         // persists the corresponding completed progress below. Keep the
         // coordinator alive across graceful shutdown so that gap cannot cause
-        // a non-idempotent module finalization to be replayed on reopen.
-        self.spawn("module recoveries", |_task_handle| async {
+        // a non-idempotent module finalization to be replayed on reopen. The
+        // handle only ends the wait for a retry of a failed recovery, which has
+        // no such gap.
+        self.spawn("module recoveries", |task_handle| async {
             Self::run_module_recoveries_task(
                 db,
                 log_ordering_wakeup_tx,
                 recovery_sender,
                 module_recoveries,
-                module_recovery_progress_receivers,
                 module_kinds,
+                task_handle,
             )
             .await;
         });
@@ -2355,14 +2435,11 @@ impl Client {
         db: Database,
         log_ordering_wakeup_tx: watch::Sender<()>,
         recovery_sender: watch::Sender<BTreeMap<ModuleInstanceId, RecoveryStatus>>,
-        module_recoveries: BTreeMap<ModuleInstanceId, ModuleRecoveryFuture>,
-        module_recovery_progress_receivers: BTreeMap<
-            ModuleInstanceId,
-            watch::Receiver<RecoveryProgress>,
-        >,
+        module_recoveries: BTreeMap<ModuleInstanceId, ModuleRecoveryFactory>,
         module_kinds: BTreeMap<ModuleInstanceId, ModuleKind>,
+        task_handle: TaskHandle,
     ) {
-        debug!(target: LOG_CLIENT_RECOVERY, num_modules=%module_recovery_progress_receivers.len(), "Staring module recoveries");
+        debug!(target: LOG_CLIENT_RECOVERY, num_modules=%module_recoveries.len(), "Staring module recoveries");
 
         // A recovery update for a single module: either an intermediate progress
         // report, or the final completion carrying the recovered amount (if the
@@ -2372,97 +2449,112 @@ impl Client {
             Completed(Option<Amount>),
         }
 
-        let mut completed_stream = Vec::new();
-        let progress_stream = futures::stream::FuturesUnordered::new();
+        let mut futures = futures::stream::select_all(module_recoveries.into_iter().map(
+            |(module_instance_id, mut start_recovery)| {
+                let recovery_sender = recovery_sender.clone();
+                let task_handle = task_handle.clone();
 
-        for (module_instance_id, f) in module_recoveries {
-            let recovery_sender = recovery_sender.clone();
-            completed_stream.push(futures::stream::once(Box::pin(async move {
-                match f.await {
-                    Ok(amount) => (module_instance_id, RecoveryUpdate::Completed(amount)),
-                    Err(err) => {
+                Box::pin(async_stream::stream! {
+                    let current_progress = || {
+                        recovery_sender
+                            .borrow()
+                            .get(&module_instance_id)
+                            .expect("existing status must be present")
+                            .progress()
+                    };
+
+                    loop {
+                        let error = {
+                            let (recovery, progress_rx) = start_recovery(current_progress());
+                            // Scoped to the attempt, so whatever progress it
+                            // still reports once it failed can neither erase
+                            // the failure nor pass for progress of a retry.
+                            let mut attempt = futures::stream::select(
+                                WatchStream::new(progress_rx)
+                                    .map(|progress| Ok(RecoveryUpdate::Progress(progress))),
+                                futures::stream::once(recovery)
+                                    .map(|result| result.map(RecoveryUpdate::Completed)),
+                            );
+
+                            loop {
+                                match attempt.next().await {
+                                    Some(Ok(update)) => {
+                                        let completed =
+                                            matches!(update, RecoveryUpdate::Completed(_));
+                                        yield (module_instance_id, update);
+                                        if completed {
+                                            return;
+                                        }
+                                    }
+                                    Some(Err(err)) => break err,
+                                    None => return,
+                                }
+                            }
+                        };
+
                         warn!(
                             target: LOG_CLIENT,
-                            err = %err.fmt_compact(), module_instance_id, "Module recovery failed"
+                            err = %error.fmt_compact(), module_instance_id, "Module recovery failed"
                         );
-                        let error = Arc::new(err);
+
+                        let last_progress = current_progress();
+                        // Published together with the failure, so a retry
+                        // requested before this task gets to wait for it below
+                        // is not lost.
+                        let retry = Arc::new(Notify::new());
                         // since the progress a module reports can't express a
-                        // failure, record it as the terminal state of this
-                        // module's recovery for anyone waiting on the outcome.
-                        // Keyed by module instance so a later failure of
-                        // another module can't overwrite this one before a
-                        // waiter observes it.
+                        // failure, record it as the state of this module's
+                        // recovery for anyone waiting on the outcome. Keyed by
+                        // module instance so a later failure of another module
+                        // can't overwrite this one before a waiter observes it.
                         recovery_sender.send_modify(|statuses| {
-                            let last_progress = statuses
-                                .get(&module_instance_id)
-                                .expect("existing status must be present")
-                                .progress();
                             statuses.insert(
                                 module_instance_id,
                                 RecoveryStatus::Failed {
                                     last_progress,
-                                    error,
+                                    error: Arc::new(error),
+                                    retry: retry.clone(),
                                 },
                             );
                         });
-                        // The terminal failure is now published to the waiters,
-                        // and this branch stays pending on purpose so the
-                        // recovery coordinator and its single status sender
-                        // remain alive. The failed module's progress never
-                        // becomes done either, so observers that only see the
-                        // progress keep treating the recovery as pending, which
-                        // it effectively is. The failure is deliberately not
-                        // persisted, so reopening the client retries the
-                        // recovery.
-                        futures::future::pending::<()>().await;
-                        unreachable!()
+
+                        // The failed module's progress never becomes done, so
+                        // observers that only see the progress keep treating
+                        // the recovery as pending, which it effectively is. The
+                        // failure is deliberately not persisted, so reopening
+                        // the client retries the recovery too.
+                        if task_handle.cancel_on_shutdown(retry.notified()).await.is_err() {
+                            return;
+                        }
+
+                        info!(
+                            target: LOG_CLIENT_RECOVERY,
+                            module_instance_id,
+                            "Retrying failed module recovery"
+                        );
+                        // Replacing the failure is also what tells
+                        // `retry_failed_recoveries` that its request was
+                        // accepted.
+                        recovery_sender.send_modify(|statuses| {
+                            statuses.insert(
+                                module_instance_id,
+                                RecoveryStatus::InProgress(last_progress),
+                            );
+                        });
                     }
-                }
-            })));
-        }
-
-        for (module_instance_id, rx) in module_recovery_progress_receivers {
-            progress_stream.push(
-                tokio_stream::wrappers::WatchStream::new(rx)
-                    .fuse()
-                    .map(move |progress| (module_instance_id, RecoveryUpdate::Progress(progress))),
-            );
-        }
-
-        let mut futures = futures::stream::select(
-            futures::stream::select_all(progress_stream),
-            futures::stream::select_all(completed_stream),
-        );
+                })
+            },
+        ));
 
         while let Some((module_instance_id, update)) = futures.next().await {
-            // Cloned so the `watch::Ref` is released right here: holding it
+            // Copied out so the `watch::Ref` is released right here: holding it
             // across the awaits or the `send_modify` below would deadlock the
             // channel it borrows from.
-            let prev_status = recovery_sender
+            let prev_progress = recovery_sender
                 .borrow()
                 .get(&module_instance_id)
                 .expect("existing status must be present")
-                .clone();
-
-            // A failure is the terminal state of a module's recovery, but
-            // progress and completion are merged without any ordering between
-            // them, so a stale progress update of that module can still arrive
-            // after it. Applying it would overwrite the failure with an
-            // in-progress status, and a waiter subscribing afterwards would
-            // block forever again. Ignoring it entirely, without touching the
-            // channel, also keeps subscribers from seeing a snapshot that says
-            // nothing new. Mirrors the sticky "once done, stick with it"
-            // handling below.
-            if matches!(prev_status, RecoveryStatus::Failed { .. }) {
-                debug!(
-                    target: LOG_CLIENT_RECOVERY,
-                    module_instance_id,
-                    "Ignoring a recovery update of a module whose recovery already failed"
-                );
-                continue;
-            }
-
-            let prev_progress = prev_status.progress();
+                .progress();
 
             // A module reports its progress on a channel it owns, so the values
             // arriving here are untrusted: `update_recovery_progress` filters

@@ -58,7 +58,9 @@ use crate::api_announcements::{
     run_api_announcement_refresh_task, store_api_announcements_updates_from_peers,
 };
 use crate::backup::{ClientBackup, Metadata};
-use crate::client::{ModuleRecoveryFuture, PrimaryModuleCandidates, RecoveryStatus};
+use crate::client::{
+    ModuleRecoveryFactory, ModuleRecoveryFuture, PrimaryModuleCandidates, RecoveryStatus,
+};
 use crate::db::{
     self, ApiSecretKey, ChainIdKey, ClientInitStateKey, ClientMetadataKey, ClientModuleRecovery,
     ClientModuleRecoveryState, ClientPreRootSecretHashKey, InitMode, InitState,
@@ -767,12 +769,10 @@ impl ClientBuilder {
             None
         };
 
-        let mut module_recoveries: BTreeMap<ModuleInstanceId, ModuleRecoveryFuture> =
+        let mut module_recoveries: BTreeMap<ModuleInstanceId, ModuleRecoveryFactory> =
             BTreeMap::new();
-        let mut module_recovery_progress_receivers: BTreeMap<
-            ModuleInstanceId,
-            watch::Receiver<RecoveryProgress>,
-        > = BTreeMap::new();
+        let mut recovery_receiver_init_val: BTreeMap<ModuleInstanceId, RecoveryStatus> =
+            BTreeMap::new();
 
         let final_client = FinalClientIface::default();
 
@@ -807,9 +807,11 @@ impl ClientBuilder {
                 };
 
                 // since the exact logic of when to start recovery is a bit gnarly,
-                // the recovery call is extracted here.
-                let start_module_recover_fn =
-                    |snapshot: Option<ClientBackup>, progress: RecoveryProgress| {
+                // the recovery call is extracted here. It owns everything it
+                // needs and hands out clones, so a failed recovery can be
+                // started again.
+                let module_recovery_factory =
+                    |snapshot: Option<ClientBackup>| -> ModuleRecoveryFactory {
                         let module_config = module_config.clone();
                         let num_peers = NumPeers::from(config.global.api_endpoints.len());
                         let db = db.clone();
@@ -819,15 +821,31 @@ impl ClientBuilder {
                         let root_secret = root_secret.clone();
                         let admin_auth = self.admin_creds.as_ref().map(|creds| creds.auth.clone());
                         let final_client = final_client.clone();
-                        let (progress_tx, progress_rx) = tokio::sync::watch::channel(progress);
                         let task_group = task_group.clone();
                         let module_init = module_init.clone();
                         let user_bitcoind_rpc = user_bitcoind_rpc.clone();
                         let user_bitcoind_rpc_no_chain_id =
                             self.bitcoind_rpc_no_chain_id_factory.clone();
                         let client_span = client_span.clone();
-                        (
-                            Box::pin(async move {
+                        let core_api_version = common_api_versions.core;
+                        Box::new(move |progress: RecoveryProgress| {
+                            let snapshot = snapshot.clone();
+                            let module_config = module_config.clone();
+                            let db = db.clone();
+                            let kind = kind.clone();
+                            let notifier = notifier.clone();
+                            let api = api.clone();
+                            let root_secret = root_secret.clone();
+                            let admin_auth = admin_auth.clone();
+                            let final_client = final_client.clone();
+                            let (progress_tx, progress_rx) = watch::channel(progress);
+                            let task_group = task_group.clone();
+                            let module_init = module_init.clone();
+                            let user_bitcoind_rpc = user_bitcoind_rpc.clone();
+                            let user_bitcoind_rpc_no_chain_id =
+                                user_bitcoind_rpc_no_chain_id.clone();
+                            let client_span = client_span.clone();
+                            let recovery: ModuleRecoveryFuture = Box::pin(async move {
                                 module_init
                                     .recover(
                                         final_client.clone(),
@@ -836,7 +854,7 @@ impl ClientBuilder {
                                         module_config.clone(),
                                         db.clone(),
                                         module_instance_id,
-                                        common_api_versions.core,
+                                        core_api_version,
                                         api_version,
                                         root_secret.derive_module_secret(module_instance_id),
                                         notifier.clone(),
@@ -861,9 +879,9 @@ impl ClientBuilder {
                                             "Module failed to recover"
                                         );
                                     })
-                            }),
-                            progress_rx,
-                        )
+                            });
+                            (recovery, progress_rx)
+                        })
                     };
 
                 // A module that does not implement recovery has nothing to
@@ -913,8 +931,8 @@ impl ClientBuilder {
                                         progress = %module_recovery_state.progress,
                                         "Starting module recovery with an existing progress"
                                     );
-                                    Some(start_module_recover_fn(
-                                        snapshot,
+                                    Some((
+                                        module_recovery_factory(snapshot),
                                         module_recovery_state.progress,
                                     ))
                                 }
@@ -940,7 +958,7 @@ impl ClientBuilder {
                                     id = %module_instance_id,
                                     %kind, "Starting new module recovery"
                                 );
-                                Some(start_module_recover_fn(snapshot, progress))
+                                Some((module_recovery_factory(snapshot), progress))
                             }
                         }
                     }
@@ -954,10 +972,10 @@ impl ClientBuilder {
                 // complete.
                 let initialize_module = recovery.is_none() || recovery_mode == RecoveryMode::Usable;
 
-                if let Some((recovery, recovery_progress_rx)) = recovery {
-                    module_recoveries.insert(module_instance_id, recovery);
-                    module_recovery_progress_receivers
-                        .insert(module_instance_id, recovery_progress_rx);
+                if let Some((start_recovery, progress)) = recovery {
+                    module_recoveries.insert(module_instance_id, start_recovery);
+                    recovery_receiver_init_val
+                        .insert(module_instance_id, RecoveryStatus::InProgress(progress));
                 }
 
                 if initialize_module {
@@ -1057,15 +1075,6 @@ impl ClientBuilder {
             )
         });
 
-        let recovery_receiver_init_val = module_recovery_progress_receivers
-            .iter()
-            .map(|(module_instance_id, rx)| {
-                (
-                    *module_instance_id,
-                    RecoveryStatus::InProgress(*rx.borrow()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
         let (client_recovery_status_sender, client_recovery_status_receiver) =
             watch::channel(recovery_receiver_init_val);
 
@@ -1203,7 +1212,6 @@ impl ClientBuilder {
             client_arc.spawn_module_recoveries_task(
                 client_recovery_status_sender,
                 module_recoveries,
-                module_recovery_progress_receivers,
                 module_kinds,
             );
         }

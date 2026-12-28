@@ -476,7 +476,8 @@ pub trait ClientModuleInit: ModuleInit + Sized {
     /// `ModuleRecoveryCompleted` event.
     ///
     /// If `Err` is returned, the higher level client/application might try
-    /// again at a different time (client restarted, code version changed, etc.)
+    /// again at a different time (client restarted, code version changed,
+    /// etc.), including by calling this again without restarting the client.
     ///
     /// The default body fails with [`ClientModuleError::Unsupported`]: a
     /// module that declares a recovery mode other than [`RecoveryMode::None`]
