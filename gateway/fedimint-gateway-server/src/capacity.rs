@@ -32,10 +32,13 @@ const SIGNIFICANT_DIGITS: u32 = 2;
 /// Lightning, per direction.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct RoutableCapacity {
-    /// The largest amount that can be received and forwarded to a federation.
+    /// A rounded-down public estimate of the largest amount that can be
+    /// received and forwarded to a federation.
     pub max_receivable: Amount,
-    /// The largest amount that can be forwarded out over Lightning.
+    /// A rounded-down public estimate of the largest amount that can be
+    /// forwarded out over Lightning.
     pub max_sendable: Amount,
+    max_receivable_unrounded: Amount,
 }
 
 impl RoutableCapacity {
@@ -59,7 +62,13 @@ impl RoutableCapacity {
         Self {
             max_receivable: Amount::from_sats(round_down(inbound_sats)),
             max_sendable: Amount::from_sats(round_down(outbound_sats)),
+            max_receivable_unrounded: Amount::from_sats(inbound_sats),
         }
+    }
+
+    /// Returns whether `amount` exceeds the exact inbound capacity snapshot.
+    pub fn exceeds_receive_capacity(&self, amount: Amount) -> bool {
+        self.max_receivable_unrounded < amount
     }
 }
 

@@ -67,6 +67,17 @@ fn capacity_sum_saturates() {
     ]);
 
     assert_eq!(capacity.max_receivable, Amount::from_sats(round_down(u64::MAX)));
+    assert!(!capacity.exceeds_receive_capacity(Amount::from_sats(u64::MAX)));
+}
+
+#[test]
+fn receive_capacity_check_uses_unrounded_value() {
+    let capacity = RoutableCapacity::from_channels(&[channel(1_099_999, 0, true)]);
+
+    assert_eq!(capacity.max_receivable, Amount::from_sats(1_000_000));
+    assert!(!capacity.exceeds_receive_capacity(Amount::from_sats(1_050_000)));
+    assert!(!capacity.exceeds_receive_capacity(Amount::from_sats(1_099_999)));
+    assert!(capacity.exceeds_receive_capacity(Amount::from_msats(1_099_999_001)));
 }
 
 #[tokio::test]
@@ -76,6 +87,7 @@ async fn cache_refreshes_once_while_fresh_and_remembers_failures() {
     let capacity = RoutableCapacity {
         max_receivable: Amount::from_sats(1),
         max_sendable: Amount::from_sats(2),
+        max_receivable_unrounded: Amount::from_sats(1),
     };
 
     for _ in 0..3 {
