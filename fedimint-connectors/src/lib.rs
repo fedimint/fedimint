@@ -777,36 +777,29 @@ pub struct ConnectionPool<T: IConnection + ?Sized> {
     /// Available connectors which we can make connections
     connectors: ConnectorRegistry,
 
-    active_connections: watch::Sender<BTreeSet<SafeUrl>>,
+    state: Arc<PoolState<T>>,
+}
 
-    /// Connection pool
-    ///
-    /// Every entry in this map will be created on demand and correspond to a
-    /// single outgoing connection to a certain URL that is in the process
-    /// of being established, or we already established.
-    #[allow(clippy::type_complexity)]
-    connections: Arc<tokio::sync::Mutex<HashMap<SafeUrl, Arc<ConnectionState<T>>>>>,
+#[derive(Debug)]
+struct PoolState<T: IConnection + ?Sized> {
+    active_connections: watch::Sender<BTreeSet<SafeUrl>>,
+    /// Never sent to. Dropping the last pool handle closes this channel,
+    /// waking even watchers for transports that never disconnect (HTTP).
+    lifetime: watch::Sender<()>,
+    /// One shared entry per URL, including attempts still in progress.
+    connections: tokio::sync::Mutex<HashMap<SafeUrl, Arc<ConnectionState<T>>>>,
 }
 
 impl<T: IConnection + ?Sized> Clone for ConnectionPool<T> {
     fn clone(&self) -> Self {
         Self {
             connectors: self.connectors.clone(),
-            connections: self.connections.clone(),
-            active_connections: self.active_connections.clone(),
+            state: self.state.clone(),
         }
     }
 }
 
-impl<T: IConnection + ?Sized> ConnectionPool<T> {
-    pub fn new(connectors: ConnectorRegistry) -> Self {
-        Self {
-            connectors,
-            connections: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            active_connections: watch::channel(BTreeSet::new()).0,
-        }
-    }
-
+impl<T: IConnection + ?Sized> PoolState<T> {
     async fn get_or_init_pool_entry(&self, url: &SafeUrl) -> Arc<ConnectionState<T>> {
         let mut pool_locked = self.connections.lock().await;
         pool_locked
@@ -834,6 +827,19 @@ impl<T: IConnection + ?Sized> ConnectionPool<T> {
             .or_insert_with(|| Arc::new(ConnectionState::new_initial()))
             .clone()
     }
+}
+
+impl<T: IConnection + ?Sized> ConnectionPool<T> {
+    pub fn new(connectors: ConnectorRegistry) -> Self {
+        Self {
+            connectors,
+            state: Arc::new(PoolState {
+                active_connections: watch::channel(BTreeSet::new()).0,
+                lifetime: watch::channel(()).0,
+                connections: tokio::sync::Mutex::new(HashMap::new()),
+            }),
+        }
+    }
 
     pub async fn get_or_create_connection<F, Fut>(
         &self,
@@ -845,7 +851,7 @@ impl<T: IConnection + ?Sized> ConnectionPool<T> {
         F: Fn(SafeUrl, Option<String>, ConnectorRegistry) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = ServerResult<Arc<T>>> + Send + 'static,
     {
-        let pool_entry_arc = self.get_or_init_pool_entry(url).await;
+        let pool_entry_arc = self.state.get_or_init_pool_entry(url).await;
 
         let leader_tx = loop {
             let mut leader_rx = {
@@ -907,23 +913,25 @@ impl<T: IConnection + ?Sized> ConnectionPool<T> {
 
                 let conn = res?;
 
-                self.active_connections.send_modify(|v| {
+                self.state.active_connections.send_modify(|v| {
                     v.insert(url.clone());
                 });
 
                 fedimint_core::runtime::spawn("connection disconnect watch", {
                     let conn = conn.clone();
-                    let s = self.clone();
+                    let state = Arc::downgrade(&self.state);
+                    let mut lifetime = self.state.lifetime.subscribe();
                     let url = url.clone();
                     async move {
-                        // wait for this connection to disconnect
-                        conn.await_disconnection().await;
-                        // And afterwards, update `active_connections`.
-                        //
-                        // This will update the `active_connections` just like calling
-                        // `get_or_create_connection` normally do, but we will
-                        // not attempt to do anything with the result (i.e. try to connect).
-                        s.get_or_init_pool_entry(&url).await;
+                        tokio::select! {
+                            _ = lifetime.changed() => {}
+                            _ = conn.await_disconnection() => {
+                                // Only a live pool needs the disconnect notification.
+                                if let Some(state) = state.upgrade() {
+                                    state.get_or_init_pool_entry(&url).await;
+                                }
+                            }
+                        }
                     }
                 });
 
@@ -936,7 +944,7 @@ impl<T: IConnection + ?Sized> ConnectionPool<T> {
     }
     /// Get receiver for changes in the active connections
     pub fn get_active_connection_receiver(&self) -> watch::Receiver<BTreeSet<SafeUrl>> {
-        self.active_connections.subscribe()
+        self.state.active_connections.subscribe()
     }
 
     pub async fn wait_for_initialized_connections(&self) {
