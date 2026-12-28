@@ -777,270 +777,278 @@
 <a href=#777 id=777 data-nosnippet>777</a>    <span class="doccomment">/// Available connectors which we can make connections
 <a href=#778 id=778 data-nosnippet>778</a>    </span>connectors: ConnectorRegistry,
 <a href=#779 id=779 data-nosnippet>779</a>
-<a href=#780 id=780 data-nosnippet>780</a>    active_connections: watch::Sender&lt;BTreeSet&lt;SafeUrl&gt;&gt;,
-<a href=#781 id=781 data-nosnippet>781</a>
-<a href=#782 id=782 data-nosnippet>782</a>    <span class="doccomment">/// Connection pool
-<a href=#783 id=783 data-nosnippet>783</a>    ///
-<a href=#784 id=784 data-nosnippet>784</a>    /// Every entry in this map will be created on demand and correspond to a
-<a href=#785 id=785 data-nosnippet>785</a>    /// single outgoing connection to a certain URL that is in the process
-<a href=#786 id=786 data-nosnippet>786</a>    /// of being established, or we already established.
-<a href=#787 id=787 data-nosnippet>787</a>    </span><span class="attr">#[allow(clippy::type_complexity)]
-<a href=#788 id=788 data-nosnippet>788</a>    </span>connections: Arc&lt;tokio::sync::Mutex&lt;HashMap&lt;SafeUrl, Arc&lt;ConnectionState&lt;T&gt;&gt;&gt;&gt;&gt;,
-<a href=#789 id=789 data-nosnippet>789</a>}
-<a href=#790 id=790 data-nosnippet>790</a>
-<a href=#791 id=791 data-nosnippet>791</a><span class="kw">impl</span>&lt;T: IConnection + <span class="question-mark">?</span>Sized&gt; Clone <span class="kw">for </span>ConnectionPool&lt;T&gt; {
-<a href=#792 id=792 data-nosnippet>792</a>    <span class="kw">fn </span>clone(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="self">Self </span>{
-<a href=#793 id=793 data-nosnippet>793</a>        <span class="self">Self </span>{
-<a href=#794 id=794 data-nosnippet>794</a>            connectors: <span class="self">self</span>.connectors.clone(),
-<a href=#795 id=795 data-nosnippet>795</a>            connections: <span class="self">self</span>.connections.clone(),
-<a href=#796 id=796 data-nosnippet>796</a>            active_connections: <span class="self">self</span>.active_connections.clone(),
-<a href=#797 id=797 data-nosnippet>797</a>        }
-<a href=#798 id=798 data-nosnippet>798</a>    }
-<a href=#799 id=799 data-nosnippet>799</a>}
-<a href=#800 id=800 data-nosnippet>800</a>
-<a href=#801 id=801 data-nosnippet>801</a><span class="kw">impl</span>&lt;T: IConnection + <span class="question-mark">?</span>Sized&gt; ConnectionPool&lt;T&gt; {
-<a href=#802 id=802 data-nosnippet>802</a>    <span class="kw">pub fn </span>new(connectors: ConnectorRegistry) -&gt; <span class="self">Self </span>{
-<a href=#803 id=803 data-nosnippet>803</a>        <span class="self">Self </span>{
-<a href=#804 id=804 data-nosnippet>804</a>            connectors,
-<a href=#805 id=805 data-nosnippet>805</a>            connections: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-<a href=#806 id=806 data-nosnippet>806</a>            active_connections: watch::channel(BTreeSet::new()).<span class="number">0</span>,
-<a href=#807 id=807 data-nosnippet>807</a>        }
-<a href=#808 id=808 data-nosnippet>808</a>    }
-<a href=#809 id=809 data-nosnippet>809</a>
-<a href=#810 id=810 data-nosnippet>810</a>    <span class="kw">async fn </span>get_or_init_pool_entry(<span class="kw-2">&amp;</span><span class="self">self</span>, url: <span class="kw-2">&amp;</span>SafeUrl) -&gt; Arc&lt;ConnectionState&lt;T&gt;&gt; {
-<a href=#811 id=811 data-nosnippet>811</a>        <span class="kw">let </span><span class="kw-2">mut </span>pool_locked = <span class="self">self</span>.connections.lock().<span class="kw">await</span>;
-<a href=#812 id=812 data-nosnippet>812</a>        pool_locked
-<a href=#813 id=813 data-nosnippet>813</a>            .entry(url.to_owned())
-<a href=#814 id=814 data-nosnippet>814</a>            .and_modify(|entry_arc| {
-<a href=#815 id=815 data-nosnippet>815</a>                <span class="comment">// Check if existing connection is disconnected and reset the whole entry.
-<a href=#816 id=816 data-nosnippet>816</a>                //
-<a href=#817 id=817 data-nosnippet>817</a>                // This resets the state (like connectivity backoff), which is what we want.
-<a href=#818 id=818 data-nosnippet>818</a>                // Since the (`OnceCell`) was already initialized, it means connection was
-<a href=#819 id=819 data-nosnippet>819</a>                // successfully before, and disconnected afterwards.
-<a href=#820 id=820 data-nosnippet>820</a>                </span><span class="kw">if let </span><span class="prelude-val">Some</span>(existing_conn) = entry_arc.connection.get()
-<a href=#821 id=821 data-nosnippet>821</a>                    &amp;&amp; !existing_conn.is_connected()
-<a href=#822 id=822 data-nosnippet>822</a>                {
-<a href=#823 id=823 data-nosnippet>823</a>                    <span class="macro">trace!</span>(
-<a href=#824 id=824 data-nosnippet>824</a>                        target: LOG_CLIENT_NET_API,
-<a href=#825 id=825 data-nosnippet>825</a>                        %url,
-<a href=#826 id=826 data-nosnippet>826</a>                        <span class="string">"Existing connection is disconnected, removing from pool"
-<a href=#827 id=827 data-nosnippet>827</a>                    </span>);
-<a href=#828 id=828 data-nosnippet>828</a>                    <span class="self">self</span>.active_connections.send_modify(|v| {
-<a href=#829 id=829 data-nosnippet>829</a>                        v.remove(url);
-<a href=#830 id=830 data-nosnippet>830</a>                    });
-<a href=#831 id=831 data-nosnippet>831</a>                    <span class="kw-2">*</span>entry_arc = Arc::new(ConnectionState::new_reconnecting());
-<a href=#832 id=832 data-nosnippet>832</a>                }
-<a href=#833 id=833 data-nosnippet>833</a>            })
-<a href=#834 id=834 data-nosnippet>834</a>            .or_insert_with(|| Arc::new(ConnectionState::new_initial()))
-<a href=#835 id=835 data-nosnippet>835</a>            .clone()
-<a href=#836 id=836 data-nosnippet>836</a>    }
-<a href=#837 id=837 data-nosnippet>837</a>
-<a href=#838 id=838 data-nosnippet>838</a>    <span class="kw">pub async fn </span>get_or_create_connection&lt;F, Fut&gt;(
-<a href=#839 id=839 data-nosnippet>839</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
-<a href=#840 id=840 data-nosnippet>840</a>        url: <span class="kw-2">&amp;</span>SafeUrl,
-<a href=#841 id=841 data-nosnippet>841</a>        api_secret: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
-<a href=#842 id=842 data-nosnippet>842</a>        create_connection: F,
-<a href=#843 id=843 data-nosnippet>843</a>    ) -&gt; ServerResult&lt;Arc&lt;T&gt;&gt;
-<a href=#844 id=844 data-nosnippet>844</a>    <span class="kw">where
-<a href=#845 id=845 data-nosnippet>845</a>        </span>F: Fn(SafeUrl, <span class="prelude-ty">Option</span>&lt;String&gt;, ConnectorRegistry) -&gt; Fut + Clone + Send + Sync + <span class="lifetime">'static</span>,
-<a href=#846 id=846 data-nosnippet>846</a>        Fut: Future&lt;Output = ServerResult&lt;Arc&lt;T&gt;&gt;&gt; + Send + <span class="lifetime">'static</span>,
-<a href=#847 id=847 data-nosnippet>847</a>    {
-<a href=#848 id=848 data-nosnippet>848</a>        <span class="kw">let </span>pool_entry_arc = <span class="self">self</span>.get_or_init_pool_entry(url).<span class="kw">await</span>;
-<a href=#849 id=849 data-nosnippet>849</a>
-<a href=#850 id=850 data-nosnippet>850</a>        <span class="kw">let </span>leader_tx = <span class="kw">loop </span>{
-<a href=#851 id=851 data-nosnippet>851</a>            <span class="kw">let </span><span class="kw-2">mut </span>leader_rx = {
-<a href=#852 id=852 data-nosnippet>852</a>                <span class="kw">let </span><span class="kw-2">mut </span>chan_locked = pool_entry_arc
-<a href=#853 id=853 data-nosnippet>853</a>                    .merge_connection_attempts_chan
-<a href=#854 id=854 data-nosnippet>854</a>                    .lock()
-<a href=#855 id=855 data-nosnippet>855</a>                    .expect(<span class="string">"locking error"</span>);
-<a href=#856 id=856 data-nosnippet>856</a>
-<a href=#857 id=857 data-nosnippet>857</a>                <span class="kw">if </span>chan_locked.is_closed() {
-<a href=#858 id=858 data-nosnippet>858</a>                    <span class="kw">let </span>(leader_tx, leader_rx) = broadcast::channel(<span class="number">1</span>);
-<a href=#859 id=859 data-nosnippet>859</a>                    <span class="kw-2">*</span>chan_locked = leader_rx;
-<a href=#860 id=860 data-nosnippet>860</a>                    <span class="comment">// whoever was trying to connect last time is gone
-<a href=#861 id=861 data-nosnippet>861</a>                    // we're out of this lame loop for followers
-<a href=#862 id=862 data-nosnippet>862</a>                    </span><span class="kw">break </span>leader_tx;
-<a href=#863 id=863 data-nosnippet>863</a>                }
-<a href=#864 id=864 data-nosnippet>864</a>
-<a href=#865 id=865 data-nosnippet>865</a>                <span class="comment">// lets piggyback on the existing leader
-<a href=#866 id=866 data-nosnippet>866</a>                </span>chan_locked.resubscribe()
-<a href=#867 id=867 data-nosnippet>867</a>            };
-<a href=#868 id=868 data-nosnippet>868</a>
-<a href=#869 id=869 data-nosnippet>869</a>            <span class="kw">if let </span><span class="prelude-val">Ok</span>(res) = leader_rx.recv().<span class="kw">await </span>{
-<a href=#870 id=870 data-nosnippet>870</a>                <span class="kw">match </span>res {
-<a href=#871 id=871 data-nosnippet>871</a>                    <span class="prelude-val">Ok</span>(o) =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(o),
-<a href=#872 id=872 data-nosnippet>872</a>                    <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#873 id=873 data-nosnippet>873</a>                        <span class="kw">return </span><span class="prelude-val">Err</span>(ServerError::Connection(err.into()));
-<a href=#874 id=874 data-nosnippet>874</a>                    }
-<a href=#875 id=875 data-nosnippet>875</a>                }
-<a href=#876 id=876 data-nosnippet>876</a>            }
-<a href=#877 id=877 data-nosnippet>877</a>        };
-<a href=#878 id=878 data-nosnippet>878</a>
-<a href=#879 id=879 data-nosnippet>879</a>        <span class="kw">let </span>conn = pool_entry_arc
-<a href=#880 id=880 data-nosnippet>880</a>            .connection
-<a href=#881 id=881 data-nosnippet>881</a>            .get_or_try_init(|| <span class="kw">async </span>{
-<a href=#882 id=882 data-nosnippet>882</a>                <span class="kw">let </span>retry_delay = pool_entry_arc.pre_reconnect_delay();
-<a href=#883 id=883 data-nosnippet>883</a>                fedimint_core::runtime::sleep(retry_delay).<span class="kw">await</span>;
-<a href=#884 id=884 data-nosnippet>884</a>                pool_entry_arc
-<a href=#885 id=885 data-nosnippet>885</a>                    .inner
-<a href=#886 id=886 data-nosnippet>886</a>                    .lock()
-<a href=#887 id=887 data-nosnippet>887</a>                    .expect(<span class="string">"Locking failed"</span>)
-<a href=#888 id=888 data-nosnippet>888</a>                    .retry_at = <span class="prelude-val">None</span>;
-<a href=#889 id=889 data-nosnippet>889</a>
-<a href=#890 id=890 data-nosnippet>890</a>                <span class="macro">trace!</span>(target: LOG_CLIENT_NET_API, %url, <span class="string">"Attempting to create a new connection"</span>);
-<a href=#891 id=891 data-nosnippet>891</a>                <span class="kw">let </span>res = create_connection(
-<a href=#892 id=892 data-nosnippet>892</a>                    url.clone(),
-<a href=#893 id=893 data-nosnippet>893</a>                    api_secret.map(std::string::ToString::to_string),
-<a href=#894 id=894 data-nosnippet>894</a>                    <span class="self">self</span>.connectors.clone(),
-<a href=#895 id=895 data-nosnippet>895</a>                )
-<a href=#896 id=896 data-nosnippet>896</a>                .<span class="kw">await</span>;
-<a href=#897 id=897 data-nosnippet>897</a>
-<a href=#898 id=898 data-nosnippet>898</a>                <span class="comment">// If any other task was also waiting to connect, send them the connection
-<a href=#899 id=899 data-nosnippet>899</a>                // result.
-<a href=#900 id=900 data-nosnippet>900</a>                //
-<a href=#901 id=901 data-nosnippet>901</a>                // Note: we want to send both Ok or Err, so `res?` is used only afterwards.
-<a href=#902 id=902 data-nosnippet>902</a>                </span><span class="kw">let _ </span>= leader_tx.send(
-<a href=#903 id=903 data-nosnippet>903</a>                    res.as_ref()
-<a href=#904 id=904 data-nosnippet>904</a>                        .map(|o| o.clone())
-<a href=#905 id=905 data-nosnippet>905</a>                        .map_err(|err| err.fmt_compact().to_string()),
-<a href=#906 id=906 data-nosnippet>906</a>                );
-<a href=#907 id=907 data-nosnippet>907</a>
-<a href=#908 id=908 data-nosnippet>908</a>                <span class="kw">let </span>conn = res<span class="question-mark">?</span>;
-<a href=#909 id=909 data-nosnippet>909</a>
-<a href=#910 id=910 data-nosnippet>910</a>                <span class="self">self</span>.active_connections.send_modify(|v| {
-<a href=#911 id=911 data-nosnippet>911</a>                    v.insert(url.clone());
-<a href=#912 id=912 data-nosnippet>912</a>                });
+<a href=#780 id=780 data-nosnippet>780</a>    state: Arc&lt;PoolState&lt;T&gt;&gt;,
+<a href=#781 id=781 data-nosnippet>781</a>}
+<a href=#782 id=782 data-nosnippet>782</a>
+<a href=#783 id=783 data-nosnippet>783</a><span class="attr">#[derive(Debug)]
+<a href=#784 id=784 data-nosnippet>784</a></span><span class="kw">struct </span>PoolState&lt;T: IConnection + <span class="question-mark">?</span>Sized&gt; {
+<a href=#785 id=785 data-nosnippet>785</a>    active_connections: watch::Sender&lt;BTreeSet&lt;SafeUrl&gt;&gt;,
+<a href=#786 id=786 data-nosnippet>786</a>    <span class="doccomment">/// Never sent to. Dropping the last pool handle closes this channel,
+<a href=#787 id=787 data-nosnippet>787</a>    /// waking even watchers for transports that never disconnect (HTTP).
+<a href=#788 id=788 data-nosnippet>788</a>    </span>lifetime: watch::Sender&lt;()&gt;,
+<a href=#789 id=789 data-nosnippet>789</a>    <span class="doccomment">/// One shared entry per URL, including attempts still in progress.
+<a href=#790 id=790 data-nosnippet>790</a>    </span>connections: tokio::sync::Mutex&lt;HashMap&lt;SafeUrl, Arc&lt;ConnectionState&lt;T&gt;&gt;&gt;&gt;,
+<a href=#791 id=791 data-nosnippet>791</a>}
+<a href=#792 id=792 data-nosnippet>792</a>
+<a href=#793 id=793 data-nosnippet>793</a><span class="kw">impl</span>&lt;T: IConnection + <span class="question-mark">?</span>Sized&gt; Clone <span class="kw">for </span>ConnectionPool&lt;T&gt; {
+<a href=#794 id=794 data-nosnippet>794</a>    <span class="kw">fn </span>clone(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="self">Self </span>{
+<a href=#795 id=795 data-nosnippet>795</a>        <span class="self">Self </span>{
+<a href=#796 id=796 data-nosnippet>796</a>            connectors: <span class="self">self</span>.connectors.clone(),
+<a href=#797 id=797 data-nosnippet>797</a>            state: <span class="self">self</span>.state.clone(),
+<a href=#798 id=798 data-nosnippet>798</a>        }
+<a href=#799 id=799 data-nosnippet>799</a>    }
+<a href=#800 id=800 data-nosnippet>800</a>}
+<a href=#801 id=801 data-nosnippet>801</a>
+<a href=#802 id=802 data-nosnippet>802</a><span class="kw">impl</span>&lt;T: IConnection + <span class="question-mark">?</span>Sized&gt; PoolState&lt;T&gt; {
+<a href=#803 id=803 data-nosnippet>803</a>    <span class="kw">async fn </span>get_or_init_pool_entry(<span class="kw-2">&amp;</span><span class="self">self</span>, url: <span class="kw-2">&amp;</span>SafeUrl) -&gt; Arc&lt;ConnectionState&lt;T&gt;&gt; {
+<a href=#804 id=804 data-nosnippet>804</a>        <span class="kw">let </span><span class="kw-2">mut </span>pool_locked = <span class="self">self</span>.connections.lock().<span class="kw">await</span>;
+<a href=#805 id=805 data-nosnippet>805</a>        pool_locked
+<a href=#806 id=806 data-nosnippet>806</a>            .entry(url.to_owned())
+<a href=#807 id=807 data-nosnippet>807</a>            .and_modify(|entry_arc| {
+<a href=#808 id=808 data-nosnippet>808</a>                <span class="comment">// Check if existing connection is disconnected and reset the whole entry.
+<a href=#809 id=809 data-nosnippet>809</a>                //
+<a href=#810 id=810 data-nosnippet>810</a>                // This resets the state (like connectivity backoff), which is what we want.
+<a href=#811 id=811 data-nosnippet>811</a>                // Since the (`OnceCell`) was already initialized, it means connection was
+<a href=#812 id=812 data-nosnippet>812</a>                // successfully before, and disconnected afterwards.
+<a href=#813 id=813 data-nosnippet>813</a>                </span><span class="kw">if let </span><span class="prelude-val">Some</span>(existing_conn) = entry_arc.connection.get()
+<a href=#814 id=814 data-nosnippet>814</a>                    &amp;&amp; !existing_conn.is_connected()
+<a href=#815 id=815 data-nosnippet>815</a>                {
+<a href=#816 id=816 data-nosnippet>816</a>                    <span class="macro">trace!</span>(
+<a href=#817 id=817 data-nosnippet>817</a>                        target: LOG_CLIENT_NET_API,
+<a href=#818 id=818 data-nosnippet>818</a>                        %url,
+<a href=#819 id=819 data-nosnippet>819</a>                        <span class="string">"Existing connection is disconnected, removing from pool"
+<a href=#820 id=820 data-nosnippet>820</a>                    </span>);
+<a href=#821 id=821 data-nosnippet>821</a>                    <span class="self">self</span>.active_connections.send_modify(|v| {
+<a href=#822 id=822 data-nosnippet>822</a>                        v.remove(url);
+<a href=#823 id=823 data-nosnippet>823</a>                    });
+<a href=#824 id=824 data-nosnippet>824</a>                    <span class="kw-2">*</span>entry_arc = Arc::new(ConnectionState::new_reconnecting());
+<a href=#825 id=825 data-nosnippet>825</a>                }
+<a href=#826 id=826 data-nosnippet>826</a>            })
+<a href=#827 id=827 data-nosnippet>827</a>            .or_insert_with(|| Arc::new(ConnectionState::new_initial()))
+<a href=#828 id=828 data-nosnippet>828</a>            .clone()
+<a href=#829 id=829 data-nosnippet>829</a>    }
+<a href=#830 id=830 data-nosnippet>830</a>}
+<a href=#831 id=831 data-nosnippet>831</a>
+<a href=#832 id=832 data-nosnippet>832</a><span class="kw">impl</span>&lt;T: IConnection + <span class="question-mark">?</span>Sized&gt; ConnectionPool&lt;T&gt; {
+<a href=#833 id=833 data-nosnippet>833</a>    <span class="kw">pub fn </span>new(connectors: ConnectorRegistry) -&gt; <span class="self">Self </span>{
+<a href=#834 id=834 data-nosnippet>834</a>        <span class="self">Self </span>{
+<a href=#835 id=835 data-nosnippet>835</a>            connectors,
+<a href=#836 id=836 data-nosnippet>836</a>            state: Arc::new(PoolState {
+<a href=#837 id=837 data-nosnippet>837</a>                active_connections: watch::channel(BTreeSet::new()).<span class="number">0</span>,
+<a href=#838 id=838 data-nosnippet>838</a>                lifetime: watch::channel(()).<span class="number">0</span>,
+<a href=#839 id=839 data-nosnippet>839</a>                connections: tokio::sync::Mutex::new(HashMap::new()),
+<a href=#840 id=840 data-nosnippet>840</a>            }),
+<a href=#841 id=841 data-nosnippet>841</a>        }
+<a href=#842 id=842 data-nosnippet>842</a>    }
+<a href=#843 id=843 data-nosnippet>843</a>
+<a href=#844 id=844 data-nosnippet>844</a>    <span class="kw">pub async fn </span>get_or_create_connection&lt;F, Fut&gt;(
+<a href=#845 id=845 data-nosnippet>845</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#846 id=846 data-nosnippet>846</a>        url: <span class="kw-2">&amp;</span>SafeUrl,
+<a href=#847 id=847 data-nosnippet>847</a>        api_secret: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#848 id=848 data-nosnippet>848</a>        create_connection: F,
+<a href=#849 id=849 data-nosnippet>849</a>    ) -&gt; ServerResult&lt;Arc&lt;T&gt;&gt;
+<a href=#850 id=850 data-nosnippet>850</a>    <span class="kw">where
+<a href=#851 id=851 data-nosnippet>851</a>        </span>F: Fn(SafeUrl, <span class="prelude-ty">Option</span>&lt;String&gt;, ConnectorRegistry) -&gt; Fut + Clone + Send + Sync + <span class="lifetime">'static</span>,
+<a href=#852 id=852 data-nosnippet>852</a>        Fut: Future&lt;Output = ServerResult&lt;Arc&lt;T&gt;&gt;&gt; + Send + <span class="lifetime">'static</span>,
+<a href=#853 id=853 data-nosnippet>853</a>    {
+<a href=#854 id=854 data-nosnippet>854</a>        <span class="kw">let </span>pool_entry_arc = <span class="self">self</span>.state.get_or_init_pool_entry(url).<span class="kw">await</span>;
+<a href=#855 id=855 data-nosnippet>855</a>
+<a href=#856 id=856 data-nosnippet>856</a>        <span class="kw">let </span>leader_tx = <span class="kw">loop </span>{
+<a href=#857 id=857 data-nosnippet>857</a>            <span class="kw">let </span><span class="kw-2">mut </span>leader_rx = {
+<a href=#858 id=858 data-nosnippet>858</a>                <span class="kw">let </span><span class="kw-2">mut </span>chan_locked = pool_entry_arc
+<a href=#859 id=859 data-nosnippet>859</a>                    .merge_connection_attempts_chan
+<a href=#860 id=860 data-nosnippet>860</a>                    .lock()
+<a href=#861 id=861 data-nosnippet>861</a>                    .expect(<span class="string">"locking error"</span>);
+<a href=#862 id=862 data-nosnippet>862</a>
+<a href=#863 id=863 data-nosnippet>863</a>                <span class="kw">if </span>chan_locked.is_closed() {
+<a href=#864 id=864 data-nosnippet>864</a>                    <span class="kw">let </span>(leader_tx, leader_rx) = broadcast::channel(<span class="number">1</span>);
+<a href=#865 id=865 data-nosnippet>865</a>                    <span class="kw-2">*</span>chan_locked = leader_rx;
+<a href=#866 id=866 data-nosnippet>866</a>                    <span class="comment">// whoever was trying to connect last time is gone
+<a href=#867 id=867 data-nosnippet>867</a>                    // we're out of this lame loop for followers
+<a href=#868 id=868 data-nosnippet>868</a>                    </span><span class="kw">break </span>leader_tx;
+<a href=#869 id=869 data-nosnippet>869</a>                }
+<a href=#870 id=870 data-nosnippet>870</a>
+<a href=#871 id=871 data-nosnippet>871</a>                <span class="comment">// lets piggyback on the existing leader
+<a href=#872 id=872 data-nosnippet>872</a>                </span>chan_locked.resubscribe()
+<a href=#873 id=873 data-nosnippet>873</a>            };
+<a href=#874 id=874 data-nosnippet>874</a>
+<a href=#875 id=875 data-nosnippet>875</a>            <span class="kw">if let </span><span class="prelude-val">Ok</span>(res) = leader_rx.recv().<span class="kw">await </span>{
+<a href=#876 id=876 data-nosnippet>876</a>                <span class="kw">match </span>res {
+<a href=#877 id=877 data-nosnippet>877</a>                    <span class="prelude-val">Ok</span>(o) =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(o),
+<a href=#878 id=878 data-nosnippet>878</a>                    <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#879 id=879 data-nosnippet>879</a>                        <span class="kw">return </span><span class="prelude-val">Err</span>(ServerError::Connection(err.into()));
+<a href=#880 id=880 data-nosnippet>880</a>                    }
+<a href=#881 id=881 data-nosnippet>881</a>                }
+<a href=#882 id=882 data-nosnippet>882</a>            }
+<a href=#883 id=883 data-nosnippet>883</a>        };
+<a href=#884 id=884 data-nosnippet>884</a>
+<a href=#885 id=885 data-nosnippet>885</a>        <span class="kw">let </span>conn = pool_entry_arc
+<a href=#886 id=886 data-nosnippet>886</a>            .connection
+<a href=#887 id=887 data-nosnippet>887</a>            .get_or_try_init(|| <span class="kw">async </span>{
+<a href=#888 id=888 data-nosnippet>888</a>                <span class="kw">let </span>retry_delay = pool_entry_arc.pre_reconnect_delay();
+<a href=#889 id=889 data-nosnippet>889</a>                fedimint_core::runtime::sleep(retry_delay).<span class="kw">await</span>;
+<a href=#890 id=890 data-nosnippet>890</a>                pool_entry_arc
+<a href=#891 id=891 data-nosnippet>891</a>                    .inner
+<a href=#892 id=892 data-nosnippet>892</a>                    .lock()
+<a href=#893 id=893 data-nosnippet>893</a>                    .expect(<span class="string">"Locking failed"</span>)
+<a href=#894 id=894 data-nosnippet>894</a>                    .retry_at = <span class="prelude-val">None</span>;
+<a href=#895 id=895 data-nosnippet>895</a>
+<a href=#896 id=896 data-nosnippet>896</a>                <span class="macro">trace!</span>(target: LOG_CLIENT_NET_API, %url, <span class="string">"Attempting to create a new connection"</span>);
+<a href=#897 id=897 data-nosnippet>897</a>                <span class="kw">let </span>res = create_connection(
+<a href=#898 id=898 data-nosnippet>898</a>                    url.clone(),
+<a href=#899 id=899 data-nosnippet>899</a>                    api_secret.map(std::string::ToString::to_string),
+<a href=#900 id=900 data-nosnippet>900</a>                    <span class="self">self</span>.connectors.clone(),
+<a href=#901 id=901 data-nosnippet>901</a>                )
+<a href=#902 id=902 data-nosnippet>902</a>                .<span class="kw">await</span>;
+<a href=#903 id=903 data-nosnippet>903</a>
+<a href=#904 id=904 data-nosnippet>904</a>                <span class="comment">// If any other task was also waiting to connect, send them the connection
+<a href=#905 id=905 data-nosnippet>905</a>                // result.
+<a href=#906 id=906 data-nosnippet>906</a>                //
+<a href=#907 id=907 data-nosnippet>907</a>                // Note: we want to send both Ok or Err, so `res?` is used only afterwards.
+<a href=#908 id=908 data-nosnippet>908</a>                </span><span class="kw">let _ </span>= leader_tx.send(
+<a href=#909 id=909 data-nosnippet>909</a>                    res.as_ref()
+<a href=#910 id=910 data-nosnippet>910</a>                        .map(|o| o.clone())
+<a href=#911 id=911 data-nosnippet>911</a>                        .map_err(|err| err.fmt_compact().to_string()),
+<a href=#912 id=912 data-nosnippet>912</a>                );
 <a href=#913 id=913 data-nosnippet>913</a>
-<a href=#914 id=914 data-nosnippet>914</a>                fedimint_core::runtime::spawn(<span class="string">"connection disconnect watch"</span>, {
-<a href=#915 id=915 data-nosnippet>915</a>                    <span class="kw">let </span>conn = conn.clone();
-<a href=#916 id=916 data-nosnippet>916</a>                    <span class="kw">let </span>s = <span class="self">self</span>.clone();
-<a href=#917 id=917 data-nosnippet>917</a>                    <span class="kw">let </span>url = url.clone();
-<a href=#918 id=918 data-nosnippet>918</a>                    <span class="kw">async move </span>{
-<a href=#919 id=919 data-nosnippet>919</a>                        <span class="comment">// wait for this connection to disconnect
-<a href=#920 id=920 data-nosnippet>920</a>                        </span>conn.await_disconnection().<span class="kw">await</span>;
-<a href=#921 id=921 data-nosnippet>921</a>                        <span class="comment">// And afterwards, update `active_connections`.
-<a href=#922 id=922 data-nosnippet>922</a>                        //
-<a href=#923 id=923 data-nosnippet>923</a>                        // This will update the `active_connections` just like calling
-<a href=#924 id=924 data-nosnippet>924</a>                        // `get_or_create_connection` normally do, but we will
-<a href=#925 id=925 data-nosnippet>925</a>                        // not attempt to do anything with the result (i.e. try to connect).
-<a href=#926 id=926 data-nosnippet>926</a>                        </span>s.get_or_init_pool_entry(<span class="kw-2">&amp;</span>url).<span class="kw">await</span>;
-<a href=#927 id=927 data-nosnippet>927</a>                    }
-<a href=#928 id=928 data-nosnippet>928</a>                });
-<a href=#929 id=929 data-nosnippet>929</a>
-<a href=#930 id=930 data-nosnippet>930</a>                <span class="prelude-val">Ok</span>(conn)
-<a href=#931 id=931 data-nosnippet>931</a>            })
-<a href=#932 id=932 data-nosnippet>932</a>            .<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#933 id=933 data-nosnippet>933</a>
-<a href=#934 id=934 data-nosnippet>934</a>        <span class="macro">trace!</span>(target: LOG_CLIENT_NET_API, %url, <span class="string">"Connection ready"</span>);
-<a href=#935 id=935 data-nosnippet>935</a>        <span class="prelude-val">Ok</span>(conn.clone())
-<a href=#936 id=936 data-nosnippet>936</a>    }
-<a href=#937 id=937 data-nosnippet>937</a>    <span class="doccomment">/// Get receiver for changes in the active connections
-<a href=#938 id=938 data-nosnippet>938</a>    </span><span class="kw">pub fn </span>get_active_connection_receiver(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; watch::Receiver&lt;BTreeSet&lt;SafeUrl&gt;&gt; {
-<a href=#939 id=939 data-nosnippet>939</a>        <span class="self">self</span>.active_connections.subscribe()
-<a href=#940 id=940 data-nosnippet>940</a>    }
+<a href=#914 id=914 data-nosnippet>914</a>                <span class="kw">let </span>conn = res<span class="question-mark">?</span>;
+<a href=#915 id=915 data-nosnippet>915</a>
+<a href=#916 id=916 data-nosnippet>916</a>                <span class="self">self</span>.state.active_connections.send_modify(|v| {
+<a href=#917 id=917 data-nosnippet>917</a>                    v.insert(url.clone());
+<a href=#918 id=918 data-nosnippet>918</a>                });
+<a href=#919 id=919 data-nosnippet>919</a>
+<a href=#920 id=920 data-nosnippet>920</a>                fedimint_core::runtime::spawn(<span class="string">"connection disconnect watch"</span>, {
+<a href=#921 id=921 data-nosnippet>921</a>                    <span class="kw">let </span>conn = conn.clone();
+<a href=#922 id=922 data-nosnippet>922</a>                    <span class="kw">let </span>state = Arc::downgrade(<span class="kw-2">&amp;</span><span class="self">self</span>.state);
+<a href=#923 id=923 data-nosnippet>923</a>                    <span class="kw">let </span><span class="kw-2">mut </span>lifetime = <span class="self">self</span>.state.lifetime.subscribe();
+<a href=#924 id=924 data-nosnippet>924</a>                    <span class="kw">let </span>url = url.clone();
+<a href=#925 id=925 data-nosnippet>925</a>                    <span class="kw">async move </span>{
+<a href=#926 id=926 data-nosnippet>926</a>                        <span class="macro">tokio::select!</span> {
+<a href=#927 id=927 data-nosnippet>927</a>                            <span class="kw">_ </span>= lifetime.changed() =&gt; {}
+<a href=#928 id=928 data-nosnippet>928</a>                            <span class="kw">_ </span>= conn.await_disconnection() =&gt; {
+<a href=#929 id=929 data-nosnippet>929</a>                                <span class="comment">// Only a live pool needs the disconnect notification.
+<a href=#930 id=930 data-nosnippet>930</a>                                </span><span class="kw">if let </span><span class="prelude-val">Some</span>(state) = state.upgrade() {
+<a href=#931 id=931 data-nosnippet>931</a>                                    state.get_or_init_pool_entry(<span class="kw-2">&amp;</span>url).<span class="kw">await</span>;
+<a href=#932 id=932 data-nosnippet>932</a>                                }
+<a href=#933 id=933 data-nosnippet>933</a>                            }
+<a href=#934 id=934 data-nosnippet>934</a>                        }
+<a href=#935 id=935 data-nosnippet>935</a>                    }
+<a href=#936 id=936 data-nosnippet>936</a>                });
+<a href=#937 id=937 data-nosnippet>937</a>
+<a href=#938 id=938 data-nosnippet>938</a>                <span class="prelude-val">Ok</span>(conn)
+<a href=#939 id=939 data-nosnippet>939</a>            })
+<a href=#940 id=940 data-nosnippet>940</a>            .<span class="kw">await</span><span class="question-mark">?</span>;
 <a href=#941 id=941 data-nosnippet>941</a>
-<a href=#942 id=942 data-nosnippet>942</a>    <span class="kw">pub async fn </span>wait_for_initialized_connections(<span class="kw-2">&amp;</span><span class="self">self</span>) {
-<a href=#943 id=943 data-nosnippet>943</a>        <span class="self">self</span>.connectors.wait_for_initialized_connections().<span class="kw">await
-<a href=#944 id=944 data-nosnippet>944</a>    </span>}
-<a href=#945 id=945 data-nosnippet>945</a>
-<a href=#946 id=946 data-nosnippet>946</a>    <span class="doccomment">/// Report how a connection to `url` is currently reaching its peer.
-<a href=#947 id=947 data-nosnippet>947</a>    </span><span class="kw">pub fn </span>connectivity(<span class="kw-2">&amp;</span><span class="self">self</span>, url: <span class="kw-2">&amp;</span>SafeUrl) -&gt; Connectivity {
-<a href=#948 id=948 data-nosnippet>948</a>        <span class="self">self</span>.connectors.connectivity(url)
-<a href=#949 id=949 data-nosnippet>949</a>    }
-<a href=#950 id=950 data-nosnippet>950</a>
-<a href=#951 id=951 data-nosnippet>951</a>    <span class="doccomment">/// Subscribe to transport-level connectivity changes observed by
-<a href=#952 id=952 data-nosnippet>952</a>    /// the connectors underlying this pool.
-<a href=#953 id=953 data-nosnippet>953</a>    </span><span class="kw">pub fn </span>connectivity_change_notifier(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; watch::Receiver&lt;u64&gt; {
-<a href=#954 id=954 data-nosnippet>954</a>        <span class="self">self</span>.connectors.connectivity_change_notifier()
-<a href=#955 id=955 data-nosnippet>955</a>    }
-<a href=#956 id=956 data-nosnippet>956</a>}
-<a href=#957 id=957 data-nosnippet>957</a>
-<a href=#958 id=958 data-nosnippet>958</a><span class="doccomment">/// Inner part of [`ConnectionState`] preserving state between attempts to
-<a href=#959 id=959 data-nosnippet>959</a>/// initialize [`ConnectionState::connection`]
-<a href=#960 id=960 data-nosnippet>960</a></span><span class="attr">#[derive(Debug)]
-<a href=#961 id=961 data-nosnippet>961</a></span><span class="kw">struct </span>ConnectionStateInner {
-<a href=#962 id=962 data-nosnippet>962</a>    fresh: bool,
-<a href=#963 id=963 data-nosnippet>963</a>    backoff: FibonacciBackoff,
-<a href=#964 id=964 data-nosnippet>964</a>    retry_at: <span class="prelude-ty">Option</span>&lt;fedimint_core::runtime::Instant&gt;,
-<a href=#965 id=965 data-nosnippet>965</a>}
-<a href=#966 id=966 data-nosnippet>966</a>
-<a href=#967 id=967 data-nosnippet>967</a><span class="attr">#[derive(Debug)]
-<a href=#968 id=968 data-nosnippet>968</a></span><span class="kw">pub struct </span>ConnectionState&lt;T: <span class="question-mark">?</span>Sized&gt; {
-<a href=#969 id=969 data-nosnippet>969</a>    <span class="doccomment">/// Connection we are trying to or already established
-<a href=#970 id=970 data-nosnippet>970</a>    </span><span class="kw">pub </span>connection: tokio::sync::OnceCell&lt;Arc&lt;T&gt;&gt;,
-<a href=#971 id=971 data-nosnippet>971</a>
-<a href=#972 id=972 data-nosnippet>972</a>    <span class="doccomment">/// When tasks attempt to connect at the same time,
-<a href=#973 id=973 data-nosnippet>973</a>    /// this is the receiving end of the channel where
-<a href=#974 id=974 data-nosnippet>974</a>    /// the "leader" sends a result.
-<a href=#975 id=975 data-nosnippet>975</a>    </span>merge_connection_attempts_chan:
-<a href=#976 id=976 data-nosnippet>976</a>        std::sync::Mutex&lt;broadcast::Receiver&lt;std::result::Result&lt;Arc&lt;T&gt;, String&gt;&gt;&gt;,
-<a href=#977 id=977 data-nosnippet>977</a>
-<a href=#978 id=978 data-nosnippet>978</a>    <span class="doccomment">/// State that technically is protected every time by
-<a href=#979 id=979 data-nosnippet>979</a>    /// the serialization of `OnceCell::get_or_try_init`, but
-<a href=#980 id=980 data-nosnippet>980</a>    /// for Rust purposes needs to be locked.
-<a href=#981 id=981 data-nosnippet>981</a>    </span>inner: std::sync::Mutex&lt;ConnectionStateInner&gt;,
-<a href=#982 id=982 data-nosnippet>982</a>}
-<a href=#983 id=983 data-nosnippet>983</a>
-<a href=#984 id=984 data-nosnippet>984</a><span class="kw">impl</span>&lt;T: <span class="question-mark">?</span>Sized&gt; ConnectionState&lt;T&gt; {
-<a href=#985 id=985 data-nosnippet>985</a>    <span class="doccomment">/// Create a new connection state for a first time connection
-<a href=#986 id=986 data-nosnippet>986</a>    </span><span class="kw">pub fn </span>new_initial() -&gt; <span class="self">Self </span>{
-<a href=#987 id=987 data-nosnippet>987</a>        <span class="self">Self </span>{
-<a href=#988 id=988 data-nosnippet>988</a>            connection: OnceCell::new(),
-<a href=#989 id=989 data-nosnippet>989</a>            inner: std::sync::Mutex::new(ConnectionStateInner {
-<a href=#990 id=990 data-nosnippet>990</a>                fresh: <span class="bool-val">true</span>,
-<a href=#991 id=991 data-nosnippet>991</a>                retry_at: <span class="prelude-val">None</span>,
-<a href=#992 id=992 data-nosnippet>992</a>                backoff: custom_backoff(
-<a href=#993 id=993 data-nosnippet>993</a>                    <span class="comment">// First time connections start quick
-<a href=#994 id=994 data-nosnippet>994</a>                    </span>Duration::from_millis(<span class="number">5</span>),
-<a href=#995 id=995 data-nosnippet>995</a>                    Duration::from_secs(<span class="number">30</span>),
-<a href=#996 id=996 data-nosnippet>996</a>                    <span class="prelude-val">None</span>,
-<a href=#997 id=997 data-nosnippet>997</a>                ),
-<a href=#998 id=998 data-nosnippet>998</a>            }),
-<a href=#999 id=999 data-nosnippet>999</a>            merge_connection_attempts_chan: std::sync::Mutex::new(broadcast::channel(<span class="number">1</span>).<span class="number">1</span>),
-<a href=#1000 id=1000 data-nosnippet>1000</a>        }
-<a href=#1001 id=1001 data-nosnippet>1001</a>    }
-<a href=#1002 id=1002 data-nosnippet>1002</a>
-<a href=#1003 id=1003 data-nosnippet>1003</a>    <span class="doccomment">/// Create a new connection state for a connection that already failed, and
-<a href=#1004 id=1004 data-nosnippet>1004</a>    /// is being reset
-<a href=#1005 id=1005 data-nosnippet>1005</a>    </span><span class="kw">pub fn </span>new_reconnecting() -&gt; <span class="self">Self </span>{
-<a href=#1006 id=1006 data-nosnippet>1006</a>        <span class="self">Self </span>{
-<a href=#1007 id=1007 data-nosnippet>1007</a>            connection: OnceCell::new(),
-<a href=#1008 id=1008 data-nosnippet>1008</a>            inner: std::sync::Mutex::new(ConnectionStateInner {
-<a href=#1009 id=1009 data-nosnippet>1009</a>                <span class="comment">// set the attempts to 1, indicating that
-<a href=#1010 id=1010 data-nosnippet>1010</a>                </span>fresh: <span class="bool-val">false</span>,
-<a href=#1011 id=1011 data-nosnippet>1011</a>                retry_at: <span class="prelude-val">None</span>,
-<a href=#1012 id=1012 data-nosnippet>1012</a>                backoff: custom_backoff(
-<a href=#1013 id=1013 data-nosnippet>1013</a>                    <span class="comment">// Connections after a disconnect start with some minimum delay
-<a href=#1014 id=1014 data-nosnippet>1014</a>                    </span>Duration::from_millis(<span class="number">500</span>),
-<a href=#1015 id=1015 data-nosnippet>1015</a>                    Duration::from_secs(<span class="number">30</span>),
-<a href=#1016 id=1016 data-nosnippet>1016</a>                    <span class="prelude-val">None</span>,
-<a href=#1017 id=1017 data-nosnippet>1017</a>                ),
-<a href=#1018 id=1018 data-nosnippet>1018</a>            }),
-<a href=#1019 id=1019 data-nosnippet>1019</a>            merge_connection_attempts_chan: std::sync::Mutex::new(broadcast::channel(<span class="number">1</span>).<span class="number">1</span>),
-<a href=#1020 id=1020 data-nosnippet>1020</a>        }
-<a href=#1021 id=1021 data-nosnippet>1021</a>    }
-<a href=#1022 id=1022 data-nosnippet>1022</a>
-<a href=#1023 id=1023 data-nosnippet>1023</a>    <span class="doccomment">/// Return the remaining wait, preserving its deadline across cancellation.
-<a href=#1024 id=1024 data-nosnippet>1024</a>    </span><span class="kw">pub fn </span>pre_reconnect_delay(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Duration {
-<a href=#1025 id=1025 data-nosnippet>1025</a>        <span class="kw">let </span><span class="kw-2">mut </span>backoff_locked = <span class="self">self</span>.inner.lock().expect(<span class="string">"Locking failed"</span>);
-<a href=#1026 id=1026 data-nosnippet>1026</a>        <span class="kw">let </span>now = fedimint_core::runtime::Instant::now();
-<a href=#1027 id=1027 data-nosnippet>1027</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(retry_at) = backoff_locked.retry_at {
-<a href=#1028 id=1028 data-nosnippet>1028</a>            <span class="kw">return </span>retry_at.saturating_duration_since(now);
-<a href=#1029 id=1029 data-nosnippet>1029</a>        }
-<a href=#1030 id=1030 data-nosnippet>1030</a>        <span class="kw">let </span>fresh = backoff_locked.fresh;
-<a href=#1031 id=1031 data-nosnippet>1031</a>
-<a href=#1032 id=1032 data-nosnippet>1032</a>        backoff_locked.fresh = <span class="bool-val">false</span>;
-<a href=#1033 id=1033 data-nosnippet>1033</a>
-<a href=#1034 id=1034 data-nosnippet>1034</a>        <span class="kw">let </span>delay = <span class="kw">if </span>fresh {
-<a href=#1035 id=1035 data-nosnippet>1035</a>            Duration::default()
-<a href=#1036 id=1036 data-nosnippet>1036</a>        } <span class="kw">else </span>{
-<a href=#1037 id=1037 data-nosnippet>1037</a>            backoff_locked.backoff.next().expect(<span class="string">"Keeps retrying"</span>)
-<a href=#1038 id=1038 data-nosnippet>1038</a>        };
-<a href=#1039 id=1039 data-nosnippet>1039</a>        backoff_locked.retry_at = <span class="prelude-val">Some</span>(now + delay);
-<a href=#1040 id=1040 data-nosnippet>1040</a>        delay
-<a href=#1041 id=1041 data-nosnippet>1041</a>    }
-<a href=#1042 id=1042 data-nosnippet>1042</a>}
-<a href=#1043 id=1043 data-nosnippet>1043</a>
-<a href=#1044 id=1044 data-nosnippet>1044</a><span class="attr">#[cfg(test)]
-<a href=#1045 id=1045 data-nosnippet>1045</a></span><span class="kw">mod </span>reconnect_tests;
+<a href=#942 id=942 data-nosnippet>942</a>        <span class="macro">trace!</span>(target: LOG_CLIENT_NET_API, %url, <span class="string">"Connection ready"</span>);
+<a href=#943 id=943 data-nosnippet>943</a>        <span class="prelude-val">Ok</span>(conn.clone())
+<a href=#944 id=944 data-nosnippet>944</a>    }
+<a href=#945 id=945 data-nosnippet>945</a>    <span class="doccomment">/// Get receiver for changes in the active connections
+<a href=#946 id=946 data-nosnippet>946</a>    </span><span class="kw">pub fn </span>get_active_connection_receiver(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; watch::Receiver&lt;BTreeSet&lt;SafeUrl&gt;&gt; {
+<a href=#947 id=947 data-nosnippet>947</a>        <span class="self">self</span>.state.active_connections.subscribe()
+<a href=#948 id=948 data-nosnippet>948</a>    }
+<a href=#949 id=949 data-nosnippet>949</a>
+<a href=#950 id=950 data-nosnippet>950</a>    <span class="kw">pub async fn </span>wait_for_initialized_connections(<span class="kw-2">&amp;</span><span class="self">self</span>) {
+<a href=#951 id=951 data-nosnippet>951</a>        <span class="self">self</span>.connectors.wait_for_initialized_connections().<span class="kw">await
+<a href=#952 id=952 data-nosnippet>952</a>    </span>}
+<a href=#953 id=953 data-nosnippet>953</a>
+<a href=#954 id=954 data-nosnippet>954</a>    <span class="doccomment">/// Report how a connection to `url` is currently reaching its peer.
+<a href=#955 id=955 data-nosnippet>955</a>    </span><span class="kw">pub fn </span>connectivity(<span class="kw-2">&amp;</span><span class="self">self</span>, url: <span class="kw-2">&amp;</span>SafeUrl) -&gt; Connectivity {
+<a href=#956 id=956 data-nosnippet>956</a>        <span class="self">self</span>.connectors.connectivity(url)
+<a href=#957 id=957 data-nosnippet>957</a>    }
+<a href=#958 id=958 data-nosnippet>958</a>
+<a href=#959 id=959 data-nosnippet>959</a>    <span class="doccomment">/// Subscribe to transport-level connectivity changes observed by
+<a href=#960 id=960 data-nosnippet>960</a>    /// the connectors underlying this pool.
+<a href=#961 id=961 data-nosnippet>961</a>    </span><span class="kw">pub fn </span>connectivity_change_notifier(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; watch::Receiver&lt;u64&gt; {
+<a href=#962 id=962 data-nosnippet>962</a>        <span class="self">self</span>.connectors.connectivity_change_notifier()
+<a href=#963 id=963 data-nosnippet>963</a>    }
+<a href=#964 id=964 data-nosnippet>964</a>}
+<a href=#965 id=965 data-nosnippet>965</a>
+<a href=#966 id=966 data-nosnippet>966</a><span class="doccomment">/// Inner part of [`ConnectionState`] preserving state between attempts to
+<a href=#967 id=967 data-nosnippet>967</a>/// initialize [`ConnectionState::connection`]
+<a href=#968 id=968 data-nosnippet>968</a></span><span class="attr">#[derive(Debug)]
+<a href=#969 id=969 data-nosnippet>969</a></span><span class="kw">struct </span>ConnectionStateInner {
+<a href=#970 id=970 data-nosnippet>970</a>    fresh: bool,
+<a href=#971 id=971 data-nosnippet>971</a>    backoff: FibonacciBackoff,
+<a href=#972 id=972 data-nosnippet>972</a>    retry_at: <span class="prelude-ty">Option</span>&lt;fedimint_core::runtime::Instant&gt;,
+<a href=#973 id=973 data-nosnippet>973</a>}
+<a href=#974 id=974 data-nosnippet>974</a>
+<a href=#975 id=975 data-nosnippet>975</a><span class="attr">#[derive(Debug)]
+<a href=#976 id=976 data-nosnippet>976</a></span><span class="kw">pub struct </span>ConnectionState&lt;T: <span class="question-mark">?</span>Sized&gt; {
+<a href=#977 id=977 data-nosnippet>977</a>    <span class="doccomment">/// Connection we are trying to or already established
+<a href=#978 id=978 data-nosnippet>978</a>    </span><span class="kw">pub </span>connection: tokio::sync::OnceCell&lt;Arc&lt;T&gt;&gt;,
+<a href=#979 id=979 data-nosnippet>979</a>
+<a href=#980 id=980 data-nosnippet>980</a>    <span class="doccomment">/// When tasks attempt to connect at the same time,
+<a href=#981 id=981 data-nosnippet>981</a>    /// this is the receiving end of the channel where
+<a href=#982 id=982 data-nosnippet>982</a>    /// the "leader" sends a result.
+<a href=#983 id=983 data-nosnippet>983</a>    </span>merge_connection_attempts_chan:
+<a href=#984 id=984 data-nosnippet>984</a>        std::sync::Mutex&lt;broadcast::Receiver&lt;std::result::Result&lt;Arc&lt;T&gt;, String&gt;&gt;&gt;,
+<a href=#985 id=985 data-nosnippet>985</a>
+<a href=#986 id=986 data-nosnippet>986</a>    <span class="doccomment">/// State that technically is protected every time by
+<a href=#987 id=987 data-nosnippet>987</a>    /// the serialization of `OnceCell::get_or_try_init`, but
+<a href=#988 id=988 data-nosnippet>988</a>    /// for Rust purposes needs to be locked.
+<a href=#989 id=989 data-nosnippet>989</a>    </span>inner: std::sync::Mutex&lt;ConnectionStateInner&gt;,
+<a href=#990 id=990 data-nosnippet>990</a>}
+<a href=#991 id=991 data-nosnippet>991</a>
+<a href=#992 id=992 data-nosnippet>992</a><span class="kw">impl</span>&lt;T: <span class="question-mark">?</span>Sized&gt; ConnectionState&lt;T&gt; {
+<a href=#993 id=993 data-nosnippet>993</a>    <span class="doccomment">/// Create a new connection state for a first time connection
+<a href=#994 id=994 data-nosnippet>994</a>    </span><span class="kw">pub fn </span>new_initial() -&gt; <span class="self">Self </span>{
+<a href=#995 id=995 data-nosnippet>995</a>        <span class="self">Self </span>{
+<a href=#996 id=996 data-nosnippet>996</a>            connection: OnceCell::new(),
+<a href=#997 id=997 data-nosnippet>997</a>            inner: std::sync::Mutex::new(ConnectionStateInner {
+<a href=#998 id=998 data-nosnippet>998</a>                fresh: <span class="bool-val">true</span>,
+<a href=#999 id=999 data-nosnippet>999</a>                retry_at: <span class="prelude-val">None</span>,
+<a href=#1000 id=1000 data-nosnippet>1000</a>                backoff: custom_backoff(
+<a href=#1001 id=1001 data-nosnippet>1001</a>                    <span class="comment">// First time connections start quick
+<a href=#1002 id=1002 data-nosnippet>1002</a>                    </span>Duration::from_millis(<span class="number">5</span>),
+<a href=#1003 id=1003 data-nosnippet>1003</a>                    Duration::from_secs(<span class="number">30</span>),
+<a href=#1004 id=1004 data-nosnippet>1004</a>                    <span class="prelude-val">None</span>,
+<a href=#1005 id=1005 data-nosnippet>1005</a>                ),
+<a href=#1006 id=1006 data-nosnippet>1006</a>            }),
+<a href=#1007 id=1007 data-nosnippet>1007</a>            merge_connection_attempts_chan: std::sync::Mutex::new(broadcast::channel(<span class="number">1</span>).<span class="number">1</span>),
+<a href=#1008 id=1008 data-nosnippet>1008</a>        }
+<a href=#1009 id=1009 data-nosnippet>1009</a>    }
+<a href=#1010 id=1010 data-nosnippet>1010</a>
+<a href=#1011 id=1011 data-nosnippet>1011</a>    <span class="doccomment">/// Create a new connection state for a connection that already failed, and
+<a href=#1012 id=1012 data-nosnippet>1012</a>    /// is being reset
+<a href=#1013 id=1013 data-nosnippet>1013</a>    </span><span class="kw">pub fn </span>new_reconnecting() -&gt; <span class="self">Self </span>{
+<a href=#1014 id=1014 data-nosnippet>1014</a>        <span class="self">Self </span>{
+<a href=#1015 id=1015 data-nosnippet>1015</a>            connection: OnceCell::new(),
+<a href=#1016 id=1016 data-nosnippet>1016</a>            inner: std::sync::Mutex::new(ConnectionStateInner {
+<a href=#1017 id=1017 data-nosnippet>1017</a>                <span class="comment">// set the attempts to 1, indicating that
+<a href=#1018 id=1018 data-nosnippet>1018</a>                </span>fresh: <span class="bool-val">false</span>,
+<a href=#1019 id=1019 data-nosnippet>1019</a>                retry_at: <span class="prelude-val">None</span>,
+<a href=#1020 id=1020 data-nosnippet>1020</a>                backoff: custom_backoff(
+<a href=#1021 id=1021 data-nosnippet>1021</a>                    <span class="comment">// Connections after a disconnect start with some minimum delay
+<a href=#1022 id=1022 data-nosnippet>1022</a>                    </span>Duration::from_millis(<span class="number">500</span>),
+<a href=#1023 id=1023 data-nosnippet>1023</a>                    Duration::from_secs(<span class="number">30</span>),
+<a href=#1024 id=1024 data-nosnippet>1024</a>                    <span class="prelude-val">None</span>,
+<a href=#1025 id=1025 data-nosnippet>1025</a>                ),
+<a href=#1026 id=1026 data-nosnippet>1026</a>            }),
+<a href=#1027 id=1027 data-nosnippet>1027</a>            merge_connection_attempts_chan: std::sync::Mutex::new(broadcast::channel(<span class="number">1</span>).<span class="number">1</span>),
+<a href=#1028 id=1028 data-nosnippet>1028</a>        }
+<a href=#1029 id=1029 data-nosnippet>1029</a>    }
+<a href=#1030 id=1030 data-nosnippet>1030</a>
+<a href=#1031 id=1031 data-nosnippet>1031</a>    <span class="doccomment">/// Return the remaining wait, preserving its deadline across cancellation.
+<a href=#1032 id=1032 data-nosnippet>1032</a>    </span><span class="kw">pub fn </span>pre_reconnect_delay(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Duration {
+<a href=#1033 id=1033 data-nosnippet>1033</a>        <span class="kw">let </span><span class="kw-2">mut </span>backoff_locked = <span class="self">self</span>.inner.lock().expect(<span class="string">"Locking failed"</span>);
+<a href=#1034 id=1034 data-nosnippet>1034</a>        <span class="kw">let </span>now = fedimint_core::runtime::Instant::now();
+<a href=#1035 id=1035 data-nosnippet>1035</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(retry_at) = backoff_locked.retry_at {
+<a href=#1036 id=1036 data-nosnippet>1036</a>            <span class="kw">return </span>retry_at.saturating_duration_since(now);
+<a href=#1037 id=1037 data-nosnippet>1037</a>        }
+<a href=#1038 id=1038 data-nosnippet>1038</a>        <span class="kw">let </span>fresh = backoff_locked.fresh;
+<a href=#1039 id=1039 data-nosnippet>1039</a>
+<a href=#1040 id=1040 data-nosnippet>1040</a>        backoff_locked.fresh = <span class="bool-val">false</span>;
+<a href=#1041 id=1041 data-nosnippet>1041</a>
+<a href=#1042 id=1042 data-nosnippet>1042</a>        <span class="kw">let </span>delay = <span class="kw">if </span>fresh {
+<a href=#1043 id=1043 data-nosnippet>1043</a>            Duration::default()
+<a href=#1044 id=1044 data-nosnippet>1044</a>        } <span class="kw">else </span>{
+<a href=#1045 id=1045 data-nosnippet>1045</a>            backoff_locked.backoff.next().expect(<span class="string">"Keeps retrying"</span>)
+<a href=#1046 id=1046 data-nosnippet>1046</a>        };
+<a href=#1047 id=1047 data-nosnippet>1047</a>        backoff_locked.retry_at = <span class="prelude-val">Some</span>(now + delay);
+<a href=#1048 id=1048 data-nosnippet>1048</a>        delay
+<a href=#1049 id=1049 data-nosnippet>1049</a>    }
+<a href=#1050 id=1050 data-nosnippet>1050</a>}
+<a href=#1051 id=1051 data-nosnippet>1051</a>
+<a href=#1052 id=1052 data-nosnippet>1052</a><span class="attr">#[cfg(test)]
+<a href=#1053 id=1053 data-nosnippet>1053</a></span><span class="kw">mod </span>reconnect_tests;
 </code></pre></div></section></main></body></html>
