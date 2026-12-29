@@ -284,7 +284,9 @@ impl Decoder {
         indexes.retain(|&i| !to_remove.contains(&i));
 
         if let [index] = indexes.as_slice() {
-            self.decoded.insert(*index, data.clone());
+            // The fragment reduced to a single segment, so treat it like a simple
+            // fragment and use it to resolve buffered fragments that contain it.
+            self.process_simple(*index, data);
         } else {
             self.buffer.insert(indexes, data);
         }

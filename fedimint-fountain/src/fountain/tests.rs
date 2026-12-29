@@ -79,3 +79,40 @@ fn test_empty_decoder_empty_fragment() {
         Err(Error::InvalidFragment)
     );
 }
+
+#[test]
+fn test_decoder_resolves_buffer_after_complex_fragment_reduces_to_simple() {
+    let message = b"abcdefghi";
+    let mut encoder = Encoder::new(message, 3);
+
+    let fragments = (0..1000)
+        .map(|_| encoder.next_fragment())
+        .collect::<Vec<_>>();
+
+    let find = |wanted: &[usize]| {
+        fragments
+            .iter()
+            .find(|fragment| {
+                let mut indexes = fragment.indexes();
+                indexes.sort_unstable();
+                indexes == wanted
+            })
+            .expect("encoder emits a fragment mixing these segments")
+            .clone()
+    };
+
+    let mut decoder = Decoder::default();
+
+    // Segments 0 and 1 xored together, nothing to reduce yet, so it is buffered.
+    assert_eq!(decoder.receive(find(&[0, 1])).unwrap(), None);
+
+    // Segment 2 on its own.
+    assert_eq!(decoder.receive(find(&[2])).unwrap(), None);
+
+    // Segments 1 and 2 xored together reduce to segment 1, which in turn
+    // resolves the buffered 0 ^ 1 fragment into segment 0.
+    assert_eq!(
+        decoder.receive(find(&[1, 2])).unwrap(),
+        Some(message.to_vec())
+    );
+}
