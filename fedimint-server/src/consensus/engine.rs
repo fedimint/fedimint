@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use aleph_bft::Keychain as KeychainTrait;
 use anyhow::{Context, anyhow, bail};
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
 use fedimint_api_client::api::{DynGlobalApi, FederationApiExt, ServerError};
 use fedimint_api_client::query::FilterMap;
 use fedimint_core::config::P2PMessage;
@@ -67,6 +67,17 @@ const DB_CHECKPOINTS_DIR: &str = "db_checkpoints";
 /// costs an attempt, and reprocessing takes a fresh snapshot, so needing more
 /// than a couple of these means something is wrong beyond a stale snapshot.
 const MAX_ITEM_PROCESSING_ATTEMPTS: usize = 10;
+
+type PeerSessionSignature = (PeerId, schnorr::Signature);
+
+fn peer_session_signature_channel(
+    peers: NumPeers,
+) -> (Sender<PeerSessionSignature>, Receiver<PeerSessionSignature>) {
+    // The receiver cannot verify signatures until the session header is ready.
+    // Buffer one federation's worth of best-effort direct signatures; the
+    // ordered AlephBFT signatures do not depend on this queue.
+    async_channel::bounded(peers.total())
+}
 
 /// Runs the main server consensus loop
 pub struct ConsensusEngine {
@@ -294,7 +305,8 @@ impl ConsensusEngine {
 
         // Create channels for P2P session sync
         let (signed_outcomes_sender, signed_outcomes_receiver) = async_channel::unbounded();
-        let (signatures_sender, signatures_receiver) = async_channel::unbounded();
+        let (signatures_sender, signatures_receiver) =
+            peer_session_signature_channel(self.num_peers());
 
         let aleph_handle = spawn(
             "aleph run session",
@@ -1211,3 +1223,6 @@ pub async fn get_finished_session_count_static(dbtx: &mut DatabaseTransaction<'_
         .await
         .map_or(0, |entry| (entry.0.0) + 1)
 }
+
+#[cfg(test)]
+mod tests;
