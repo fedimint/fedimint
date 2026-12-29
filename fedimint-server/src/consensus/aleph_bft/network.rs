@@ -117,7 +117,9 @@ impl aleph_bft::Network<NetworkData> for Network {
                     }
                 }
                 P2PMessage::SessionSignature(signature) => {
-                    self.signatures_sender.try_send((peer_id, signature)).ok();
+                    // Direct signatures are best effort. Do not block Aleph's
+                    // receive loop if the session queue is full or closed.
+                    let _ = self.signatures_sender.try_send((peer_id, signature));
                 }
                 P2PMessage::SessionIndex(their_session) => {
                     if let Some(outcome) = self
