@@ -419,7 +419,7 @@ async fn wait_with_progress(
         if stdout_pipe.read_buf(&mut bytes).await? != 0 {
             info!(
                 target: LOG_DEVIMINT, operation, attempt, pid,
-                elapsed_ms = elapsed_ms(), "CLI child produced stdout"
+                elapsed_ms = elapsed_ms(), "CLI parent read first stdout bytes"
             );
             stdout_pipe.read_to_end(&mut bytes).await?;
         }
