@@ -96,6 +96,18 @@ impl DataProvider {
             unordered_batches,
         }
     }
+
+    /// Whether `item` is a transaction we have already proposed in this
+    /// session, recording it as proposed otherwise. Every item we take from the
+    /// mempool has to pass through here, whether we drain it right away or wait
+    /// for it while idle.
+    fn is_resubmission(&mut self, item: &ConsensusItem) -> bool {
+        matches!(
+            item,
+            ConsensusItem::Transaction(transaction)
+                if !self.submitted_transactions.insert(transaction.tx_hash())
+        )
+    }
 }
 
 #[async_trait::async_trait]
@@ -127,9 +139,7 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
             // we only drain the items which are available right away in order to not
             // delay the creation of our next unit
             while let Ok(item) = self.mempool_item_receiver.try_recv() {
-                if let ConsensusItem::Transaction(transaction) = &item
-                    && !self.submitted_transactions.insert(transaction.tx_hash())
-                {
+                if self.is_resubmission(&item) {
                     continue;
                 }
 
@@ -172,7 +182,11 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
             tokio::select! {
                 item = self.mempool_item_receiver.recv() => {
                     match item {
-                        Ok(item) => self.leftover_item = Some(item),
+                        Ok(item) => {
+                            if !self.is_resubmission(&item) {
+                                self.leftover_item = Some(item);
+                            }
+                        }
                         // the sender is dropped as the server shuts down, in which case
                         // we park instead of spinning on the closed channel
                         Err(..) => pending::<()>().await,
@@ -188,3 +202,6 @@ impl aleph_bft::DataProvider<UnitData> for DataProvider {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

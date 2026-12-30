@@ -148,12 +148,13 @@ async fn metrics_handler(_user_auth: UserAuth) -> impl IntoResponse {
 /// Whether the federation can receive on-chain, which gates handing out its
 /// invite code.
 ///
-/// The atomic broadcast only creates units while there are items to order, so
-/// an idle federation may never complete a session and its session count is no
-/// longer a signal that consensus is running. We use the consensus block count
-/// of whichever wallet module is present instead, which is non zero only once a
-/// threshold of peers has voted on it and hence exactly the point from which
-/// the wallet can process a deposit.
+/// An idle federation completes a session only about every half hour, so its
+/// session count is a slow signal that consensus is running. We use the
+/// consensus block count of whichever wallet module is present instead, which
+/// is non zero only once a threshold of peers has voted on it and hence exactly
+/// the point from which the wallet can process a deposit. A federation without
+/// a wallet module has no deposits to wait for, so for it we fall back to its
+/// first completed session.
 async fn ready_for_onchain_receive(api: &DynDashboardApi) -> bool {
     if let Some(wallet) = api.get_module::<fedimint_walletv2_server::Wallet>() {
         return wallet.consensus_block_count_ui().await > 0;
@@ -163,7 +164,7 @@ async fn ready_for_onchain_receive(api: &DynDashboardApi) -> bool {
         return wallet.consensus_block_count_ui().await > 0;
     }
 
-    false
+    api.session_count().await > 0
 }
 
 // Main dashboard view
