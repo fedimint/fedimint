@@ -1,13 +1,18 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
-use fedimint_client::ClientHandleArc;
+use fedimint_client::secret::{PlainRootSecretStrategy, RootSecretStrategy};
 use fedimint_client::transaction::{TransactionBuilder, TxSubmissionStates, TxSubmissionStatesSM};
+use fedimint_client::{ClientHandleArc, RootSecret};
 use fedimint_core::Amount;
 use fedimint_core::core::{Account, OperationId};
+use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_dummy_client::{DummyClientInit, DummyClientModule};
 use fedimint_dummy_server::DummyInit;
-use fedimint_mintv2_client::{ECash, FinalReceiveOperationState, MintClientInit, MintClientModule};
+use fedimint_mintv2_client::{
+    ECash, FinalReceiveOperationState, MintClientInit, MintClientModule, RecoveredAmount,
+};
 use fedimint_mintv2_server::MintInit;
 use fedimint_testing::fixtures::Fixtures;
 
@@ -18,6 +23,15 @@ async fn settle(client: &ClientHandleArc, operation_id: OperationId) {
     )
     .await
     .expect("Refund recovery must settle without an unbounded retry loop");
+}
+
+fn recovered_amount(state: FinalReceiveOperationState) -> RecoveredAmount {
+    match state {
+        FinalReceiveOperationState::Rejected {
+            recovered: Some(recovered),
+        } => recovered,
+        state => panic!("The receive must report what it recovered: {state:?}"),
+    }
 }
 
 async fn transaction_count(client: &ClientHandleArc, operation_id: OperationId) -> usize {
@@ -103,6 +117,14 @@ async fn recovery_does_not_consume_notes_that_cannot_refund_individually() -> an
             serde_json::Value::Null,
         )
         .await?;
+    assert_eq!(
+        receiver_mint
+            .await_final_receive_operation_state(mixed)
+            .await?,
+        FinalReceiveOperationState::Rejected {
+            recovered: Some(RecoveredAmount::ZERO)
+        }
+    );
     settle(&receiver, mixed).await;
     assert_eq!(receiver.get_balance_for_btc(account).await?, Amount::ZERO);
 
@@ -127,6 +149,87 @@ async fn recovery_does_not_consume_notes_that_cannot_refund_individually() -> an
     );
     // Only the original receive and the aggregate refund are submitted.
     assert_eq!(transaction_count(&receiver, mixed).await, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovered_amount_is_known_after_a_restart() -> anyhow::Result<()> {
+    let fixtures =
+        Fixtures::new_primary(MintClientInit, MintInit).with_module(DummyClientInit, DummyInit);
+    let fed = fixtures.new_fed_degraded().await;
+    let sender = fed.new_client().await;
+    let spender = fed.new_client().await;
+    let secret =
+        || RootSecret::StandardDoubleDerive(PlainRootSecretStrategy::to_root_secret(&[0x42; 64]));
+    let receiver = fed
+        .join_client_with_db(MemDatabase::new().into(), secret())
+        .await;
+
+    fund(&sender, Account::Primary).await?;
+    let (_, ecash) = sender
+        .get_first_module::<MintClientModule>()?
+        .send(
+            Account::Primary,
+            Amount::from_msats((1 << 18) + (1 << 17)),
+            serde_json::Value::Null,
+            false,
+        )
+        .await?;
+    let notes = ecash.notes();
+    let live_amount = notes
+        .iter()
+        .skip(1)
+        .map(|note| note.amount())
+        .sum::<Amount>();
+    let spend = spender
+        .get_first_module::<MintClientModule>()?
+        .receive(
+            Account::Primary,
+            ECash::new(sender.federation_id(), vec![notes[0].clone()]),
+            serde_json::Value::Null,
+        )
+        .await?;
+    settle(&spender, spend).await;
+
+    let receive = receiver
+        .get_first_module::<MintClientModule>()?
+        .receive(Account::Primary, ecash, serde_json::Value::Null)
+        .await?;
+
+    // Stop the client while the notes are being refunded
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let (active, _) = receiver.executor().get_operation_states(receive).await;
+            if active
+                .iter()
+                .any(|(state, _)| format!("{state:?}").contains("Recovering("))
+            {
+                break;
+            }
+            fedimint_core::runtime::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("The receive must wait for its recovery");
+    let db = receiver.db().clone();
+    Arc::into_inner(receiver)
+        .expect("There is no other reference to the client")
+        .shutdown()
+        .await;
+
+    let receiver = fed.open_client_with_db(db, secret()).await;
+    let amount = recovered_amount(
+        receiver
+            .get_first_module::<MintClientModule>()?
+            .await_final_receive_operation_state(receive)
+            .await?,
+    );
+    assert_eq!(amount.face_value, live_amount);
+    // The result is final, so the notes are in the wallet by now.
+    assert_eq!(
+        amount.net_amount,
+        Some(receiver.get_balance_for_btc(Account::Primary).await?)
+    );
     Ok(())
 }
 
@@ -200,12 +303,12 @@ async fn refund_recovery(account: Account, existing_inventory: bool) -> anyhow::
     let receive = receiver_mint
         .receive(account, ecash.clone(), serde_json::Value::Null)
         .await?;
-    assert_eq!(
+    let amount = recovered_amount(
         receiver_mint
             .await_final_receive_operation_state(receive)
             .await?,
-        FinalReceiveOperationState::Rejected
     );
+    assert_eq!(amount.face_value, live_amount);
     settle(&receiver, receive).await;
     let recovered = receiver.get_balance_for_btc(account).await?;
     assert!(recovered > initial_balance);
@@ -216,9 +319,34 @@ async fn refund_recovery(account: Account, existing_inventory: bool) -> anyhow::
     // With inventory, normal primary-module rebalancing can add funding inputs
     // with their own recovery transactions. The empty-wallet case isolates the
     // exact bound for the external notes.
-    if !existing_inventory {
+    if existing_inventory {
+        // The balance also pays for the refund of the wallet's own notes, which
+        // is not part of the net amount.
+        let net_amount = amount.net_amount.expect("The fees are small");
+        assert!(recovered - initial_balance <= net_amount);
+        assert!(net_amount <= live_amount);
+    } else {
+        assert_eq!(amount.net_amount, Some(recovered));
         assert_eq!(transaction_count(&receiver, receive).await, 2 + notes.len());
     }
+
+    // The sender tries to take the same e-cash back afterwards. It has to learn
+    // that nothing of it is left, or both sides would count the live notes.
+    let sender_balance = sender.get_balance_for_btc(Account::Primary).await?;
+    let sender_mint = sender.get_first_module::<MintClientModule>()?;
+    let cancel = sender_mint
+        .receive(Account::Primary, ecash, serde_json::Value::Null)
+        .await?;
+    assert_eq!(
+        sender_mint
+            .await_final_receive_operation_state(cancel)
+            .await?,
+        FinalReceiveOperationState::Rejected {
+            recovered: Some(RecoveredAmount::ZERO)
+        }
+    );
+    settle(&sender, cancel).await;
+    assert!(sender.get_balance_for_btc(Account::Primary).await? <= sender_balance);
 
     // An already-spent singleton must stop after one refund rejection. In
     // particular it cannot continuously create fresh random issuance outputs.

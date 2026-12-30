@@ -22,7 +22,7 @@ use fedimint_eventlog::{Event, EventLogEntry, EventLogId};
 use fedimint_mintv2_client::{
     ECash, FinalReceiveOperationState, MintClientInit, MintClientModule, MintOperationMeta,
     ReceiveECashError, ReceivePaymentEvent, ReceivePaymentStatus, ReceivePaymentUpdateEvent,
-    SendECashError, SendPaymentEvent, SpendableNote,
+    RecoveredAmount, SendECashError, SendPaymentEvent, SpendableNote,
 };
 use fedimint_mintv2_common::{Denomination, KIND};
 use fedimint_mintv2_server::MintInit;
@@ -523,7 +523,12 @@ async fn double_spend_is_rejected() -> anyhow::Result<()> {
         .await_final_receive_operation_state(operation_id)
         .await?;
 
-    assert_eq!(state, FinalReceiveOperationState::Rejected);
+    assert_eq!(
+        state,
+        FinalReceiveOperationState::Rejected {
+            recovered: Some(RecoveredAmount::ZERO)
+        }
+    );
 
     let Some(MintEvent::Receive(receive)) = receive_events.next().await else {
         panic!("Expected Receive event");
@@ -535,6 +540,7 @@ async fn double_spend_is_rejected() -> anyhow::Result<()> {
     };
     assert_eq!(update.operation_id, receive.operation_id);
     assert_eq!(update.status, ReceivePaymentStatus::Rejected);
+    assert_eq!(update.recovered, Some(RecoveredAmount::ZERO));
 
     Ok(())
 }
