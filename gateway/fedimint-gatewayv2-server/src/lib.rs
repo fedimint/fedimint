@@ -63,7 +63,6 @@ use fedimint_lnv2_common::gateway_api::{
 use fedimint_lnv2_common::{Bolt11InvoiceDescription, LightningInvoice};
 use fedimint_logging::LOG_GATEWAY;
 use futures::StreamExt as _;
-use lightning::ln::channelmanager::PaymentId;
 use lightning::routing::router::RouteParametersConfig;
 use lightning::types::payment::{PaymentHash, PaymentPreimage};
 use lightning_invoice::{
@@ -695,24 +694,37 @@ impl AppState {
 
         // The row and the hash index are committed before the payment leaves,
         // so a crash after the dispatch cannot leave a paid invoice without
-        // the claim on its contract. A crash before it leaves an open row that
-        // startup forfeits (see `forfeit_undispatched_sends`). External LN
-        // payment, fire-and-forget: the outcome arrives via the LDK
-        // `PaymentSuccessful` / `PaymentFailed` events.
+        // the claim on its contract. A crash before it leaves an open row no
+        // LDK event resolves: nothing tells such a send apart from one LDK
+        // accepted but had not recorded yet, so it is never forfeited and its
+        // sender reclaims the contract once it expires. External LN payment,
+        // fire-and-forget: the outcome arrives via the LDK `PaymentSuccessful`
+        // / `PaymentFailed` events.
         if let Some(params) = dispatch
             && let Err(error) = self.node.bolt11_payment().send(&invoice, Some(params))
         {
-            // A duplicate is cancelled like any other refusal: LDK reports one
-            // for any payment it holds under the hash, an invoice this gateway
-            // issued included, and none of those settles this send.
-            f1_module
-                .finalize_send(
-                    operation_id,
-                    payload.contract,
-                    payload.outpoint,
-                    Err(Cancelled::LightningRpcError(error.to_string())),
-                )
-                .await;
+            // LDK reports a persistence failure after it has taken the payment
+            // on, so the payment may still settle and the contract stays open
+            // for its event, or for its expiration.
+            if matches!(error, ldk_node::NodeError::PersistenceFailed) {
+                warn!(
+                    target: LOG_GATEWAY,
+                    payment_hash = %invoice.payment_hash(),
+                    "LDK could not persist a payment it accepted"
+                );
+            } else {
+                // A duplicate is cancelled like any other refusal: LDK reports
+                // one for any payment it holds under the hash, an invoice this
+                // gateway issued included, and none of those settles this send.
+                f1_module
+                    .finalize_send(
+                        operation_id,
+                        payload.contract,
+                        payload.outpoint,
+                        Err(Cancelled::LightningRpcError(error.to_string())),
+                    )
+                    .await;
+            }
         }
 
         drop(contract_guard);
@@ -856,78 +868,6 @@ impl AppState {
         );
 
         Ok(None)
-    }
-
-    /// Forfeits every outgoing contract whose LN send was committed but never
-    /// reached LDK, which a crash between the commit and the dispatch in
-    /// [`Self::send`] leaves behind, so its sender is refunded right away.
-    /// Runs at startup, once the clients are loaded and before the LDK event
-    /// loop starts.
-    pub async fn forfeit_undispatched_sends(&self) {
-        let mut dbtx = self.gateway_db.begin_transaction_nc().await;
-
-        let rows = dbtx
-            .find_by_prefix(&OutgoingContractKeyPrefix)
-            .await
-            .collect::<Vec<_>>()
-            .await;
-
-        for (key, row) in rows {
-            let LightningInvoice::Bolt11(invoice) = &row.invoice;
-
-            let payment_hash = *invoice.payment_hash();
-
-            // Only an LN send this contract owns the hash index for was meant
-            // for LDK; a direct swap settles through the receive trailer.
-            if invoice.get_payee_pub_key() == self.node.node_id()
-                || dbtx.get_value(&PaymentHashKey(payment_hash)).await != Some(key.0)
-            {
-                continue;
-            }
-
-            // A payment LDK knows of reports its outcome as an LDK event.
-            if self
-                .node
-                .payment(&PaymentId(payment_hash.to_byte_array()))
-                .is_some()
-            {
-                continue;
-            }
-
-            let client = self
-                .select_client(row.federation_id)
-                .await
-                .expect("source federation for outgoing contract is joined");
-
-            let finalized = client
-                .read_operation_events(key.0)
-                .await
-                .iter()
-                .any(|entry| {
-                    as_gw_event::<OutgoingPaymentSucceeded>(entry).is_some()
-                        || as_gw_event::<OutgoingPaymentFailed>(entry).is_some()
-                });
-
-            if finalized {
-                continue;
-            }
-
-            warn!(
-                target: LOG_GATEWAY,
-                %payment_hash,
-                "Forfeiting an outgoing contract whose payment was never dispatched"
-            );
-
-            self.finalize_send_for(
-                row.federation_id,
-                row.contract,
-                row.outpoint,
-                Err(Cancelled::LightningRpcError(
-                    "The payment was never dispatched".to_string(),
-                )),
-            )
-            .await;
-        }
     }
 
     /// Tails the operation's event log on the source federation until the send
