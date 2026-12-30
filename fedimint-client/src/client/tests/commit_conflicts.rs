@@ -7,15 +7,18 @@ use fedimint_core::db::{
     Database, DatabaseResult, IDatabaseTransactionOpsCoreTyped as _, IRawDatabase,
 };
 use fedimint_core::runtime::timeout;
-use fedimint_core::{apply, async_trait_maybe_send};
+use fedimint_core::{PeerId, apply, async_trait_maybe_send};
 use futures::poll;
 use tokio::sync::{oneshot, watch};
 
 use super::{
     Client, FAILING_MODULE_INSTANCE_ID, ModuleRecoveryFuture, RecoveryStatus, WAIT_TIMEOUT,
-    persisted_recovery_progress,
+    api_versions_summary, client_for_lookup_test, persisted_recovery_progress,
 };
-use crate::db::{ClientModuleRecovery, ClientModuleRecoveryState};
+use crate::db::{
+    ClientModuleRecovery, ClientModuleRecoveryState, PeerLastApiVersionsSummary,
+    PeerLastApiVersionsSummaryKey,
+};
 use crate::error::ClientSecretError;
 
 /// Let a second writer commit after the first transaction took its snapshot.
@@ -81,6 +84,41 @@ async fn concurrent_secret_generation_returns_the_same_secret() {
     let stored = Client::load_or_generate_client_secret(&db).await;
     resume.send(()).expect("The first reader is waiting");
     assert_eq!(first.await, stored);
+}
+
+#[tokio::test]
+async fn a_failed_prefetch_commit_keeps_the_newer_peer_versions() {
+    let client = client_for_lookup_test().await;
+    let config = client.config().await;
+    let (db, resume) = pause_first_snapshot();
+    let peer = PeerId::from(0);
+    let prefetched = BTreeMap::from([(peer, api_versions_summary(&[1]))]);
+    let mut store = Box::pin(Client::store_prefetched_api_versions(
+        &db,
+        &config,
+        &client.module_inits,
+        &prefetched,
+    ));
+    assert!(poll!(&mut store).is_pending());
+
+    let mut refresh = db.begin_transaction().await;
+    refresh
+        .insert_entry(
+            &PeerLastApiVersionsSummaryKey(peer),
+            &PeerLastApiVersionsSummary(api_versions_summary(&[1, 2])),
+        )
+        .await;
+    refresh.commit_tx().await;
+    resume.send(()).expect("The prefetch is waiting");
+    store.await;
+
+    let stored = db
+        .begin_transaction_nc()
+        .await
+        .get_value(&PeerLastApiVersionsSummaryKey(peer))
+        .await
+        .expect("The refreshed versions are still stored");
+    assert!(stored.0.modules.contains_key(&2));
 }
 
 #[tokio::test]

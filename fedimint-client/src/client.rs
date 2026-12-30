@@ -74,7 +74,7 @@ use fedimint_eventlog::{
     EventLogEntry, EventLogId, EventLogTrackerError, EventLogTrimableId, EventLogTrimableTracker,
     EventPersistence, PersistedLogEntry,
 };
-use fedimint_logging::{LOG_CLIENT, LOG_CLIENT_NET_API, LOG_CLIENT_RECOVERY};
+use fedimint_logging::{LOG_CLIENT, LOG_CLIENT_EVENT_LOG, LOG_CLIENT_NET_API, LOG_CLIENT_RECOVERY};
 use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt as _};
 use global_ctx::ModuleGlobalClientContext;
@@ -656,12 +656,20 @@ impl Client {
         // Fetch from federation with consensus
         let chain_id = self.api.chain_id().await?;
 
-        // Cache the result
-        let mut dbtx = self.db.begin_transaction().await;
-        dbtx.insert_entry(&ChainIdKey, &chain_id).await;
-        dbtx.commit_tx().await;
-
+        Self::cache_chain_id(&self.db, chain_id).await;
         Ok(chain_id)
+    }
+
+    async fn cache_chain_id(db: &Database, chain_id: ChainId) {
+        let mut dbtx = db.begin_transaction().await;
+        dbtx.insert_entry(&ChainIdKey, &chain_id).await;
+        if let Err(err) = dbtx.commit_tx_result().await {
+            warn!(
+                target: LOG_CLIENT,
+                err = %err.fmt_compact(),
+                "Failed to cache chain ID"
+            );
+        }
     }
 
     pub fn decoders(&self) -> &ModuleDecoderRegistry {
@@ -1690,16 +1698,25 @@ impl Client {
                     !has_previous_response
                 }
                 Ok(o) => {
-                    // Save the response to the database right away, just to
-                    // not lose it
+                    // Discovery reads the responses from the database. Only
+                    // count a peer once its response is available there.
                     let mut dbtx = db.begin_transaction().await;
                     dbtx.insert_entry(
                         &PeerLastApiVersionsSummaryKey(peer_id),
                         &PeerLastApiVersionsSummary(o),
                     )
                     .await;
-                    dbtx.commit_tx().await;
-                    false
+                    dbtx.commit_tx_result()
+                        .await
+                        .inspect_err(|err| {
+                            warn!(
+                                target: LOG_CLIENT,
+                                %peer_id,
+                                err = %err.fmt_compact(),
+                                "Failed to save peer API versions, retrying"
+                            );
+                        })
+                        .is_err()
                 }
             };
 
@@ -1832,7 +1849,6 @@ impl Client {
             Ok(common_api_versions) => {
                 // Write the calculated common API version set to database cache
                 Self::write_api_version_cache(&mut dbtx.to_ref_nc(), common_api_versions).await;
-                debug!(target: LOG_CLIENT, "Calculated and stored common API version set");
             }
             Err(err) => {
                 debug!(target: LOG_CLIENT, err = %err.fmt_compact(), "Failed to calculate common API versions from prefetched data");
@@ -1847,8 +1863,13 @@ impl Client {
             )
             .await;
         }
-        dbtx.commit_tx().await;
-        debug!(target: LOG_CLIENT, "Stored individual peer API version responses");
+        if let Err(err) = dbtx.commit_tx_result().await {
+            warn!(
+                target: LOG_CLIENT,
+                err = %err.fmt_compact(),
+                "Failed to cache prefetched API versions"
+            );
+        }
     }
 
     /// [`SupportedApiVersionsSummary`] that the client and its modules support
@@ -2144,8 +2165,13 @@ impl Client {
             )
             .await;
 
-        dbtx.commit_tx().await;
-
+        if let Err(err) = dbtx.commit_tx_result().await {
+            warn!(
+                target: LOG_CLIENT,
+                err = %err.fmt_compact(),
+                "Failed to cache common API versions"
+            );
+        }
         Ok(common_api_versions)
     }
 
@@ -2872,7 +2898,13 @@ impl Client {
     {
         let mut dbtx = self.db.begin_transaction().await;
         self.log_event_dbtx(&mut dbtx, module_id, event).await;
-        dbtx.commit_tx().await;
+        if let Err(err) = dbtx.commit_tx_result().await {
+            warn!(
+                target: LOG_CLIENT_EVENT_LOG,
+                err = %err.fmt_compact(),
+                "Failed to log an event"
+            );
+        }
     }
 
     pub async fn log_event_dbtx<E, Cap>(

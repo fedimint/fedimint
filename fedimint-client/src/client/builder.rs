@@ -738,24 +738,29 @@ impl ClientBuilder {
         // Try to cache chain_id if not already cached
         // This is best-effort - if the server doesn't support the endpoint yet, we'll
         // try again on subsequent starts
-        if let Some(prefetch_chain_id) = prefetch_chain_id {
+        let prefetched_chain_id = if let Some(prefetch_chain_id) = prefetch_chain_id {
             match prefetch_chain_id.get_try().await {
                 Ok(chain_id) => {
                     debug!(target: LOG_CLIENT, %chain_id, "Caching prefetched chain ID");
-                    let mut dbtx = db.begin_transaction().await;
-                    dbtx.insert_entry(&ChainIdKey, chain_id).await;
-                    dbtx.commit_tx().await;
+                    Client::cache_chain_id(&db, *chain_id).await;
+                    Some(*chain_id)
                 }
                 Err(err) => {
                     debug!(target: LOG_CLIENT, err = %err.fmt_compact(), "Failed to prefetch chain ID, will retry on next start");
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
 
         // Create user-provided bitcoin RPC client if factory was provided
         let user_bitcoind_rpc = if let Some(factory) = self.bitcoind_rpc_factory.take() {
-            // Try to get the chain_id from the database
-            let chain_id = db.begin_transaction_nc().await.get_value(&ChainIdKey).await;
+            // A failed cache write should not discard the ID we just fetched.
+            let chain_id = match prefetched_chain_id {
+                Some(id) => Some(id),
+                None => db.begin_transaction_nc().await.get_value(&ChainIdKey).await,
+            };
 
             if let Some(chain_id) = chain_id {
                 debug!(target: LOG_CLIENT, %chain_id, "Creating user-provided bitcoind RPC client");
@@ -1168,9 +1173,7 @@ impl ClientBuilder {
                         match client_inner.api.chain_id().await {
                             Ok(chain_id) => {
                                 debug!(target: LOG_CLIENT, %chain_id, "Caching chain ID from background fetch");
-                                let mut dbtx = client_inner.db.begin_transaction().await;
-                                dbtx.insert_entry(&ChainIdKey, &chain_id).await;
-                                dbtx.commit_tx().await;
+                                Client::cache_chain_id(&client_inner.db, chain_id).await;
                             }
                             Err(err) => {
                                 debug!(target: LOG_CLIENT, err = %err.fmt_compact(), "Background chain ID fetch failed, will retry on next start");
