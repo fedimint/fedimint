@@ -21,8 +21,8 @@ use futures::StreamExt as _;
 use rand::rngs::OsRng;
 use tracing::debug;
 
-use crate::DB_FILE;
 use crate::db::{RootEntropyKey, get_client_database};
+use crate::{DB_FILE, LDK_NODE_DB_FOLDER};
 
 /// Reads the gateway's mnemonic from the persisted BIP39 root entropy, if it
 /// has been established.
@@ -80,6 +80,15 @@ impl GatewayClientFactory {
             ensure!(
                 is_empty,
                 "The data directory {} holds another gateway's database; gatewaydv2 needs a dedicated data directory",
+                data_dir.display()
+            );
+
+            // An LDK node without the database that holds its seed is not ours
+            // either, or is what is left of a gateway whose database was lost:
+            // a fresh seed could not open its channels, so refuse it as well.
+            ensure!(
+                !data_dir.join(LDK_NODE_DB_FOLDER).exists(),
+                "The data directory {} holds an LDK node but no gatewaydv2 root entropy; gatewaydv2 needs a dedicated data directory",
                 data_dir.display()
             );
 
