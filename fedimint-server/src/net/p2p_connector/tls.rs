@@ -21,8 +21,10 @@ use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream, rustls};
 use tokio_util::codec::LengthDelimitedCodec;
 
-use super::IP2PConnector;
+#[cfg(test)]
+use super::handshake_gate::HandshakeGate;
 use super::iroh::parse_p2p;
+use super::{IP2PConnector, IncomingHandshake};
 use crate::net::p2p_connection::{
     DynP2PConnection, IP2PConnection as _, MAX_P2P_MESSAGE_SIZE, TlsP2PConnection,
 };
@@ -36,6 +38,8 @@ pub struct TlsConfig {
 
 /// TCP connector with encryption and authentication
 pub struct TlsTcpConnector {
+    #[cfg(test)]
+    handshake_gate: HandshakeGate,
     pub(crate) cfg: TlsConfig,
     pub(crate) peers: BTreeMap<PeerId, SafeUrl>,
     pub(crate) identity: PeerId,
@@ -85,6 +89,8 @@ impl TlsTcpConnector {
             identity,
             listener,
             acceptor,
+            #[cfg(test)]
+            handshake_gate: HandshakeGate::default(),
         }
     }
 }
@@ -157,33 +163,36 @@ where
         Ok(TlsP2PConnection::new(framed).into_dyn())
     }
 
-    async fn accept(&self) -> anyhow::Result<(PeerId, DynP2PConnection<M>)> {
-        let tls = self
-            .acceptor
-            .accept(self.listener.accept().await?.0)
-            .await?;
+    async fn accept(&self) -> anyhow::Result<IncomingHandshake<'_, M>> {
+        let (socket, _) = self.listener.accept().await?;
+        Ok(Box::pin(async move {
+            let handshake = self.acceptor.accept(socket);
+            #[cfg(test)]
+            let handshake = self.handshake_gate.run(handshake);
+            let tls = handshake.await?;
 
-        let certificate = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .context("Peer did not authenticate itself")?
-            .first()
-            .context("Received certificate chain of length zero")?;
+            let certificate = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .context("Peer did not authenticate itself")?
+                .first()
+                .context("Received certificate chain of length zero")?;
 
-        let auth_peer = self
-            .cfg
-            .certificates
-            .iter()
-            .find_map(|(peer, c)| if c == certificate { Some(*peer) } else { None })
-            .context("Unknown certificate")?;
+            let auth_peer = self
+                .cfg
+                .certificates
+                .iter()
+                .find_map(|(peer, c)| if c == certificate { Some(*peer) } else { None })
+                .context("Unknown certificate")?;
 
-        let framed = LengthDelimitedCodec::builder()
-            .length_field_type::<u64>()
-            .max_frame_length(MAX_P2P_MESSAGE_SIZE)
-            .new_framed(TlsStream::Server(tls));
+            let framed = LengthDelimitedCodec::builder()
+                .length_field_type::<u64>()
+                .max_frame_length(MAX_P2P_MESSAGE_SIZE)
+                .new_framed(TlsStream::Server(tls));
 
-        Ok((auth_peer, TlsP2PConnection::new(framed).into_dyn()))
+            Ok((auth_peer, TlsP2PConnection::new(framed).into_dyn()))
+        }))
     }
 
     fn connection_type(&self, _peer: PeerId) -> Option<ConnectionType> {

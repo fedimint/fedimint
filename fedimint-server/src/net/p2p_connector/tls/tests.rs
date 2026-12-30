@@ -15,7 +15,7 @@ async fn generated_identity_authenticates_over_tls() -> anyhow::Result<()> {
     let (alice_cert, alice_key) = gen_cert_and_key(&names[&PeerId::from(0)])?;
     let (bob_cert, bob_key) = gen_cert_and_key(&names[&PeerId::from(1)])?;
     let certificates = BTreeMap::from([(PeerId::from(0), alice_cert), (PeerId::from(1), bob_cert)]);
-    let alice = TlsTcpConnector::new(
+    let mut alice = TlsTcpConnector::new(
         TlsConfig {
             private_key: alice_key,
             certificates: certificates.clone(),
@@ -42,9 +42,10 @@ async fn generated_identity_authenticates_over_tls() -> anyhow::Result<()> {
         format!("fedimint://{}", alice.listener.local_addr()?).parse()?,
     );
 
+    alice.handshake_gate = super::HandshakeGate::closed();
     let (accepted, connected) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(
-            <TlsTcpConnector as IP2PConnector<Vec<u8>>>::accept(&alice),
+            alice.handshake_gate.check_accept::<Vec<u8>>(&alice),
             <TlsTcpConnector as IP2PConnector<Vec<u8>>>::connect(&bob, PeerId::from(0)),
         )
     })

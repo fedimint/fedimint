@@ -18,7 +18,7 @@ use super::{
 use crate::net::p2p_connection::{
     DynConnectionStatusUpdates, DynIP2PFrame, DynP2PConnection, IP2PConnection, IP2PFrame,
 };
-use crate::net::p2p_connector::{DynP2PConnector, IP2PConnector};
+use crate::net::p2p_connector::{DynP2PConnector, IP2PConnector, IncomingHandshake};
 
 #[derive(Clone, Copy)]
 enum UpdateStream {
@@ -157,7 +157,9 @@ impl IP2PConnection<u64> for FakeConnection {
     }
 }
 
+#[derive(Default)]
 struct PendingConnector {
+    incoming: Option<async_channel::Receiver<IncomingHandshake<'static, u64>>>,
     fallback: Option<ConnectionType>,
 }
 
@@ -171,13 +173,100 @@ impl IP2PConnector<u64> for PendingConnector {
         future::pending().await
     }
 
-    async fn accept(&self) -> anyhow::Result<(PeerId, DynP2PConnection<u64>)> {
-        future::pending().await
+    async fn accept(&self) -> anyhow::Result<IncomingHandshake<'_, u64>> {
+        match &self.incoming {
+            Some(incoming) => Ok(incoming.recv().await?),
+            None => future::pending().await,
+        }
     }
 
     fn connection_type(&self, _peer: PeerId) -> Option<ConnectionType> {
         self.fallback
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_releases_unfinished_handshakes_and_dispatches_ready_peers() {
+    let (offers, incoming) = async_channel::unbounded::<IncomingHandshake<'static, u64>>();
+    let local = PeerId::from(0);
+    let peer = PeerId::from(1);
+    let other = PeerId::from(2);
+    let (first, first_queue) = async_channel::bounded(1);
+    let (second, second_queue) = async_channel::bounded(1);
+    let connection =
+        || FakeConnection::new(FakeConnectionControl::new(ConnectionType::Direct)).into_dyn();
+    let queued = connection();
+    first.try_send(queued.clone()).unwrap();
+    let task = runtime::spawn(
+        "test-admit-peers",
+        super::accept_connections(
+            local,
+            Arc::new(PendingConnector {
+                incoming: Some(incoming),
+                ..Default::default()
+            }),
+            [(peer, first), (other, second)].into(),
+        ),
+    );
+    let (mut finish, pending) = tokio::sync::oneshot::channel();
+    offers
+        .send(Box::pin(async { Ok(pending.await?) }))
+        .await
+        .unwrap();
+    for id in [peer, other] {
+        offers
+            .send(Box::pin(future::ready(Ok((id, connection())))))
+            .await
+            .unwrap();
+    }
+    // A second peer is admitted while the first peer's queue is occupied.
+    timeout(Duration::from_secs(1), second_queue.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&first_queue.try_recv().unwrap(), &queued));
+    assert!(!finish.is_closed());
+    tokio::time::advance(super::HANDSHAKE_TIMEOUT).await;
+    timeout(Duration::from_secs(1), finish.closed())
+        .await
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_reuses_a_handshake_slot_and_releases_slots_on_shutdown() {
+    let (offers, incoming) = async_channel::unbounded::<IncomingHandshake<'static, u64>>();
+    let mut completions = Vec::new();
+    for _ in 0..=super::MAX_INCOMING_HANDSHAKES {
+        let (finish, pending) = tokio::sync::oneshot::channel();
+        offers
+            .send(Box::pin(async { Ok(pending.await?) }))
+            .await
+            .unwrap();
+        completions.push(finish);
+    }
+    let mut admission = Box::pin(super::accept_connections(
+        PeerId::from(0),
+        Arc::new(PendingConnector {
+            incoming: Some(incoming),
+            ..Default::default()
+        }),
+        std::collections::BTreeMap::new(),
+    ));
+    assert!(futures::poll!(&mut admission).is_pending());
+    assert_eq!(offers.len(), 1);
+    // Ending one handshake makes room for the last offer.
+    drop(completions.remove(0));
+    assert!(futures::poll!(&mut admission).is_pending());
+    assert!(offers.is_empty());
+    assert!(completions.iter().all(|finish| !finish.is_closed()));
+    drop(admission);
+    assert!(
+        completions
+            .iter()
+            .all(tokio::sync::oneshot::Sender::is_closed)
+    );
 }
 
 struct StatusMachineHarness {
@@ -207,7 +296,10 @@ impl StatusMachineHarness {
             connected: None,
             last_error: None,
         });
-        let connector: DynP2PConnector<u64> = Arc::new(PendingConnector { fallback });
+        let connector: DynP2PConnector<u64> = Arc::new(PendingConnector {
+            fallback,
+            ..Default::default()
+        });
         let mut state_machine = P2PConnectionStateMachine {
             state: P2PConnectionSMState::Connected(Arc::new(connection)),
             common: P2PConnectionSMCommon {
@@ -467,7 +559,7 @@ async fn receives_while_a_send_is_parked_on_flow_control() {
             our_id_str: "1".to_owned(),
             peer_id: PeerId::from(0),
             peer_id_str: "0".to_owned(),
-            connector: Arc::new(PendingConnector { fallback: None }),
+            connector: Arc::new(PendingConnector::default()),
             incoming_connections,
             status_sender,
             max_connection_age: None,
@@ -543,7 +635,7 @@ async fn replacement_connection_does_not_cancel_in_flight_send() {
             our_id_str: "1".to_owned(),
             peer_id: PeerId::from(0),
             peer_id_str: "0".to_owned(),
-            connector: Arc::new(PendingConnector { fallback: None }),
+            connector: Arc::new(PendingConnector::default()),
             incoming_connections,
             status_sender,
             max_connection_age: None,
@@ -692,7 +784,7 @@ async fn replacement_connection_does_not_cancel_in_flight_receive() {
             our_id_str: "1".to_owned(),
             peer_id: PeerId::from(0),
             peer_id_str: "0".to_owned(),
-            connector: Arc::new(PendingConnector { fallback: None }),
+            connector: Arc::new(PendingConnector::default()),
             incoming_connections,
             status_sender,
             max_connection_age: None,
@@ -803,7 +895,7 @@ impl IP2PConnector<u64> for DeliveringConnector {
         Ok(Arc::new(DeliveringConnection(self.delivered.clone())))
     }
 
-    async fn accept(&self) -> anyhow::Result<(PeerId, DynP2PConnection<u64>)> {
+    async fn accept(&self) -> anyhow::Result<IncomingHandshake<'_, u64>> {
         future::pending().await
     }
 
