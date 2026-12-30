@@ -711,7 +711,9 @@ async fn fee_exceeds_one_bitcoin_with_many_pending_txs() -> anyhow::Result<()> {
     };
     assert_eq!(status.operation_id, receive.operation_id);
 
-    for _ in 0..19 {
+    // The feerate floor stays flat for the first transactions of a stack, so
+    // the send fee passes one bitcoin a few transactions deeper.
+    for _ in 0..23 {
         let send_fee = client
             .get_first_module::<WalletClientModule>()?
             .send_fee()
@@ -889,6 +891,160 @@ async fn first_address_search_survives_concurrent_db_writes() -> anyhow::Result<
 }
 
 mod db;
+
+/// Mines until every federation transaction accepted so far is confirmed and
+/// no longer part of the pending stack.
+async fn await_pending_txs_cleared(
+    client: &ClientHandleArc,
+    bitcoin: &Arc<dyn BitcoinTest>,
+) -> anyhow::Result<()> {
+    let module = client.get_first_module::<WalletClientModule>()?;
+
+    for _ in 0..20 {
+        if module.pending_tx_chain().await?.is_empty() {
+            return Ok(());
+        }
+
+        let target = module.block_count().await? + 1;
+
+        // An accepted transaction is only signed, broadcast and mined on the
+        // following sessions, so each round mines enough blocks to carry the
+        // consensus block count forward and includes whatever has reached the
+        // mempool by then.
+        bitcoin.mine_blocks(BLOCK_COUNT_VOTE_DELAY + 1).await;
+        await_consensus_block_count(client, target).await?;
+    }
+
+    anyhow::bail!("Pending walletv2 transactions did not confirm")
+}
+
+/// Users who send at once, each at the fee they read before any of the sends
+/// landed, must all be accepted.
+///
+/// Every accepted send grows the pending stack, and at the 1 sat/vB regtest
+/// feerate the fourth transaction of a stack used to be charged twice the
+/// quoted feerate and fail with `InsufficientTotalFee` (issue #9704).
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_sends_at_one_fee_quote_are_all_accepted() -> anyhow::Result<()> {
+    const CLIENTS: usize = 4;
+    const SEND_AMOUNT: Amount = Amount::from_sat(100_000);
+
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let bitcoin = fixtures.bitcoin();
+
+    let mut clients = Vec::with_capacity(CLIENTS);
+
+    for _ in 0..CLIENTS {
+        clients.push(fed.new_client().await);
+    }
+
+    initialize_consensus(&clients[0], &bitcoin).await?;
+
+    // Fund every client with its own deposit so each one has ecash to fund a
+    // send. Each client derives its addresses from its own secrets, so the
+    // deposits are independent.
+    let mut positions = Vec::with_capacity(CLIENTS);
+    let mut deposit_addresses = Vec::with_capacity(CLIENTS);
+
+    for client in &clients {
+        positions.push(client.get_next_event_log_id().await);
+        deposit_addresses.push(
+            client
+                .get_first_module::<WalletClientModule>()?
+                .receive(Account::Primary)
+                .await?,
+        );
+    }
+
+    for address in &deposit_addresses {
+        bitcoin
+            .send_and_mine_block(address, Amount::from_int_btc(1))
+            .await;
+    }
+
+    let consensus_block_count = clients[0]
+        .get_first_module::<WalletClientModule>()?
+        .block_count()
+        .await?;
+
+    bitcoin.mine_blocks(BLOCK_COUNT_VOTE_DELAY + 1).await;
+
+    await_consensus_block_count(
+        &clients[0],
+        consensus_block_count + BLOCK_COUNT_VOTE_DELAY + 1,
+    )
+    .await?;
+
+    for (client, position) in clients.iter().zip(positions) {
+        let (state, _) = client
+            .get_first_module::<WalletClientModule>()?
+            .await_receive(Account::Primary, position)
+            .await?;
+
+        assert_eq!(state, FinalReceiveOperationState::Success);
+    }
+
+    // Start the sends from an empty stack; the claims of the deposits are
+    // wallet transactions too and have to confirm first.
+    await_pending_txs_cleared(&clients[0], &bitcoin).await?;
+
+    let quote = clients[0]
+        .get_first_module::<WalletClientModule>()?
+        .send_fee()
+        .await?;
+
+    for client in &clients {
+        assert_eq!(
+            client
+                .get_first_module::<WalletClientModule>()?
+                .send_fee()
+                .await?,
+            quote
+        );
+    }
+
+    let mut destinations = Vec::with_capacity(CLIENTS);
+
+    for _ in 0..CLIENTS {
+        destinations.push(bitcoin.get_new_address().await.as_unchecked().clone());
+    }
+
+    let states = futures::future::join_all(clients.iter().zip(destinations).map(
+        |(client, address)| async move {
+            let module = client
+                .get_first_module::<WalletClientModule>()
+                .expect("Wallet module is present");
+
+            let operation_id = module
+                .send(
+                    Account::Primary,
+                    address,
+                    SEND_AMOUNT,
+                    Some(quote),
+                    serde_json::Value::Null,
+                )
+                .await
+                .expect("The send is submitted");
+
+            module
+                .await_final_send_operation_state(operation_id)
+                .await
+                .expect("The send operation reaches a final state")
+        },
+    ))
+    .await;
+
+    for state in states {
+        assert_matches!(
+            state,
+            FinalSendOperationState::Success(_),
+            "every concurrent send is accepted at the shared quote"
+        );
+    }
+
+    Ok(())
+}
 
 /// Awaiting an operation that was never started reports the shared
 /// operation-lookup error, not an opaque one.
