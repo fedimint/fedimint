@@ -2,18 +2,17 @@
 # the Good Hope federation.
 #
 # The image is the official `fedimint/gatewaydv2` image, published with every
-# Fedimint release. The deployment host pulls and restarts:
+# Fedimint release and pinned to a release tag below; v0.14.0 is the first
+# release to ship it. To upgrade, raise the tag, then pull and restart:
 #
 #   docker compose pull && docker compose up -d
-#
-# Pin to a release tag instead of `latest` if you want reproducible deploys.
 #
 # Before first use, replace both REPLACE_ME credentials below — see the
 # bitcoind service for how to generate a matching pair.
 
 services:
   gatewaydv2:
-    image: fedimint/gatewaydv2:latest
+    image: fedimint/gatewaydv2:v0.14.0
     container_name: gatewaydv2
     restart: unless-stopped
     ports:
