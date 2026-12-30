@@ -32,7 +32,8 @@ use fedimint_connectors::ConnectorRegistry;
 use fedimint_core::config::{ClientConfig, FederationId, ModuleInitRegistry};
 use fedimint_core::core::{ModuleInstanceId, ModuleKind};
 use fedimint_core::db::{
-    Database, IDatabaseTransactionOpsCoreTyped as _, verify_module_db_integrity_dbtx,
+    Database, DatabaseError, DatabaseResult, IDatabaseTransactionOpsCoreTyped as _,
+    verify_module_db_integrity_dbtx,
 };
 use fedimint_core::endpoint_constants::CLIENT_CONFIG_ENDPOINT;
 use fedimint_core::envs::is_running_in_test_env;
@@ -495,7 +496,7 @@ impl ClientBuilder {
         Client::run_core_migrations(&db_no_decoders).await?;
 
         // Check for pending config and migrate if present
-        Self::migrate_pending_config_if_present(&db_no_decoders).await;
+        Self::migrate_pending_config_if_present(&db_no_decoders).await?;
 
         let Some(config) = Client::get_config_from_db(&db_no_decoders).await else {
             return Err(ClientBuildError::DatabaseNotInitialized);
@@ -523,7 +524,7 @@ impl ClientBuilder {
                     &pre_root_secret.derive_pre_root_secret_hash(),
                 )
                 .await;
-                dbtx.commit_tx().await;
+                dbtx.commit_tx_result().await?;
             }
         }
 
@@ -934,7 +935,7 @@ impl ClientBuilder {
                                 )
                                 .await;
 
-                                dbtx.commit_tx().await;
+                                dbtx.commit_tx_result().await?;
 
                                 debug!(
                                     id = %module_instance_id,
@@ -1004,7 +1005,7 @@ impl ClientBuilder {
             let mut dbtx = db.begin_transaction().await;
             dbtx.insert_entry(&ClientInitStateKey, &init_state.into_complete())
                 .await;
-            dbtx.commit_tx().await;
+            dbtx.commit_tx_result().await?;
         }
 
         let mut primary_modules: BTreeMap<PrimaryModulePriority, PrimaryModuleCandidates> =
@@ -1267,22 +1268,21 @@ impl ClientBuilder {
     }
 
     /// Check for pending config and migrate it if present.
-    /// Returns the config to use (either the original or the migrated pending
-    /// config).
-    async fn migrate_pending_config_if_present(db: &Database) {
-        if let Some(pending_config) = Client::get_pending_config_from_db(db).await {
+    async fn migrate_pending_config_if_present(db: &Database) -> DatabaseResult<()> {
+        let mut dbtx = db.begin_transaction().await;
+        if let Some(pending_config) = dbtx.get_value(&PendingClientConfigKey).await {
             debug!(target: LOG_CLIENT, "Found pending client config, migrating to current config");
 
-            let mut dbtx = db.begin_transaction().await;
             // Update the main config with the pending config
             dbtx.insert_entry(&crate::db::ClientConfigKey, &pending_config)
                 .await;
             // Remove the pending config
             dbtx.remove_entry(&PendingClientConfigKey).await;
-            dbtx.commit_tx().await;
+            dbtx.commit_tx_result().await?;
 
             debug!(target: LOG_CLIENT, "Successfully migrated pending config to current config");
         }
+        Ok(())
     }
 
     /// Asynchronously refetch client config from federation and compare with
@@ -1381,7 +1381,7 @@ impl ClientBuilder {
             let mut dbtx = db.begin_transaction().await;
             dbtx.insert_entry(&PendingClientConfigKey, &fetched_config)
                 .await;
-            dbtx.commit_tx().await;
+            dbtx.commit_tx_result().await?;
         } else {
             debug!(target: LOG_CLIENT, "No federation config changes detected");
         }
@@ -1592,6 +1592,10 @@ enum RefreshClientConfigError {
     /// The fetched config changes more than a config update may.
     #[error(transparent)]
     InvalidUpdate(#[from] ConfigUpdateError),
+
+    /// The pending config could not be saved.
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
 }
 
 /// Why a fetched client config is not a valid update of the current one.
