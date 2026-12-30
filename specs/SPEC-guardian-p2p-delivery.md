@@ -30,11 +30,20 @@ not disable this timeout or make delivery reliable.
 
 When the send half stops for replacement, max-age retirement, or send failure
 (including a send timeout), the manager gives the receive half up to five seconds
-to finish an already accepted frame and stop between frames. Shutdown skips this
+to finish the frames it already accepted and stop between frames. Shutdown skips this
 grace. A drain timeout or receive failure can still discard in-flight work, and a
 full incoming queue can still drop a completed frame. This bounded drain
 reduces one source of loss; it neither acknowledges delivery nor makes DKG
 reconnect-safe.
+
+Setup/DKG exchanges messages in lockstep, so its connections deliver each
+peer's messages in the order the peer sent them by reading one frame at a time.
+Consensus does not depend on message order, so its connections read up to 64
+frames from a peer at once and deliver each message when its frame completes. On
+Iroh, where every message has its own stream, this keeps a frame stalled by
+packet loss from delaying the messages behind it. After a fresh DKG the guardian
+runs consensus over its setup connections, and keeps their order, until it
+restarts.
 
 The P2P connection manager must drive send and receive concurrently. Serializing
 them can deadlock an otherwise live connection when both peers are blocked by
