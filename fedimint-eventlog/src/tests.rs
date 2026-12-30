@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use std::time::Duration;
 
+use fedimint_core::core::ModuleKind;
 use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::db::{
     Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped as _, IRawDatabaseExt as _,
@@ -13,15 +14,17 @@ use fedimint_core::task::TaskGroup;
 use fedimint_core::time::duration_since_epoch;
 use fedimint_core::{apply, async_trait_maybe_send, impl_db_record};
 use futures::StreamExt as _;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use tokio::try_join;
 use tracing::info;
 
 use super::{
-    DBTransactionEventLogExt as _, EventHandlerError, EventKind, EventLogEntry, EventLogId,
-    EventLogTrimableId, EventLogTrimableIdPrefixAll, TRIMABLE_EVENTLOG_MIN_ID_AGE,
-    TRIMABLE_EVENTLOG_MIN_TS_AGE, UnordedEventLogId, UnorderedEventLogEntry, handle_events,
-    run_event_log_ordering_task, trim_trimable_log,
+    DBTransactionEventLogExt as _, Event, EventHandlerError, EventKind, EventLogEntry, EventLogId,
+    EventLogTrimableId, EventLogTrimableIdPrefixAll, EventPersistence, PersistedLogEntry,
+    TRIMABLE_EVENTLOG_MIN_ID_AGE, TRIMABLE_EVENTLOG_MIN_TS_AGE, UnordedEventLogId,
+    UnorderedEventLogEntry, handle_events, join_events, run_event_log_ordering_task,
+    trim_trimable_log,
 };
 use crate::{EventLogNonTrimableTracker, EventLogTrackerError};
 
@@ -460,4 +463,75 @@ async fn ordering_task_persists_events_by_persistence() {
     tg.shutdown_join_all(None)
         .await
         .expect("ordering task shuts down cleanly");
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JoinStartEvent;
+
+impl Event for JoinStartEvent {
+    const MODULE: Option<ModuleKind> = None;
+    const KIND: EventKind = EventKind::from_static("join-start");
+    const PERSISTENCE: EventPersistence = EventPersistence::Persistent;
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JoinEndEvent;
+
+impl Event for JoinEndEvent {
+    const MODULE: Option<ModuleKind> = None;
+    const KIND: EventKind = EventKind::from_static("join-end");
+    const PERSISTENCE: EventPersistence = EventPersistence::Persistent;
+}
+
+fn persisted_join_event(id: u64, kind: &str, ts_usecs: u64) -> PersistedLogEntry {
+    serde_json::from_value(serde_json::json!({
+        "id": id,
+        "kind": kind,
+        "module": null,
+        "ts_usecs": ts_usecs,
+        "payload": null
+    }))
+    .expect("valid persisted log entry")
+}
+
+/// `join_events` subtracts `ts_usecs`, so a 250_000 us gap is 250 ms.
+#[test]
+fn join_events_reports_latency_from_microsecond_timestamps() {
+    let start = persisted_join_event(1, "join-start", 1_000_000);
+    let end = persisted_join_event(2, "join-end", 1_250_000);
+    let starts = [&start];
+    let ends = [&end];
+
+    let latencies: Vec<Duration> = join_events::<JoinStartEvent, JoinEndEvent, Duration>(
+        &starts,
+        &ends,
+        None,
+        |_, _, latency| Some(latency),
+    )
+    .collect();
+
+    assert_eq!(latencies, vec![Duration::from_millis(250)]);
+}
+
+/// `max_time_distance` is inclusive and uses the same microsecond timestamps.
+#[test]
+fn join_events_max_time_distance_uses_microsecond_timestamps() {
+    let start = persisted_join_event(1, "join-start", 1_000_000);
+    let end = persisted_join_event(2, "join-end", 1_250_000);
+    let starts = [&start];
+    let ends = [&end];
+
+    let count = |max_time_distance: Duration| {
+        join_events::<JoinStartEvent, JoinEndEvent, ()>(
+            &starts,
+            &ends,
+            Some(max_time_distance),
+            |_, _, _| Some(()),
+        )
+        .count()
+    };
+
+    assert_eq!(count(Duration::from_millis(250)), 1);
+    assert_eq!(count(Duration::from_micros(250_001)), 1);
+    assert_eq!(count(Duration::from_micros(249_999)), 0);
 }

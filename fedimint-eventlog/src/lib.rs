@@ -1069,11 +1069,11 @@ where
                 && R::MODULE.as_ref() == r.as_raw().module_kind()
                 && R::KIND == r.as_raw().kind
                 && let Some(latency_usecs) = r.inner.ts_usecs.checked_sub(l.inner.ts_usecs)
-                && max_time_distance.is_none_or(|max| u128::from(latency_usecs) <= max.as_millis())
+                && max_time_distance.is_none_or(|max| u128::from(latency_usecs) <= max.as_micros())
                 && let Some(l) = l.as_raw().to_event()
                 && let Some(r) = r.as_raw().to_event()
             {
-                predicate(l, r, Duration::from_millis(latency_usecs))
+                predicate(l, r, Duration::from_micros(latency_usecs))
             } else {
                 None
             }

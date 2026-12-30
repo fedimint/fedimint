@@ -175,7 +175,7 @@ pub fn compute_lnv2_stats(
                     start_event
                         .min_contract_amount
                         .checked_sub(start_event.invoice_amount)
-                        .map(|fee| (latency.as_millis() as u64, fee))
+                        .map(|fee| (latency.as_micros() as u64, fee))
                 } else {
                     None
                 }
@@ -189,7 +189,7 @@ pub fn compute_lnv2_stats(
         None,
         |start_event, fail_event, latency| {
             if start_event.outgoing_contract.payment_image == fail_event.payment_image {
-                Some(latency.as_millis() as u64)
+                Some(latency.as_micros() as u64)
             } else {
                 None
             }
@@ -228,7 +228,7 @@ pub fn compute_lnv2_stats(
                     start_event
                         .invoice_amount
                         .checked_sub(start_event.incoming_contract_commitment.amount)
-                        .map(|fee| (latency.as_millis() as u64, fee))
+                        .map(|fee| (latency.as_micros() as u64, fee))
                 } else {
                     None
                 }
@@ -242,7 +242,7 @@ pub fn compute_lnv2_stats(
         None,
         |start_event, fail_event, latency| {
             if start_event.incoming_contract_commitment.payment_image == fail_event.payment_image {
-                Some(latency.as_millis() as u64)
+                Some(latency.as_micros() as u64)
             } else {
                 None
             }
