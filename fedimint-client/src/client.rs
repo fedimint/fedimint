@@ -42,8 +42,9 @@ use fedimint_core::core::{
     Account, DynInput, DynOutput, ModuleInstanceId, ModuleKind, OperationId,
 };
 use fedimint_core::db::{
-    AutocommitError, Database, DatabaseRecord, DatabaseTransaction, DbMigrationError,
-    IDatabaseTransactionOpsCore as _, IDatabaseTransactionOpsCoreTyped as _, NonCommittable,
+    AutocommitError, AutocommitResultExt as _, Database, DatabaseRecord, DatabaseTransaction,
+    DbMigrationError, IDatabaseTransactionOpsCore as _, IDatabaseTransactionOpsCoreTyped as _,
+    NonCommittable,
 };
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::endpoint_constants::{CLIENT_CONFIG_ENDPOINT, VERSION_ENDPOINT};
@@ -503,18 +504,23 @@ impl Client {
         db: &Database,
         secret: T,
     ) -> Result<(), ClientSecretError> {
-        let mut dbtx = db.begin_transaction().await;
-
-        // Don't overwrite an existing secret
-        if dbtx.get_value(&EncodedClientSecretKey).await.is_some() {
-            return Err(ClientSecretError::AlreadyExists);
-        }
-
         let encoded_secret = T::consensus_encode_to_vec(&secret);
-        dbtx.insert_entry(&EncodedClientSecretKey, &encoded_secret)
-            .await;
-        dbtx.commit_tx().await;
-        Ok(())
+        db.autocommit(
+            |dbtx, _| {
+                Box::pin(async {
+                    // A competing writer may have stored a secret since the last attempt.
+                    if dbtx.get_value(&EncodedClientSecretKey).await.is_some() {
+                        return Err(ClientSecretError::AlreadyExists);
+                    }
+                    dbtx.insert_entry(&EncodedClientSecretKey, &encoded_secret)
+                        .await;
+                    Ok(())
+                })
+            },
+            None,
+        )
+        .await
+        .unwrap_autocommit()
     }
 
     pub async fn load_decodable_client_secret<T: Decodable>(
@@ -544,15 +550,24 @@ impl Client {
     }
 
     pub async fn load_or_generate_client_secret(db: &Database) -> [u8; 64] {
-        match Self::load_decodable_client_secret::<[u8; 64]>(db).await {
-            Ok(secret) => secret,
-            _ => {
-                let secret = PlainRootSecretStrategy::random(&mut thread_rng());
-                Self::store_encodable_client_secret(db, secret)
-                    .await
-                    .expect("Storing client secret must work");
-                secret
-            }
+        if let Some(secret) = Self::load_decodable_client_secret_opt(db)
+            .await
+            .expect("The stored client secret must be decodable")
+        {
+            return secret;
+        }
+
+        let secret = PlainRootSecretStrategy::random(&mut thread_rng());
+        if Self::store_encodable_client_secret(db, secret)
+            .await
+            .is_ok()
+        {
+            secret
+        } else {
+            // Another writer stored its secret between our read and write.
+            Self::load_decodable_client_secret(db)
+                .await
+                .expect("The concurrently stored client secret must be decodable")
         }
     }
 
@@ -2495,8 +2510,6 @@ impl Client {
                 }
             }
 
-            let mut dbtx = db.begin_transaction().await;
-
             // The recovered amount is only known once the module's recovery
             // future resolves, which is also the only way progress transitions
             // to "done": the guard above rejects a completed progress reported
@@ -2512,7 +2525,38 @@ impl Client {
                 }
             };
 
-            if !prev_progress.is_done() && progress.is_done() {
+            let completed = !prev_progress.is_done() && progress.is_done();
+            // Keep the completion event and progress in one transaction. The
+            // module's recovery future must not be run again on a retry.
+            db.autocommit::<_, _, Infallible>(
+                |dbtx, _| {
+                    Box::pin(async {
+                        if completed {
+                            dbtx.log_event(
+                                log_ordering_wakeup_tx.clone(),
+                                None,
+                                ModuleRecoveryCompleted {
+                                    module_id: module_instance_id,
+                                    kind: module_kinds.get(&module_instance_id).cloned(),
+                                    amount: recovered_amount,
+                                },
+                            )
+                            .await;
+                        }
+                        dbtx.insert_entry(
+                            &ClientModuleRecovery { module_instance_id },
+                            &ClientModuleRecoveryState { progress },
+                        )
+                        .await;
+                        Ok(())
+                    })
+                },
+                None,
+            )
+            .await
+            .expect("Recovery progress writes are infallible and commits retry indefinitely");
+
+            if completed {
                 info!(
                     target: LOG_CLIENT,
                     module_instance_id,
@@ -2520,16 +2564,6 @@ impl Client {
                     amount = ?recovered_amount,
                     "Recovery complete"
                 );
-                dbtx.log_event(
-                    log_ordering_wakeup_tx.clone(),
-                    None,
-                    ModuleRecoveryCompleted {
-                        module_id: module_instance_id,
-                        kind: module_kinds.get(&module_instance_id).cloned(),
-                        amount: recovered_amount,
-                    },
-                )
-                .await;
             } else {
                 info!(
                     target: LOG_CLIENT,
@@ -2539,13 +2573,6 @@ impl Client {
                     "Recovery progress"
                 );
             }
-
-            dbtx.insert_entry(
-                &ClientModuleRecovery { module_instance_id },
-                &ClientModuleRecoveryState { progress },
-            )
-            .await;
-            dbtx.commit_tx().await;
 
             recovery_sender.send_modify(|statuses| {
                 statuses.insert(module_instance_id, RecoveryStatus::InProgress(progress));

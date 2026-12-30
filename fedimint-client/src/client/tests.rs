@@ -49,6 +49,8 @@ use crate::oplog::OperationLog;
 use crate::sm::executor::Executor;
 use crate::sm::notifier::Notifier;
 
+mod commit_conflicts;
+
 const FAILING_MODULE_INSTANCE_ID: ModuleInstanceId = 1;
 const RECOVERING_MODULE_INSTANCE_ID: ModuleInstanceId = 2;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
