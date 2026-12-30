@@ -20,17 +20,18 @@ use fedimint_gatewayv2_cli_core::{
     FederationConfigRequest, FederationConfigResponse, FederationJoinError, FederationJoinRequest,
     FederationListResponse, FederationMintCountRequest, FederationMintCountResponse,
     FederationMintReceiveRequest, FederationMintReceiveResponse, FederationMintSendRequest,
-    FederationMintSendResponse, FederationRemoveRequest, FederationWalletReceiveRequest,
-    FederationWalletReceiveResponse, FederationWalletSendFeeRequest,
-    FederationWalletSendFeeResponse, FederationWalletSendRequest, FederationWalletSendResponse,
-    InfoResponse, LdkBalancesResponse, LdkChannelCloseRequest, LdkChannelListResponse,
-    LdkChannelOpenRequest, LdkChannelSpliceInRequest, LdkChannelSpliceOutRequest, LdkError,
-    LdkLnProbeRequest, LdkLnReceiveRequest, LdkLnReceiveResponse, LdkLnSendRequest,
-    LdkLnSendResponse, LdkOnchainReceiveResponse, LdkOnchainSendRequest, LdkOnchainSendResponse,
-    LdkPeerConnectRequest, LdkPeerDisconnectRequest, LdkPeerListResponse, LdkReceiveError,
-    LdkSendError, MintReceiveError, MintSendError, MnemonicResponse, NotJoinedError, QueryError,
-    QueryRequest, QueryResponse, ROUTE_FEDERATION_BALANCE, ROUTE_FEDERATION_CONFIG,
-    ROUTE_FEDERATION_JOIN, ROUTE_FEDERATION_LIST, ROUTE_FEDERATION_MODULE_MINT_COUNT,
+    FederationMintSendResponse, FederationRemoveError, FederationRemoveRequest,
+    FederationWalletReceiveRequest, FederationWalletReceiveResponse,
+    FederationWalletSendFeeRequest, FederationWalletSendFeeResponse, FederationWalletSendRequest,
+    FederationWalletSendResponse, InfoResponse, LdkBalancesResponse, LdkChannelCloseRequest,
+    LdkChannelListResponse, LdkChannelOpenRequest, LdkChannelSpliceInRequest,
+    LdkChannelSpliceOutRequest, LdkError, LdkLnProbeRequest, LdkLnReceiveRequest,
+    LdkLnReceiveResponse, LdkLnSendRequest, LdkLnSendResponse, LdkOnchainReceiveResponse,
+    LdkOnchainSendRequest, LdkOnchainSendResponse, LdkPeerConnectRequest, LdkPeerDisconnectRequest,
+    LdkPeerListResponse, LdkReceiveError, LdkSendError, MintReceiveError, MintSendError,
+    MnemonicResponse, NotJoinedError, QueryError, QueryRequest, QueryResponse,
+    ROUTE_FEDERATION_BALANCE, ROUTE_FEDERATION_CONFIG, ROUTE_FEDERATION_JOIN,
+    ROUTE_FEDERATION_LIST, ROUTE_FEDERATION_MODULE_MINT_COUNT,
     ROUTE_FEDERATION_MODULE_MINT_RECEIVE, ROUTE_FEDERATION_MODULE_MINT_SEND,
     ROUTE_FEDERATION_MODULE_WALLET_RECEIVE, ROUTE_FEDERATION_MODULE_WALLET_SEND,
     ROUTE_FEDERATION_MODULE_WALLET_SEND_FEE, ROUTE_FEDERATION_REMOVE, ROUTE_INFO,
@@ -188,7 +189,7 @@ enum FederationCommands {
     Join(FederationJoinRequest),
     /// Remove a federation and delete all of its data; destructive, so check
     /// for in-flight payments via `query` first
-    #[command(after_long_help = schema_fallible::<(), NotJoinedError>())]
+    #[command(after_long_help = schema_fallible::<(), FederationRemoveError>())]
     Remove(FederationRemoveRequest),
     /// List joined federations
     #[command(after_long_help = schema::<FederationListResponse>())]

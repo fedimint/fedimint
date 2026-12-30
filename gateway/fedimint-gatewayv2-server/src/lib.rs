@@ -48,7 +48,7 @@ use fedimint_core::task::timeout;
 use fedimint_core::time::{duration_since_epoch, now};
 use fedimint_core::util::FmtCompact;
 use fedimint_core::{Amount, crit, runtime};
-use fedimint_gatewayv2_cli_core::{FederationJoinError, NotJoinedError};
+use fedimint_gatewayv2_cli_core::{FederationJoinError, FederationRemoveError};
 use fedimint_gwv2_client::api::GatewayFederationApi as _;
 use fedimint_gwv2_client::events::{
     IncomingPaymentFailed, IncomingPaymentSucceeded, OutgoingPaymentFailed, OutgoingPaymentStarted,
@@ -378,16 +378,18 @@ impl AppState {
     pub async fn remove_federation(
         &self,
         federation_id: FederationId,
-    ) -> Result<(), NotJoinedError> {
+    ) -> Result<(), FederationRemoveError> {
         let client = self
             .clients
             .write()
             .await
             .remove(&federation_id)
-            .ok_or(NotJoinedError::NotJoined)?;
+            .ok_or(FederationRemoveError::NotJoined)?;
 
         // Wait for every task to observe cancellation before the wipe, so no
-        // state machine or trailer is mid-write while its rows disappear.
+        // state machine or trailer is mid-write while its rows disappear. A
+        // client that does not stop keeps its state: nothing is deleted, and
+        // the next start loads the federation again.
         client.executor().stop_executor();
 
         if let Err(err) = client
@@ -402,6 +404,8 @@ impl AppState {
                 err = %err.fmt_compact(),
                 "Failed to wait for the federation client to shut down"
             );
+
+            return Err(FederationRemoveError::ShutdownTimedOut);
         }
 
         let mut dbtx = self.gateway_db.begin_transaction().await;
@@ -426,8 +430,14 @@ impl AppState {
 
             let LightningInvoice::Bolt11(invoice) = row.invoice;
 
-            dbtx.remove_entry(&PaymentHashKey(*invoice.payment_hash()))
-                .await;
+            let payment_hash_key = PaymentHashKey(*invoice.payment_hash());
+
+            // The hash index names the one contract that pays the invoice,
+            // which may be another federation's; that one still needs the
+            // entry to settle on the payment's outcome.
+            if dbtx.get_value(&payment_hash_key).await == Some(key.0) {
+                dbtx.remove_entry(&payment_hash_key).await;
+            }
         }
 
         let incoming = dbtx

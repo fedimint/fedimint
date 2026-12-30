@@ -772,6 +772,17 @@ pub enum FederationJoinError {
     JoinFailed(String),
 }
 
+/// Why `federation remove` did not remove.
+#[derive(Error, Debug, Clone, Eq, PartialEq, ErrorCode)]
+pub enum FederationRemoveError {
+    #[error("The federation is not joined")]
+    NotJoined,
+    #[error(
+        "The federation's client did not shut down; nothing was deleted, restart the gateway before retrying"
+    )]
+    ShutdownTimedOut,
+}
+
 /// Why a per-federation command did nothing: the federation is not joined,
 /// or its client failed to load.
 #[derive(Error, Debug, Clone, Eq, PartialEq, ErrorCode)]
