@@ -5,9 +5,10 @@
 //! by the `gatewaydv2-cli` admin CLI over a Unix socket (see [`crate::cli`]).
 
 use std::collections::HashMap;
+use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use axum::body::Body;
 use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Response};
@@ -58,21 +59,32 @@ impl IntoResponse for LnurlError {
     }
 }
 
-/// Runs the public API webserver until the task is aborted (on process
-/// shutdown). Spawned as a fire-and-forget task from `main`, picomint-style.
+/// Binds the public API listener and returns the future that serves it until
+/// the task is aborted (on process shutdown).
+///
+/// The bind happens here, synchronously, rather than inside the returned
+/// future, as for the admin socket: a failure on the daemon's main path ends
+/// the process instead of leaving it running without its public API.
 ///
 /// Routes are mounted unversioned only. The lnv2 client joins its absolute
 /// route paths (`/routing_info`, ...) onto the gateway URL, which replaces any
 /// base path, and the LUD-21 verify URL is joined relative to the bare
 /// gateway URL — so v1 gatewayd's legacy `/v1` nest was unreachable here.
-pub async fn run_public(state: AppState) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(&state.api_addr).await?;
+pub fn run_public(state: AppState) -> anyhow::Result<impl Future<Output = ()> + use<>> {
+    let listener = StdTcpListener::bind(state.api_addr)
+        .with_context(|| format!("Failed to bind the public API at {}", state.api_addr))?;
+
+    listener.set_nonblocking(true)?;
 
     let router = routes(Arc::new(state));
 
-    axum::serve(listener, router.into_make_service()).await?;
+    Ok(async move {
+        let listener = TcpListener::from_std(listener).expect("called within a tokio runtime");
 
-    Ok(())
+        axum::serve(listener, router.into_make_service())
+            .await
+            .expect("Public API server failed");
+    })
 }
 
 /// Gateway webserver routes. All routes are un-authenticated and used by

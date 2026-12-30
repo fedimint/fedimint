@@ -181,23 +181,33 @@ fn main() -> anyhow::Result<()> {
     //    served.
     runtime.block_on(state.load_clients())?;
 
-    // 6. Fire-and-forget every long-running task. All work is persisted
-    //    incrementally and idempotent on retry, so the runtime drop on process exit
-    //    aborts cleanly. The admin socket is bound here, on the main path, so a
-    //    bind failure ends the daemon instead of leaving it running with no admin
-    //    surface.
+    // 6. Spawn every long-running task. All work is persisted incrementally and
+    //    idempotent on retry, so the runtime drop on process exit aborts cleanly.
+    //    Both listeners are bound here, on the main path, so a bind failure ends
+    //    the daemon instead of leaving it running without that surface.
     let admin = cli::run(state.clone())?;
+    let public = run_public(state.clone())?;
     let node = state.node.clone();
 
-    runtime.spawn(state.clone().process_ldk_events());
-    runtime.spawn(admin);
-    runtime.spawn(run_public(state));
+    let ldk_events = runtime.spawn(state.process_ldk_events());
+    let admin = runtime.spawn(admin);
+    let public = runtime.spawn(public);
 
-    // 7. Block main on SIGTERM so the runtime stays alive. On signal, stop the node
-    //    while its background tasks still run: dropping it later, during runtime
-    //    teardown, would find them gone and trip ldk-node's shutdown assertion. The
-    //    runtime drop then aborts the remaining tasks.
-    runtime.block_on(shutdown_signal());
+    // 7. Block main until SIGTERM or until one of the tasks ends, which none of
+    //    them does on its own: a gateway that lost its LDK event loop no longer
+    //    settles payments, so it exits for its supervisor to restart it instead of
+    //    serving on. Either way, stop the node while its background tasks still
+    //    run: dropping it later, during runtime teardown, would find them gone and
+    //    trip ldk-node's shutdown assertion. The runtime drop then aborts the
+    //    remaining tasks.
+    let outcome = runtime.block_on(async {
+        tokio::select! {
+            () = shutdown_signal() => Ok(()),
+            _ = ldk_events => Err(anyhow!("The LDK event loop ended")),
+            _ = admin => Err(anyhow!("The admin socket server ended")),
+            _ = public => Err(anyhow!("The public API server ended")),
+        }
+    });
 
     info!(target: LOG_GATEWAY, "Gatewaydv2 exiting...");
 
@@ -205,7 +215,7 @@ fn main() -> anyhow::Result<()> {
         warn!(target: LOG_GATEWAY, err = %err.fmt_compact(), "Failed to stop the LDK node");
     }
 
-    Ok(())
+    outcome
 }
 
 async fn shutdown_signal() {
