@@ -1,18 +1,19 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::ensure;
 use bitcoin::hashes::sha256;
 use clap::{Parser, Subcommand};
 use devimint::devfed::DevJitFed;
-use devimint::federation::Client;
-use devimint::util::almost_equal;
+use devimint::envs::FM_CLIENT_DIR_ENV;
+use devimint::federation::{Client, Federation};
+use devimint::util::{ProcessManager, almost_equal};
 use devimint::version_constants::{VERSION_0_10_0_ALPHA, VERSION_0_11_0_ALPHA};
-use devimint::{Gatewayd, cmd, util};
+use devimint::{Gatewayd, cmd, gatewaydv2, util};
 use fedimint_core::core::OperationId;
 use fedimint_core::encoding::Encodable;
 use fedimint_core::task::{self};
-use fedimint_core::util::{backoff_util, retry};
+use fedimint_core::util::{backoff_util, retry, write_overwrite_async};
 use fedimint_lnurl::{LnurlResponse, VerifyResponse, parse_lnurl};
 use fedimint_lnv2_client::FinalSendOperationState;
 use lightning_invoice::Bolt11Invoice;
@@ -66,14 +67,31 @@ enum Commands {
     SendOfRegisteredHash,
     /// Two clients pay one invoice through the gateway
     TwoClientsPayOneInvoice,
+    /// Restart the gateway while a send is in flight
+    RestartWithSendInFlight,
+    /// Remove a federation while another federation's send of the same
+    /// invoice is in flight
+    RemoveFederationWithSendInFlight,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
+    // The federation-removal test needs a second federation; every other
+    // test uses a single one.
+    let num_feds = if matches!(
+        cli.command,
+        Some(Commands::RemoveFederationWithSendInFlight)
+    ) {
+        2
+    } else {
+        1
+    };
+
     devimint::run_devfed_test()
-        .call(|dev_fed, _process_mgr| async move {
+        .num_feds(num_feds)
+        .call(|dev_fed, process_mgr| async move {
             if !devimint::util::supports_lnv2() {
                 info!("lnv2 is disabled, skipping");
                 return Ok(());
@@ -106,6 +124,12 @@ async fn main() -> anyhow::Result<()> {
                     pegin_gateways(&dev_fed).await?;
                     test_two_clients_pay_one_invoice(&dev_fed).await?;
                 }
+                Some(Commands::RestartWithSendInFlight) => {
+                    test_restart_with_send_in_flight(&dev_fed, &process_mgr).await?;
+                }
+                Some(Commands::RemoveFederationWithSendInFlight) => {
+                    test_remove_federation_with_send_in_flight(&dev_fed, &process_mgr).await?;
+                }
                 None => {
                     // Run all tests if no subcommand is specified
                     test_gateway_registration(&dev_fed).await?;
@@ -114,6 +138,11 @@ async fn main() -> anyhow::Result<()> {
                     test_send_of_registered_hash(&dev_fed).await?;
                     test_two_clients_pay_one_invoice(&dev_fed).await?;
                     test_lnurl_pay(&dev_fed).await?;
+
+                    // The restart and federation-removal scenarios run only
+                    // as their own subcommands: the first replaces the gateway
+                    // process the scenarios above share, and the second needs
+                    // a second federation.
 
                     // `test_lnurl_recovery` is left out, here and from the
                     // CI job list, because it turns on the client holding the
@@ -575,6 +604,152 @@ async fn test_two_clients_pay_one_invoice(dev_fed: &DevJitFed) -> anyhow::Result
             )
         ),
         "exactly one of the two sends must succeed and the other be refunded: a {state_a:?}, b {state_b:?}"
+    );
+
+    Ok(())
+}
+
+/// A send that is in flight when the gateway stops is settled by the gateway
+/// that starts again, from what it persisted: the client funds a contract for
+/// an LND hold invoice, the gateway is stopped once the payment is locked in
+/// at LND, and the invoice is settled while the gateway is down. The restarted
+/// gateway learns the outcome from its LDK node alone and claims the contract,
+/// so the client's send succeeds.
+async fn test_restart_with_send_in_flight(
+    dev_fed: &DevJitFed,
+    process_mgr: &ProcessManager,
+) -> anyhow::Result<()> {
+    info!("Testing a gateway restart while a send is in flight...");
+
+    let federation = dev_fed.fed().await?;
+
+    let client = federation
+        .new_joined_client("lnv2-restart-send-client")
+        .await?;
+
+    federation.pegin_client(10_000, &client).await?;
+
+    let gw_v2 = dev_fed.gw_v2().await?;
+    let lnd = dev_fed.lnd().await?;
+
+    let (preimage, invoice, payment_hash) = lnd.create_hold_invoice(1_000_000).await?;
+
+    let send_op = common::start_send(&client, &gw_v2.addr, &invoice).await?;
+
+    // The client only runs while one of its commands does, so this is also
+    // what hands the contract to the gateway and, once the gateway is back,
+    // asks it again for the outcome.
+    let send_task = task::spawn("await_send", {
+        let client = client.clone();
+
+        async move { common::await_send(&client, send_op).await }
+    });
+
+    lnd.await_hold_invoice_accepted(payment_hash).await?;
+
+    let gw_v2_restarted = gw_v2.restart(process_mgr).await?;
+
+    lnd.settle_hold_invoice(preimage, payment_hash).await?;
+
+    let state = send_task.await??;
+
+    ensure!(
+        matches!(state, FinalSendOperationState::Success(_)),
+        "the restarted gateway must claim the contract of the send it paid: {state:?}"
+    );
+
+    drop(gw_v2_restarted);
+
+    Ok(())
+}
+
+/// Removing a federation leaves the sends of the gateway's other federations
+/// intact. Clients of two federations fund a contract for the same LND hold
+/// invoice: the first is paid and stays in flight, the second is refunded as
+/// a duplicate. The second federation is then removed from the gateway, which
+/// must keep the first federation's claim on the payment, so its send succeeds
+/// once the invoice is settled.
+async fn test_remove_federation_with_send_in_flight(
+    dev_fed: &DevJitFed,
+    process_mgr: &ProcessManager,
+) -> anyhow::Result<()> {
+    info!("Testing the removal of a federation while another federation's send is in flight...");
+
+    let gw_v2 = dev_fed.gw_v2().await?;
+    let lnd = dev_fed.lnd().await?;
+
+    let first_federation = dev_fed.fed().await?;
+
+    // `Federation::invite_code` reads a single shared invite-code file, which
+    // spawning the second federation overwrites, so the first invite is
+    // captured before and restored after.
+    let first_invite = first_federation.invite_code()?;
+
+    let second_federation = Federation::new(
+        process_mgr,
+        dev_fed.bitcoind().await?.clone(),
+        false,
+        false,
+        false,
+        1,
+        "gatewayv2-remove-federation".to_string(),
+    )
+    .await?;
+
+    let second_invite = second_federation.invite_code()?;
+
+    let client_dir: PathBuf = std::env::var(FM_CLIENT_DIR_ENV)?.parse()?;
+
+    write_overwrite_async(client_dir.join("invite-code"), &first_invite).await?;
+
+    gw_v2.client().connect_fed(second_invite.clone()).await?;
+
+    let client_a = Client::create("gatewayv2-remove-federation-a").await?;
+
+    client_a.join_federation(first_invite).await?;
+
+    let client_b = Client::create("gatewayv2-remove-federation-b").await?;
+
+    client_b.join_federation(second_invite).await?;
+
+    first_federation.pegin_client(10_000, &client_a).await?;
+
+    second_federation.pegin_client(10_000, &client_b).await?;
+
+    let (preimage, invoice, payment_hash) = lnd.create_hold_invoice(1_000_000).await?;
+
+    let send_op_a = common::start_send(&client_a, &gw_v2.addr, &invoice).await?;
+
+    // The client only runs while one of its commands does, so this is also
+    // what hands the contract to the gateway.
+    let send_task_a = task::spawn("await_send_a", {
+        let client_a = client_a.clone();
+
+        async move { common::await_send(&client_a, send_op_a).await }
+    });
+
+    lnd.await_hold_invoice_accepted(payment_hash).await?;
+
+    let state_b = common::send(&client_b, &gw_v2.addr, &invoice).await?;
+
+    ensure!(
+        matches!(state_b, FinalSendOperationState::Refunded),
+        "a second federation's send of an invoice in flight must be refunded: {state_b:?}"
+    );
+
+    gatewaydv2::federation_remove(
+        &gw_v2.data_dir,
+        &second_federation.calculate_federation_id(),
+    )
+    .await?;
+
+    lnd.settle_hold_invoice(preimage, payment_hash).await?;
+
+    let state_a = send_task_a.await??;
+
+    ensure!(
+        matches!(state_a, FinalSendOperationState::Success(_)),
+        "the first federation's send must settle after the second is removed: {state_a:?}"
     );
 
     Ok(())

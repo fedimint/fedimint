@@ -253,6 +253,22 @@ function gatewayv2_two_clients_pay_one_invoice() {
 }
 export -f gatewayv2_two_clients_pay_one_invoice
 
+function gatewayv2_restart_with_send_in_flight() {
+  # gatewaydv2 needs the v2 module set, which older versions do not support, so we skip for backwards-compatibility tests
+  if [ -z "${FM_BACKWARDS_COMPATIBILITY_TEST:-}" ]; then
+    fm-run-test "${FUNCNAME[0]}" env FM_OFFLINE_NODES=0 ./scripts/tests/gatewayv2-test.sh restart-with-send-in-flight
+  fi
+}
+export -f gatewayv2_restart_with_send_in_flight
+
+function gatewayv2_remove_federation_with_send_in_flight() {
+  # gatewaydv2 needs the v2 module set, which older versions do not support, so we skip for backwards-compatibility tests
+  if [ -z "${FM_BACKWARDS_COMPATIBILITY_TEST:-}" ]; then
+    fm-run-test "${FUNCNAME[0]}" env FM_OFFLINE_NODES=0 ./scripts/tests/gatewayv2-test.sh remove-federation-with-send-in-flight
+  fi
+}
+export -f gatewayv2_remove_federation_with_send_in_flight
+
 # Deliberately absent from the test list below: this scenario turns on the client
 # holding the ecash afterwards, which the devimint harness does not observe when
 # mintv2 is the mint module, which gatewayv2-test.sh has to force because
@@ -587,6 +603,8 @@ tests_to_run_in_parallel+=(
   "gatewayv2_invoice_paid_twice"
   "gatewayv2_send_of_registered_hash"
   "gatewayv2_two_clients_pay_one_invoice"
+  "gatewayv2_restart_with_send_in_flight"
+  "gatewayv2_remove_federation_with_send_in_flight"
   "lnv1_lnv2_swap"
   "walletv2_module"
   "mintv2_module_test"
