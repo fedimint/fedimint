@@ -9,7 +9,8 @@ pub async fn render(wallet: &fedimint_wallet_server::Wallet) -> Markup {
     let total_spendable = wallet_summary.total_spendable_balance().to_sat();
     let total_unsigned_change = wallet_summary.total_unsigned_change_balance().to_sat();
     let total_unconfirmed_change = wallet_summary.total_unconfirmed_change_balance().to_sat();
-    let total_available = total_spendable + total_unconfirmed_change + total_unsigned_change;
+    let total_available = wallet_summary.total_owned_balance().to_sat();
+    let total_immature = wallet_summary.total_immature_coinbase_balance().to_sat();
     let total_unsigned_outgoing = wallet_summary.total_unsigned_peg_out_balance().to_sat();
     let total_unconfirmed_outgoing = wallet_summary.total_unconfirmed_peg_out_balance().to_sat();
 
@@ -33,6 +34,10 @@ pub async fn render(wallet: &fedimint_wallet_server::Wallet) -> Markup {
                     tr {
                         th { "Spendable Amount" }
                         td { (total_spendable) " sats" }
+                    }
+                    tr {
+                        th { "Immature Mining Rewards" }
+                        td { (total_immature) " sats" }
                     }
                     tr {
                         th { "Unsigned Change Amount" }
@@ -68,7 +73,7 @@ pub async fn render(wallet: &fedimint_wallet_server::Wallet) -> Markup {
                         div class="alert alert-info" {
                             dl class="row mb-0" {
                                 dt class="col-sm-3" { "Spendable Amount" }
-                                dd class="col-sm-9" { "UTXOs that are confirmed and are available to be spend by your users." }
+                                dd class="col-sm-9" { "Confirmed outputs available to fund a withdrawal now." }
 
                                 dt class="col-sm-3" { "Change Amounts" }
                                 dd class="col-sm-9" {
@@ -78,7 +83,7 @@ pub async fn render(wallet: &fedimint_wallet_server::Wallet) -> Markup {
 
                                 dt class="col-sm-3" { "Total Amount in Custody" }
                                 dd class="col-sm-9" {
-                                    "Sum of Spendable Amount and both unsigned and unconfirmed change amounts. This represents all funds that will eventually be available to you once all transactions are confirmed."
+                                    "Spendable funds, mining rewards waiting for maturity, and unsigned or unconfirmed change."
                                 }
 
                                 dt class="col-sm-3" { "Outgoing Amounts" }

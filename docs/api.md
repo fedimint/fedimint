@@ -268,7 +268,13 @@ Use [GitHub search to find more details about every API](https://github.com/sear
 - **Endpoint**: `wallet_summary`
 - **Arguments**: None
 - **Returns**: [`WalletSummary`](https://docs.fedimint.org/?search=WalletSummary) - Summary of the wallet state
-- **Purpose**: Returns a summary of the wallet's current state including UTXOs and transactions.
+- **Purpose**: Existing clients use this response to compute total custody. The endpoint still includes all owned, unreserved outputs in `spendable_utxos`, including immature coinbase outputs.
+
+### Wallet Summary With Maturity Endpoint
+- **Endpoint**: `wallet_summary_with_maturity`
+- **Arguments**: None
+- **Returns**: `WalletSummary` with separate `spendable_utxos` and `immature_coinbase_utxos` lists. The response omits `immature_coinbase_utxos` when empty; clients default a missing list to empty.
+- **Purpose**: Use this endpoint (API version 0.3) once wallet consensus version 2.4 activates. `spendable_utxos` lists the outputs that can fund a peg-out now. Both lists and pending change count toward custody.
 
 ### Module Consensus Version Endpoint
 - **Endpoint**: `module_consensus_version`

@@ -14,7 +14,7 @@ use fedimint_wallet_common::endpoint_constants::{
     ACTIVATE_CONSENSUS_VERSION_VOTING_ENDPOINT, BITCOIN_KIND_ENDPOINT, BITCOIN_RPC_CONFIG_ENDPOINT,
     BLOCK_COUNT_ENDPOINT, BLOCK_COUNT_LOCAL_ENDPOINT, MODULE_CONSENSUS_VERSION_ENDPOINT,
     PEG_OUT_FEES_ENDPOINT, RECOVERY_COUNT_ENDPOINT, RECOVERY_SLICE_ENDPOINT,
-    UTXO_CONFIRMED_ENDPOINT, WALLET_SUMMARY_ENDPOINT,
+    UTXO_CONFIRMED_ENDPOINT, WALLET_SUMMARY_ENDPOINT, WALLET_SUMMARY_WITH_MATURITY_ENDPOINT,
 };
 use fedimint_wallet_common::{PegOutFees, RecoveryItem, WalletSummary};
 
@@ -200,11 +200,18 @@ where
     }
 
     async fn fetch_wallet_summary(&self) -> FederationResult<WalletSummary> {
-        self.request_current_consensus(
-            WALLET_SUMMARY_ENDPOINT.to_string(),
-            ApiRequestErased::default(),
-        )
-        .await
+        // Only the activated rule can make an owned coinbase ineligible. All
+        // guardians support the detailed endpoint by then, even for a client
+        // that stayed connected throughout the rolling upgrade.
+        let endpoint = if self.module_consensus_version().await?
+            >= fedimint_wallet_common::COINBASE_MATURITY_MODULE_CONSENSUS_VERSION
+        {
+            WALLET_SUMMARY_WITH_MATURITY_ENDPOINT
+        } else {
+            WALLET_SUMMARY_ENDPOINT
+        };
+        self.request_current_consensus(endpoint.to_string(), ApiRequestErased::default())
+            .await
     }
 
     async fn activate_consensus_version_voting(&self, auth: ApiAuth) -> FederationResult<()> {
