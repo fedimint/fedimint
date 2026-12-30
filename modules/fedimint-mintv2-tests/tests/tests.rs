@@ -5,7 +5,8 @@ use std::time::Duration;
 use anyhow::ensure;
 use assert_matches::assert_matches;
 use async_stream::stream;
-use fedimint_client::error::OperationLookupError;
+use fedimint_client::error::{OperationLookupError, TransactionSubmitError};
+use fedimint_client::module::module::OutPointRange;
 use fedimint_client::secret::{PlainRootSecretStrategy, RootSecretStrategy};
 use fedimint_client::transaction::TransactionBuilder;
 use fedimint_client::{ClientHandleArc, ModuleRecoveryCompleted, RootSecret};
@@ -709,6 +710,94 @@ async fn receiving_the_same_ecash_twice_is_rejected() -> anyhow::Result<()> {
             .receive(Account::Primary, ecash, Value::Null)
             .await,
         Err(ReceiveECashError::AlreadyReceived)
+    );
+
+    Ok(())
+}
+
+/// The change ranges of all reissues a send made to get exact notes.
+async fn reissue_change_ranges(client: &ClientHandleArc) -> Vec<OutPointRange> {
+    client
+        .operation_log()
+        .paginate_operations_rev(1_000, None)
+        .await
+        .into_iter()
+        .filter(|(_, entry)| entry.operation_module_kind() == KIND.as_str())
+        .filter_map(|(_, entry)| match entry.meta::<MintOperationMeta>() {
+            MintOperationMeta::Reissue {
+                change_outpoint_range,
+                ..
+            } => Some(change_outpoint_range),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Spends all notes but those of the largest denomination, so that sending an
+/// amount they can't make up needs a reissue.
+async fn keep_only_largest_notes(client: &ClientHandleArc) -> anyhow::Result<()> {
+    let mint = client.get_first_module::<MintClientModule>()?;
+    let mut notes = mint.get_count_by_denomination(Account::Primary).await;
+    notes.pop_last().expect("the wallet holds notes");
+
+    for (denomination, count) in notes {
+        for _ in 0..count {
+            mint.send(Account::Primary, denomination.amount(), Value::Null, false)
+                .await?;
+        }
+    }
+
+    ensure!(mint.get_count_by_denomination(Account::Primary).await.len() == 1);
+    ensure!(reissue_change_ranges(client).await.is_empty());
+
+    Ok(())
+}
+
+/// A send of nearly the whole balance leaves no change, so there is no change
+/// output to wait for: the send has to wait for the exact notes themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn send_without_change_waits_for_the_exact_notes() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_not_degraded().await;
+    let client = fed.new_client().await;
+
+    issue_ecash(&client, Amount::from_sats(1_000)).await?;
+
+    let mint = client.get_first_module::<MintClientModule>()?;
+
+    keep_only_largest_notes(&client).await?;
+    let balance = client.get_balance_for_btc(Account::Primary).await?;
+
+    // The largest amount that needs a reissue and that the balance still covers.
+    let mut amount = balance;
+    let quote = loop {
+        amount = amount
+            .checked_sub(Amount::from_msats(512))
+            .expect("the balance covers some amount");
+        match mint.send_fee_quote(Account::Primary, amount).await {
+            Ok(quote) if quote.total() != Amounts::ZERO => break quote,
+            Ok(_) | Err(TransactionSubmitError::InsufficientFunds(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+
+    let sent = mint
+        .send(Account::Primary, amount, Value::Null, false)
+        .await;
+
+    let reissues = reissue_change_ranges(&client).await;
+    assert_eq!(reissues.len(), 1);
+    assert_eq!(reissues[0].count(), 0, "this amount must leave no change");
+
+    let (_, ecash) = sent.expect("the balance covers the amount and the fee");
+    assert_eq!(ecash.amount(), amount);
+
+    client.wait_for_all_active_state_machines().await;
+    assert_eq!(
+        quote.total(),
+        Amounts::new_bitcoin(
+            balance - amount - client.get_balance_for_btc(Account::Primary).await?
+        )
     );
 
     Ok(())
