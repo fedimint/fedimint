@@ -189,7 +189,10 @@ enum FederationCommands {
     Join(FederationJoinRequest),
     /// Remove a federation and delete all of its data; destructive, so check
     /// for in-flight payments via `query` first
-    #[command(after_long_help = schema_fallible::<(), FederationRemoveError>())]
+    #[command(after_long_help = format!(
+        "In-flight payments are deleted with the federation and lost to the gateway. Both of these have to return no rows first:\n\n  query \"SELECT * FROM outgoing_payments WHERE federation = '<federation-id>' AND status = 'pending'\"\n  query \"SELECT * FROM incoming_payments WHERE federation = '<federation-id>' AND status = 'pending'\"\n\n{}",
+        schema_fallible::<(), FederationRemoveError>()
+    ))]
     Remove(FederationRemoveRequest),
     /// List joined federations
     #[command(after_long_help = schema::<FederationListResponse>())]

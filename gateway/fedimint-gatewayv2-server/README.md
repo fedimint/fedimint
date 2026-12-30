@@ -143,6 +143,33 @@ public API URL via:
 fedimint-cli --our-id <peer-id> --password <password> module lnv2 gateways add <url>
 ```
 
+## Remove a Federation
+
+Removing a federation is destructive: it deletes the federation's client
+state together with the gateway's contracts for it, in-flight ones included.
+A payment that is still pending when its federation is removed is lost to the
+gateway, so first check that the federation has none, with the federation id
+`federation list` prints:
+
+```bash
+gatewaydv2-cli query "SELECT * FROM outgoing_payments WHERE federation = '<federation-id>' AND status = 'pending'"
+gatewaydv2-cli query "SELECT * FROM incoming_payments WHERE federation = '<federation-id>' AND status = 'pending'"
+```
+
+Both queries have to return no rows. They read the analytics database, which
+the gateway rebuilds on every start from the federation clients' event logs,
+the same record the gateway itself settles payments from. A payment leaves
+`pending` once its outcome is decided; a send that stays `pending` resolves
+at the latest when its contract expires. Give a payment that only just left
+`pending` a moment to finish claiming before removing the federation:
+
+```bash
+gatewaydv2-cli federation remove <federation-id>
+```
+
+If the federation's client does not shut down in time, the command fails
+without deleting anything; restart the gateway before trying again.
+
 ## Manage Federation Liquidity
 
 Every per-federation command below takes the federation id (from
