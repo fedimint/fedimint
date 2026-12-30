@@ -48,6 +48,13 @@ pub async fn federation_join(data_dir: &Path, invite: &str) -> Result<Value> {
         .await
 }
 
+/// `gatewaydv2-cli federation remove <fed_id>`
+pub async fn federation_remove(data_dir: &Path, fed_id: &str) -> Result<Value> {
+    cmd!(gateway_cmd(data_dir), "federation", "remove", fed_id)
+        .out_json()
+        .await
+}
+
 /// `gatewaydv2-cli federation balance <fed_id>` -> ecash balance in msats.
 pub async fn federation_balance(data_dir: &Path, fed_id: &str) -> Result<u64> {
     let resp: FederationBalanceResponse =

@@ -645,6 +645,24 @@ impl Lnd {
         preimage: [u8; 32],
         payment_hash: sha256::Hash,
     ) -> anyhow::Result<()> {
+        self.await_hold_invoice_accepted(payment_hash).await?;
+
+        self.invoices_client_lock()
+            .await?
+            .settle_invoice(tonic_lnd::invoicesrpc::SettleInvoiceMsg {
+                preimage: preimage.to_vec(),
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    /// Waits until a payment of the hold invoice is locked in at this node,
+    /// where it stays in flight until the invoice is settled or cancelled.
+    pub async fn await_hold_invoice_accepted(
+        &self,
+        payment_hash: sha256::Hash,
+    ) -> anyhow::Result<()> {
         let mut hold_invoice_subscription = self
             .invoices_client_lock()
             .await?
@@ -678,13 +696,6 @@ impl Lnd {
                 }
             }
         }
-
-        self.invoices_client_lock()
-            .await?
-            .settle_invoice(tonic_lnd::invoicesrpc::SettleInvoiceMsg {
-                preimage: preimage.to_vec(),
-            })
-            .await?;
 
         Ok(())
     }

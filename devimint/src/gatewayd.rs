@@ -1269,6 +1269,15 @@ impl Gatewayd {
         }
     }
 
+    /// Stops the gateway and starts it again on the same data directory.
+    /// Returns the handle of the new process, which lives as long as that
+    /// handle does.
+    pub async fn restart(&self, process_mgr: &ProcessManager) -> Result<Self> {
+        self.process.terminate().await?;
+
+        Self::new_inner(process_mgr, self.ln.clone(), self.gateway_index, self.v2).await
+    }
+
     /// Restarts the gateway using the provided `bin_path`, which is useful for
     /// testing upgrades.
     pub async fn restart_with_bin(
