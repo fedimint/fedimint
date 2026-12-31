@@ -17,11 +17,11 @@ use clap::{Parser, Subcommand};
 use fedimint_core::error::ErrorCode;
 use fedimint_gatewayv2_cli_core::{
     ANALYTICS_SCHEMA_SQL, CLI_SOCKET_FILENAME, FederationBalanceRequest, FederationBalanceResponse,
-    FederationConfigRequest, FederationConfigResponse, FederationJoinError, FederationJoinRequest,
-    FederationListResponse, FederationMintCountRequest, FederationMintCountResponse,
-    FederationMintReceiveRequest, FederationMintReceiveResponse, FederationMintSendRequest,
-    FederationMintSendResponse, FederationRemoveError, FederationRemoveRequest,
-    FederationWalletReceiveRequest, FederationWalletReceiveResponse,
+    FederationConfigRequest, FederationConfigResponse, FederationDisableRequest,
+    FederationJoinError, FederationJoinRequest, FederationListResponse, FederationMintCountRequest,
+    FederationMintCountResponse, FederationMintReceiveRequest, FederationMintReceiveResponse,
+    FederationMintSendRequest, FederationMintSendResponse, FederationRemoveError,
+    FederationRemoveRequest, FederationWalletReceiveRequest, FederationWalletReceiveResponse,
     FederationWalletSendFeeRequest, FederationWalletSendFeeResponse, FederationWalletSendRequest,
     FederationWalletSendResponse, InfoResponse, LdkBalancesResponse, LdkChannelCloseRequest,
     LdkChannelListResponse, LdkChannelOpenRequest, LdkChannelSpliceInRequest,
@@ -29,15 +29,15 @@ use fedimint_gatewayv2_cli_core::{
     LdkOnchainSendRequest, LdkOnchainSendResponse, LdkPeerConnectRequest, LdkPeerDisconnectRequest,
     LdkPeerListResponse, MintReceiveError, MintSendError, MnemonicResponse, NotJoinedError,
     QueryError, QueryRequest, QueryResponse, ROUTE_FEDERATION_BALANCE, ROUTE_FEDERATION_CONFIG,
-    ROUTE_FEDERATION_JOIN, ROUTE_FEDERATION_LIST, ROUTE_FEDERATION_MODULE_MINT_COUNT,
-    ROUTE_FEDERATION_MODULE_MINT_RECEIVE, ROUTE_FEDERATION_MODULE_MINT_SEND,
-    ROUTE_FEDERATION_MODULE_WALLET_RECEIVE, ROUTE_FEDERATION_MODULE_WALLET_SEND,
-    ROUTE_FEDERATION_MODULE_WALLET_SEND_FEE, ROUTE_FEDERATION_REMOVE, ROUTE_INFO,
-    ROUTE_LDK_BALANCES, ROUTE_LDK_CHANNEL_CLOSE, ROUTE_LDK_CHANNEL_LIST, ROUTE_LDK_CHANNEL_OPEN,
-    ROUTE_LDK_CHANNEL_SPLICE_IN, ROUTE_LDK_CHANNEL_SPLICE_OUT, ROUTE_LDK_LN_PROBE,
-    ROUTE_LDK_ONCHAIN_RECEIVE, ROUTE_LDK_ONCHAIN_SEND, ROUTE_LDK_PEER_CONNECT,
-    ROUTE_LDK_PEER_DISCONNECT, ROUTE_LDK_PEER_LIST, ROUTE_MNEMONIC, ROUTE_QUERY, WalletSendError,
-    WalletSendFeeError,
+    ROUTE_FEDERATION_DISABLE, ROUTE_FEDERATION_JOIN, ROUTE_FEDERATION_LIST,
+    ROUTE_FEDERATION_MODULE_MINT_COUNT, ROUTE_FEDERATION_MODULE_MINT_RECEIVE,
+    ROUTE_FEDERATION_MODULE_MINT_SEND, ROUTE_FEDERATION_MODULE_WALLET_RECEIVE,
+    ROUTE_FEDERATION_MODULE_WALLET_SEND, ROUTE_FEDERATION_MODULE_WALLET_SEND_FEE,
+    ROUTE_FEDERATION_REMOVE, ROUTE_INFO, ROUTE_LDK_BALANCES, ROUTE_LDK_CHANNEL_CLOSE,
+    ROUTE_LDK_CHANNEL_LIST, ROUTE_LDK_CHANNEL_OPEN, ROUTE_LDK_CHANNEL_SPLICE_IN,
+    ROUTE_LDK_CHANNEL_SPLICE_OUT, ROUTE_LDK_LN_PROBE, ROUTE_LDK_ONCHAIN_RECEIVE,
+    ROUTE_LDK_ONCHAIN_SEND, ROUTE_LDK_PEER_CONNECT, ROUTE_LDK_PEER_DISCONNECT, ROUTE_LDK_PEER_LIST,
+    ROUTE_MNEMONIC, ROUTE_QUERY, WalletSendError, WalletSendFeeError,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
@@ -179,10 +179,14 @@ enum FederationCommands {
     /// Join a federation
     #[command(after_long_help = schema_fallible::<(), FederationJoinError>())]
     Join(FederationJoinRequest),
-    /// Remove a federation and delete all of its data; destructive, so check
-    /// for in-flight payments via `query` first
+    /// Stop a federation from taking new payments, until the gateway restarts
+    /// or the federation is removed; its payments in flight still settle
+    #[command(after_long_help = schema_fallible::<(), NotJoinedError>())]
+    Disable(FederationDisableRequest),
+    /// Remove a disabled federation and delete all of its data; destructive,
+    /// so check for in-flight payments via `query` first
     #[command(after_long_help = format!(
-        "In-flight payments are deleted with the federation and lost to the gateway. Both of these have to return no rows first:\n\n  query \"SELECT * FROM outgoing_payments WHERE federation = '<federation-id>' AND status = 'pending'\"\n  query \"SELECT * FROM incoming_payments WHERE federation = '<federation-id>' AND status = 'pending'\"\n\n{}",
+        "In-flight payments are deleted with the federation and lost to the gateway. Run `federation disable` first, so that no new payment can start; both of these then have to return no rows:\n\n  query \"SELECT * FROM outgoing_payments WHERE federation = '<federation-id>' AND status = 'pending'\"\n  query \"SELECT * FROM incoming_payments WHERE federation = '<federation-id>' AND status = 'pending'\"\n\n{}",
         schema_fallible::<(), FederationRemoveError>()
     ))]
     Remove(FederationRemoveRequest),
@@ -430,6 +434,7 @@ async fn main() {
 
         Commands::Federation(cmd) => match cmd {
             FederationCommands::Join(req) => request(d, ROUTE_FEDERATION_JOIN, req).await,
+            FederationCommands::Disable(req) => request(d, ROUTE_FEDERATION_DISABLE, req).await,
             FederationCommands::Remove(req) => request(d, ROUTE_FEDERATION_REMOVE, req).await,
             FederationCommands::List => request(d, ROUTE_FEDERATION_LIST, ()).await,
             FederationCommands::Config(req) => request(d, ROUTE_FEDERATION_CONFIG, req).await,

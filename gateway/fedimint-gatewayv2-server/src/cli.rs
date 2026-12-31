@@ -176,6 +176,7 @@ fn router() -> Router<AppState> {
         )
         .route(cli_core::ROUTE_LDK_PEER_LIST, post(ldk_peer_list))
         .route(cli_core::ROUTE_FEDERATION_JOIN, post(federation_join))
+        .route(cli_core::ROUTE_FEDERATION_DISABLE, post(federation_disable))
         .route(cli_core::ROUTE_FEDERATION_REMOVE, post(federation_remove))
         .route(cli_core::ROUTE_FEDERATION_LIST, post(federation_list))
         .route(cli_core::ROUTE_FEDERATION_CONFIG, post(federation_config))
@@ -615,6 +616,21 @@ async fn federation_join(
 ) -> Result<Json<()>, CliError> {
     state
         .connect_federation(req.invite)
+        .await
+        .map_err(CliError::rejected)?;
+
+    Ok(Json(()))
+}
+
+/// Stop a federation from taking new payments; see
+/// [`AppState::disable_federation`].
+#[instrument(target = LOG_GATEWAY, skip_all, err)]
+async fn federation_disable(
+    State(state): State<AppState>,
+    Json(req): Json<cli_core::FederationDisableRequest>,
+) -> Result<Json<()>, CliError> {
+    state
+        .disable_federation(req.federation_id)
         .await
         .map_err(CliError::rejected)?;
 

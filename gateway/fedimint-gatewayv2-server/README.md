@@ -150,8 +150,19 @@ fedimint-cli --our-id <peer-id> --password <password> module lnv2 gateways add <
 Removing a federation is destructive: it deletes the federation's client
 state together with the gateway's contracts for it, in-flight ones included.
 A payment that is still pending when its federation is removed is lost to the
-gateway, so first check that the federation has none, with the federation id
-`federation list` prints:
+gateway. So first stop the federation from taking new payments, with the
+federation id `federation list` prints:
+
+```bash
+gatewaydv2-cli federation disable <federation-id>
+```
+
+A disabled federation settles its payments in flight but starts no new one:
+the gateway stops advertising it, refuses its sends and invoice requests, and
+fails payments of invoices it issued earlier. It stays disabled until the
+gateway restarts. From here on its pending payments only become fewer, so
+wait a few seconds for the analytics database to catch up, then check that
+none are left:
 
 ```bash
 gatewaydv2-cli query "SELECT * FROM outgoing_payments WHERE federation = '<federation-id>' AND status = 'pending'"
@@ -169,7 +180,8 @@ at the latest when its contract expires. Give a payment that only just left
 gatewaydv2-cli federation remove <federation-id>
 ```
 
-If the federation's client does not shut down in time, the command fails
+The command refuses a federation that is not disabled. If the federation's
+client does not shut down in time, the command fails
 without deleting anything; restart the gateway before trying again.
 
 ## Manage Federation Liquidity

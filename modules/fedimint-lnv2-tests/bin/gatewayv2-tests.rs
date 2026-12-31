@@ -654,7 +654,8 @@ async fn test_restart_with_send_in_flight(
 /// invoice: the first is paid and stays in flight, the second is refunded as
 /// a duplicate. The second federation is then removed from the gateway, which
 /// must keep the first federation's claim on the payment, so its send succeeds
-/// once the invoice is settled.
+/// once the invoice is settled. The removal is refused until the federation is
+/// disabled, and a disabled federation starts neither a send nor a receive.
 async fn test_remove_federation_with_send_in_flight(
     dev_fed: &DevJitFed,
     process_mgr: &ProcessManager,
@@ -723,11 +724,34 @@ async fn test_remove_federation_with_send_in_flight(
         "a second federation's send of an invoice in flight must be refunded: {state_b:?}"
     );
 
-    gatewaydv2::federation_remove(
-        &gw_v2.data_dir,
-        &second_federation.calculate_federation_id(),
-    )
-    .await?;
+    let second_federation_id = second_federation.calculate_federation_id();
+
+    ensure!(
+        gatewaydv2::federation_remove(&gw_v2.data_dir, &second_federation_id)
+            .await
+            .is_err(),
+        "a federation that still takes payments must not be removable"
+    );
+
+    gatewaydv2::federation_disable(&gw_v2.data_dir, &second_federation_id).await?;
+
+    let (_, unpaid_invoice, _) = lnd.create_hold_invoice(500_000).await?;
+
+    ensure!(
+        common::send(&client_b, &gw_v2.addr, &unpaid_invoice)
+            .await
+            .is_err(),
+        "a disabled federation must not start a new send"
+    );
+
+    ensure!(
+        common::receive(&client_b, &gw_v2.addr, 500_000)
+            .await
+            .is_err(),
+        "a disabled federation must not issue a new invoice"
+    );
+
+    gatewaydv2::federation_remove(&gw_v2.data_dir, &second_federation_id).await?;
 
     lnd.settle_hold_invoice(preimage, payment_hash).await?;
 

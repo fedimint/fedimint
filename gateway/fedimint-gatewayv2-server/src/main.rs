@@ -16,7 +16,7 @@
 
 mod connect;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr as _;
@@ -150,6 +150,7 @@ fn main() -> anyhow::Result<()> {
 
     let state = AppState {
         clients: Arc::new(RwLock::new(BTreeMap::new())),
+        disabled: Arc::new(RwLock::new(BTreeSet::new())),
         node,
         client_factory,
         gateway_db,

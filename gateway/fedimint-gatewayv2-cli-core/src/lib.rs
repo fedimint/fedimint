@@ -57,6 +57,7 @@ pub const ROUTE_LDK_PEER_LIST: &str = "/ldk/peer/list";
 
 // Federation management
 pub const ROUTE_FEDERATION_JOIN: &str = "/federation/join";
+pub const ROUTE_FEDERATION_DISABLE: &str = "/federation/disable";
 pub const ROUTE_FEDERATION_REMOVE: &str = "/federation/remove";
 pub const ROUTE_FEDERATION_LIST: &str = "/federation/list";
 pub const ROUTE_FEDERATION_CONFIG: &str = "/federation/config";
@@ -500,6 +501,14 @@ pub struct FederationJoinRequest {
     pub invite: InviteCode,
 }
 
+// --- /federation/disable ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct FederationDisableRequest {
+    /// The federation id, as printed by `federation list`
+    pub federation_id: FederationId,
+}
+
 // --- /federation/remove ---
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
@@ -718,6 +727,8 @@ pub enum FederationJoinError {
 pub enum FederationRemoveError {
     #[error("The federation is not joined")]
     NotJoined,
+    #[error("The federation still takes payments; run `federation disable` first")]
+    NotDisabled,
     #[error(
         "The federation's client did not shut down; nothing was deleted, restart the gateway before retrying"
     )]

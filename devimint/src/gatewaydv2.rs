@@ -47,6 +47,13 @@ pub async fn federation_join(data_dir: &Path, invite: &str) -> Result<Value> {
         .await
 }
 
+/// `gatewaydv2-cli federation disable <fed_id>`
+pub async fn federation_disable(data_dir: &Path, fed_id: &str) -> Result<Value> {
+    cmd!(gateway_cmd(data_dir), "federation", "disable", fed_id)
+        .out_json()
+        .await
+}
+
 /// `gatewaydv2-cli federation remove <fed_id>`
 pub async fn federation_remove(data_dir: &Path, fed_id: &str) -> Result<Value> {
     cmd!(gateway_cmd(data_dir), "federation", "remove", fed_id)

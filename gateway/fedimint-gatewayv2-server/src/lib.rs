@@ -22,7 +22,7 @@ pub mod public;
 pub mod rate_limit;
 pub mod trailer;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -48,7 +48,7 @@ use fedimint_core::task::timeout;
 use fedimint_core::time::{duration_since_epoch, now};
 use fedimint_core::util::FmtCompact;
 use fedimint_core::{Amount, crit, runtime};
-use fedimint_gatewayv2_cli_core::{FederationJoinError, FederationRemoveError};
+use fedimint_gatewayv2_cli_core::{FederationJoinError, FederationRemoveError, NotJoinedError};
 use fedimint_gwv2_client::api::GatewayFederationApi as _;
 use fedimint_gwv2_client::events::{
     IncomingPaymentFailed, IncomingPaymentSucceeded, OutgoingPaymentFailed, OutgoingPaymentStarted,
@@ -166,6 +166,14 @@ pub struct AppState {
     /// out when it is removed, so a federation is joined exactly when its
     /// client is here.
     pub clients: Arc<RwLock<BTreeMap<FederationId, ClientHandleArc>>>,
+
+    /// The joined federations that take no new payment: their payments in
+    /// flight settle as usual, but no contract of theirs is registered or
+    /// funded anymore, so their pending payments only ever become fewer. Set
+    /// by [`AppState::disable_federation`], required by
+    /// [`AppState::remove_federation`], and held in memory only, so a restart
+    /// enables every federation again.
+    pub disabled: Arc<RwLock<BTreeSet<FederationId>>>,
 
     /// The gateway's LDK lightning node, built in `main` before any task is
     /// spawned.
@@ -289,6 +297,31 @@ impl AppState {
         );
     }
 
+    /// Stops a joined federation from taking new payments, until the gateway
+    /// restarts or the federation is removed.
+    pub async fn disable_federation(
+        &self,
+        federation_id: FederationId,
+    ) -> Result<(), NotJoinedError> {
+        // A send or receive checks the flag while it holds this lock, so none
+        // is admitted once this returns.
+        let _contract_guard = self.contract_lock.lock().await;
+
+        if !self.clients.read().await.contains_key(&federation_id) {
+            return Err(NotJoinedError::NotJoined);
+        }
+
+        self.disabled.write().await.insert(federation_id);
+
+        Ok(())
+    }
+
+    /// Whether the federation takes no new payments; see
+    /// [`AppState::disable_federation`].
+    async fn is_disabled(&self, federation_id: FederationId) -> bool {
+        self.disabled.read().await.contains(&federation_id)
+    }
+
     /// The client of a joined federation.
     pub async fn select_client(
         &self,
@@ -390,13 +423,22 @@ impl AppState {
     /// for it in one transaction, so a crash mid-remove loses nothing halfway
     /// and re-joining later starts from clean state.
     ///
-    /// Destructive: in-flight contracts are dropped with their rows, so the
-    /// operator checks for in-flight payments via the query route before
-    /// removing; failing to check might result in loss of funds.
+    /// Destructive: in-flight contracts are dropped with their rows. The
+    /// federation has to be disabled first, so that no payment can start
+    /// between the operator finding none in flight via the query route and
+    /// the removal; failing to check might result in loss of funds.
     pub async fn remove_federation(
         &self,
         federation_id: FederationId,
     ) -> Result<(), FederationRemoveError> {
+        if !self.clients.read().await.contains_key(&federation_id) {
+            return Err(FederationRemoveError::NotJoined);
+        }
+
+        if !self.is_disabled(federation_id).await {
+            return Err(FederationRemoveError::NotDisabled);
+        }
+
         let client = self
             .clients
             .write()
@@ -472,6 +514,9 @@ impl AppState {
 
         dbtx.commit_tx().await;
 
+        // Joining the federation again starts it enabled.
+        self.disabled.write().await.remove(&federation_id);
+
         info!(target: LOG_GATEWAY, %federation_id, "Removed federation");
 
         Ok(())
@@ -490,6 +535,11 @@ impl AppState {
         let Ok(client) = self.select_client(*federation_id).await else {
             return Ok(None);
         };
+
+        // A disabled federation takes no new payment, so it advertises none.
+        if self.is_disabled(*federation_id).await {
+            return Ok(None);
+        }
 
         let module_public_key = client
             .get_first_module::<GatewayClientModuleV2>()
@@ -642,6 +692,11 @@ impl AppState {
         // The row registration and the dispatch below must be observed as one
         // step by every other request and LDK event for the same payment hash.
         let contract_guard = self.contract_lock.lock().await;
+
+        ensure!(
+            !self.is_disabled(payload.federation_id).await,
+            "The federation is disabled"
+        );
 
         let mut dbtx = self.gateway_db.begin_transaction().await;
 
@@ -865,6 +920,13 @@ impl AppState {
             ));
         }
 
+        // The swap would fund a contract of the target federation.
+        if self.is_disabled(incoming_row.federation_id).await {
+            return Err(Cancelled::FinalizationError(
+                "The invoice's federation is disabled".to_string(),
+            ));
+        }
+
         let f2_client = self
             .select_client(incoming_row.federation_id)
             .await
@@ -1029,6 +1091,11 @@ impl AppState {
         let operation_id = OperationId::from_encodable(&payment_hash);
 
         let contract_guard = self.contract_lock.lock().await;
+
+        ensure!(
+            !self.is_disabled(payload.federation_id).await,
+            "The federation is disabled"
+        );
 
         let mut dbtx = self.gateway_db.begin_transaction().await;
 
@@ -1371,6 +1438,18 @@ impl AppState {
                 target: LOG_GATEWAY,
                 %payment_hash,
                 "Claimable payment amount does not match the issued invoice; failing HTLC"
+            );
+            self.fail_for_hash(payment_hash);
+            return Ok(());
+        }
+
+        // An invoice issued before its federation was disabled would still
+        // start a payment there.
+        if self.is_disabled(registered.federation_id).await {
+            warn!(
+                target: LOG_GATEWAY,
+                %payment_hash,
+                "Claimable payment's federation is disabled; failing HTLC"
             );
             self.fail_for_hash(payment_hash);
             return Ok(());
