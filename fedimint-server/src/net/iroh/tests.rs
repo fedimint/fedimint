@@ -372,39 +372,63 @@ async fn both_api_listeners_start_with_an_ipv6_api_bind() -> anyhow::Result<()> 
 /// random port when the port after the IPv4 one is taken.
 #[tokio::test]
 async fn dual_stack_api_endpoint_falls_back_when_the_next_port_is_taken() -> anyhow::Result<()> {
+    use std::io::ErrorKind;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
+    const MAX_ATTEMPTS: usize = 20;
 
     if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
         // The host has no IPv6, so there is no route to preserve.
         return Ok(());
     }
 
-    let ipv4_port = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
-        .local_addr()?
-        .port();
-    let occupied = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, ipv4_port + 1))?;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let ipv4_port = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
+            .local_addr()?
+            .port();
+        let Some(ipv6_port) = ipv4_port.checked_add(1) else {
+            continue;
+        };
+        let Ok(occupied) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, ipv6_port)) else {
+            continue;
+        };
 
-    let api = build_iroh_v1_endpoint(
-        iroh_next::SecretKey::from_bytes(&[48; 32]),
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, ipv4_port)),
-        IpFamilies::Both,
-        None,
-        Vec::new(),
-        b"test-api",
+        match build_iroh_v1_endpoint(
+            iroh_next::SecretKey::from_bytes(&[48; 32]),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, ipv4_port)),
+            IpFamilies::Both,
+            None,
+            Vec::new(),
+            b"test-api",
+        )
+        .await
+        {
+            Ok(api) => {
+                let ipv6 = api
+                    .bound_sockets()
+                    .into_iter()
+                    .find(SocketAddr::is_ipv6)
+                    .expect("the IPv6 socket falls back to a random port");
+                assert_ne!(ipv6.port(), ipv6_port);
+
+                drop(occupied);
+                api.close().await;
+                return Ok(());
+            }
+            Err(error)
+                if attempt < MAX_ATTEMPTS
+                    && error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == ErrorKind::AddrInUse)
+                    }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    anyhow::bail!(
+        "could not bind an Iroh API endpoint after {MAX_ATTEMPTS} attempts without a local port race"
     )
-    .await?;
-
-    let ipv6 = api
-        .bound_sockets()
-        .into_iter()
-        .find(SocketAddr::is_ipv6)
-        .expect("the IPv6 socket falls back to a random port");
-    assert_ne!(ipv6.port(), ipv4_port + 1);
-
-    drop(occupied);
-    api.close().await;
-
-    Ok(())
 }
 
 /// An IPv4 socket on the port after the IPv4 primary does not stop the IPv6
