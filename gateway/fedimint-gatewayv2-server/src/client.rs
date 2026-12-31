@@ -9,20 +9,17 @@ use fedimint_client::{Client, ClientBuilder, RootSecret};
 use fedimint_client_module::secret::RootSecretStrategy;
 use fedimint_connectors::ConnectorRegistry;
 use fedimint_core::config::{ClientConfig, FederationId};
-use fedimint_core::db::{
-    Database, IDatabaseTransactionOpsCore as _, IDatabaseTransactionOpsCoreTyped,
-};
+use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_gwv2_client::GatewayClientInitV2;
 use fedimint_logging::LOG_GATEWAY;
 use fedimint_mintv2_client::MintClientInit as MintV2ClientInit;
-use futures::StreamExt as _;
 use rand::rngs::OsRng;
 use tracing::debug;
 
 use crate::db::{RootEntropyKey, get_client_database};
-use crate::{DB_FILE, LDK_NODE_DB_FOLDER};
+use crate::{DB_FILE, LDK_NODE_DB_FOLDER, LEGACY_STORAGE_NAMES};
 
 /// Reads the gateway's mnemonic from the persisted BIP39 root entropy, if it
 /// has been established.
@@ -56,6 +53,17 @@ impl GatewayClientFactory {
     /// The gateway's identity keypair and all per-federation client secrets
     /// derive from this single root entropy.
     pub async fn prepare(data_dir: &Path) -> anyhow::Result<(Database, Self, Mnemonic)> {
+        // The v1 gateway stores its seed differently and this is no in-place
+        // upgrade of it, so its data directory is refused by the names of its
+        // storage, before anything in the directory is opened or written.
+        for name in LEGACY_STORAGE_NAMES {
+            ensure!(
+                !data_dir.join(name).exists(),
+                "The data directory {} holds another gateway's {name}; gatewaydv2 needs a dedicated data directory",
+                data_dir.display()
+            );
+        }
+
         let gateway_db = Database::new(
             fedimint_rocksdb::RocksDb::build(data_dir.join(DB_FILE))
                 .open()
@@ -64,31 +72,12 @@ impl GatewayClientFactory {
         );
 
         if load_mnemonic(&gateway_db).await.is_none() {
-            // The v1 gateway keeps its database under the same name but stores
-            // its seed differently, so a database without the root entropy
-            // that holds anything at all is not ours: refuse it before writing
-            // a fresh seed into it.
-            let is_empty = gateway_db
-                .begin_transaction_nc()
-                .await
-                .raw_find_by_prefix(&[])
-                .await?
-                .next()
-                .await
-                .is_none();
-
-            ensure!(
-                is_empty,
-                "The data directory {} holds another gateway's database; gatewaydv2 needs a dedicated data directory",
-                data_dir.display()
-            );
-
-            // An LDK node without the database that holds its seed is not ours
-            // either, or is what is left of a gateway whose database was lost:
-            // a fresh seed could not open its channels, so refuse it as well.
+            // An LDK node without the database that holds its seed is what is
+            // left of a gateway whose database was lost: a fresh seed could
+            // not open its channels, so refuse it before writing one.
             ensure!(
                 !data_dir.join(LDK_NODE_DB_FOLDER).exists(),
-                "The data directory {} holds an LDK node but no gatewaydv2 root entropy; gatewaydv2 needs a dedicated data directory",
+                "The data directory {} holds an LDK node but no gatewaydv2 root entropy",
                 data_dir.display()
             );
 

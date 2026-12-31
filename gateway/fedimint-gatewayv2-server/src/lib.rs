@@ -82,12 +82,16 @@ use crate::db::{
 use crate::rate_limit::TokenBucketRateLimiter;
 
 /// Name of the gateway's database that is used for metadata and configuration
-/// storage.
-pub const DB_FILE: &str = "gatewayd.db";
+/// storage. Distinct from the v1 gateway's, so that one is never opened.
+pub const DB_FILE: &str = "gatewaydv2.db";
 
-/// Name of the folder that the gateway uses to store its node database when
-/// running in LDK mode.
-pub const LDK_NODE_DB_FOLDER: &str = "ldk_node";
+/// Name of the folder that the gateway uses to store its node database.
+/// Distinct from the v1 gateway's LDK folder.
+pub const LDK_NODE_DB_FOLDER: &str = "gatewaydv2.ldk_node";
+
+/// The names the v1 gateway stores its database and its LDK node under. A
+/// data directory that holds either belongs to a v1 gateway.
+pub const LEGACY_STORAGE_NAMES: [&str; 2] = ["gatewayd.db", "ldk_node"];
 
 /// The fewest blocks an inbound HTLC may leave until LDK fails it back for
 /// the gateway to fund the incoming contract and the federation to decrypt

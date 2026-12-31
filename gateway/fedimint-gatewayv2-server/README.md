@@ -9,7 +9,9 @@ module. This crate builds the `gatewaydv2` daemon; its admin CLI
 Pick a new, empty directory for the deployment. `gatewaydv2` is not an
 in-place upgrade of the v1 gateway and stores its seed differently, so never
 point it at an existing gateway's data directory or mount an existing
-gateway's volume:
+gateway's volume. It keeps its state under its own names (`gatewaydv2.db`,
+`gatewaydv2.ldk_node`) and refuses to start in a directory that holds a v1
+gateway's `gatewayd.db` or `ldk_node`:
 
 ```bash
 mkdir -p ~/gatewaydv2 && cd ~/gatewaydv2
