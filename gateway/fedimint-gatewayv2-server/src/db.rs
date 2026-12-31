@@ -139,7 +139,7 @@ impl_db_record!(
 
 /// The outgoing contract whose settlement pays the invoice with
 /// `payment_hash`, with its operation, or none when the gateway holds no
-/// attempt for it, as for a payment the operator made through the CLI.
+/// attempt for it.
 pub async fn outgoing_contract<Cap: Send>(
     dbtx: &mut DatabaseTransaction<'_, Cap>,
     payment_hash: sha256::Hash,

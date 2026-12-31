@@ -27,7 +27,6 @@ use fedimint_core::invite_code::InviteCode;
 use fedimint_mintv2_client::{ReceiveECashError, SendECashError};
 use fedimint_mintv2_common::Denomination;
 use lightning::ln::msgs::SocketAddress;
-use lightning_invoice::Bolt11Invoice;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
@@ -51,8 +50,6 @@ pub const ROUTE_LDK_CHANNEL_CLOSE: &str = "/ldk/channel/close";
 pub const ROUTE_LDK_CHANNEL_LIST: &str = "/ldk/channel/list";
 pub const ROUTE_LDK_CHANNEL_SPLICE_IN: &str = "/ldk/channel/splice-in";
 pub const ROUTE_LDK_CHANNEL_SPLICE_OUT: &str = "/ldk/channel/splice-out";
-pub const ROUTE_LDK_LN_RECEIVE: &str = "/ldk/ln/receive";
-pub const ROUTE_LDK_LN_SEND: &str = "/ldk/ln/send";
 pub const ROUTE_LDK_LN_PROBE: &str = "/ldk/ln/probe";
 pub const ROUTE_LDK_PEER_CONNECT: &str = "/ldk/peer/connect";
 pub const ROUTE_LDK_PEER_DISCONNECT: &str = "/ldk/peer/disconnect";
@@ -443,44 +440,6 @@ pub struct LdkChannelSpliceOutRequest {
     pub amount_sat: u64,
 }
 
-// --- /ldk/ln/receive ---
-
-#[derive(Debug, Clone, Serialize, Deserialize, Args)]
-pub struct LdkLnReceiveRequest {
-    /// The invoice amount in msat
-    pub amount_msat: u64,
-    /// Seconds until the invoice expires; 3600 if omitted
-    #[arg(long)]
-    pub expiry_secs: Option<u32>,
-    /// The invoice description; empty if omitted
-    #[arg(long)]
-    pub description: Option<String>,
-}
-
-/// An invoice of the LDK node itself.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct LdkLnReceiveResponse {
-    /// The bolt11 invoice; paying it funds the LDK node's channel balance,
-    /// not a federation
-    pub invoice: String,
-}
-
-// --- /ldk/ln/send ---
-
-#[derive(Debug, Clone, Serialize, Deserialize, Args)]
-pub struct LdkLnSendRequest {
-    /// The bolt11 invoice to pay from the LDK node's own channel balance
-    pub invoice: Bolt11Invoice,
-}
-
-/// Proof that the invoice was paid. The command waits for the payment to
-/// settle and fails if it does not.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct LdkLnSendResponse {
-    /// The payment preimage, hex
-    pub preimage: String,
-}
-
 // --- /ldk/ln/probe ---
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
@@ -731,24 +690,6 @@ pub struct FederationWalletReceiveResponse {
 pub enum LdkError {
     #[error("LDK refused: {0}")]
     Ldk(String),
-}
-
-/// Why `ldk ln receive` produced no invoice.
-#[derive(Error, Debug, Clone, Eq, PartialEq, ErrorCode)]
-pub enum LdkReceiveError {
-    #[error("The invoice description is too long")]
-    InvalidDescription,
-    #[error("LDK refused: {0}")]
-    Ldk(String),
-}
-
-/// Why `ldk ln send` did not pay.
-#[derive(Error, Debug, Clone, Eq, PartialEq, ErrorCode)]
-pub enum LdkSendError {
-    #[error("LDK refused: {0}")]
-    Ldk(String),
-    #[error("The payment failed")]
-    PaymentFailed,
 }
 
 /// Why a query returned no rows: SQLite refused it, which covers a write

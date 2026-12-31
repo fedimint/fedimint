@@ -851,8 +851,7 @@ impl AppState {
         // Direct swap: the invoice was issued by this gateway, so a registered
         // incoming contract is the payment's target. Fund it; the receive
         // trailer finalizes the send once the receive settles. An invoice of
-        // our own node that no receive registered, as one the operator issued
-        // through the CLI, has no target.
+        // our own node that no receive registered has no target.
         let incoming_row = dbtx
             .get_value(&IncomingContractKey(incoming_operation_id))
             .await
@@ -1455,8 +1454,9 @@ impl AppState {
     /// row and finalizes the send on the source federation — claiming the
     /// contract with the preimage and realized routing fee carried on
     /// `PaymentSuccessful`, or forfeiting it on `PaymentFailed` so the sender
-    /// is refunded. Payments without a row (e.g. operator-initiated sends)
-    /// are just marked processed.
+    /// is refunded. Every payment the node sends pays a contract, so one
+    /// without a row is that of a federation removed since, and is just
+    /// marked processed.
     ///
     /// A lost terminal would forfeit the gateway's own claim on the outgoing
     /// contract, so failures here are invariant violations and panic; the

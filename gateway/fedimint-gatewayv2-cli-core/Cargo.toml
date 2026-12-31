@@ -20,7 +20,6 @@ fedimint-mintv2-client = { workspace = true }
 fedimint-mintv2-common = { workspace = true }
 fedimint-walletv2-client = { workspace = true }
 lightning = { workspace = true }
-lightning-invoice = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

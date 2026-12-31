@@ -3854,7 +3854,6 @@ dependencies = [
  "fedimint-mintv2-common",
  "fedimint-walletv2-client",
  "lightning",
- "lightning-invoice",
  "schemars 1.2.2",
  "serde",
  "serde_json",

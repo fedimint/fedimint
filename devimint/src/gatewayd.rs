@@ -8,7 +8,7 @@ use std::process::Output;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use bitcoin::Address;
 use bitcoin::hashes::sha256;
 use chrono::{DateTime, Utc};
@@ -410,9 +410,10 @@ impl<'a> GatewayClient {
     }
 
     pub async fn create_invoice(&self, amount_msats: u64) -> Result<Bolt11Invoice> {
-        if self.v2 {
-            return gatewaydv2::ln_receive(&self.data_dir, amount_msats).await;
-        }
+        ensure!(
+            !self.v2,
+            "gatewaydv2 has no command to issue an invoice of its node"
+        );
 
         let gateway_cli_version = crate::util::GatewayCli::version_or_default().await;
         let invoice_str = if gateway_cli_version >= *VERSION_0_11_0_ALPHA {
@@ -434,9 +435,10 @@ impl<'a> GatewayClient {
     }
 
     pub async fn pay_invoice(&self, invoice: Bolt11Invoice) -> Result<()> {
-        if self.v2 {
-            return gatewaydv2::ln_send(&self.data_dir, &invoice).await;
-        }
+        ensure!(
+            !self.v2,
+            "gatewaydv2 has no command to pay an invoice from its node"
+        );
 
         cmd!(self, "lightning", "pay-invoice", invoice.to_string())
             .run()

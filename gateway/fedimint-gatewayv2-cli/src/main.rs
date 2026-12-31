@@ -25,21 +25,19 @@ use fedimint_gatewayv2_cli_core::{
     FederationWalletSendFeeRequest, FederationWalletSendFeeResponse, FederationWalletSendRequest,
     FederationWalletSendResponse, InfoResponse, LdkBalancesResponse, LdkChannelCloseRequest,
     LdkChannelListResponse, LdkChannelOpenRequest, LdkChannelSpliceInRequest,
-    LdkChannelSpliceOutRequest, LdkError, LdkLnProbeRequest, LdkLnReceiveRequest,
-    LdkLnReceiveResponse, LdkLnSendRequest, LdkLnSendResponse, LdkOnchainReceiveResponse,
+    LdkChannelSpliceOutRequest, LdkError, LdkLnProbeRequest, LdkOnchainReceiveResponse,
     LdkOnchainSendRequest, LdkOnchainSendResponse, LdkPeerConnectRequest, LdkPeerDisconnectRequest,
-    LdkPeerListResponse, LdkReceiveError, LdkSendError, MintReceiveError, MintSendError,
-    MnemonicResponse, NotJoinedError, QueryError, QueryRequest, QueryResponse,
-    ROUTE_FEDERATION_BALANCE, ROUTE_FEDERATION_CONFIG, ROUTE_FEDERATION_JOIN,
-    ROUTE_FEDERATION_LIST, ROUTE_FEDERATION_MODULE_MINT_COUNT,
+    LdkPeerListResponse, MintReceiveError, MintSendError, MnemonicResponse, NotJoinedError,
+    QueryError, QueryRequest, QueryResponse, ROUTE_FEDERATION_BALANCE, ROUTE_FEDERATION_CONFIG,
+    ROUTE_FEDERATION_JOIN, ROUTE_FEDERATION_LIST, ROUTE_FEDERATION_MODULE_MINT_COUNT,
     ROUTE_FEDERATION_MODULE_MINT_RECEIVE, ROUTE_FEDERATION_MODULE_MINT_SEND,
     ROUTE_FEDERATION_MODULE_WALLET_RECEIVE, ROUTE_FEDERATION_MODULE_WALLET_SEND,
     ROUTE_FEDERATION_MODULE_WALLET_SEND_FEE, ROUTE_FEDERATION_REMOVE, ROUTE_INFO,
     ROUTE_LDK_BALANCES, ROUTE_LDK_CHANNEL_CLOSE, ROUTE_LDK_CHANNEL_LIST, ROUTE_LDK_CHANNEL_OPEN,
     ROUTE_LDK_CHANNEL_SPLICE_IN, ROUTE_LDK_CHANNEL_SPLICE_OUT, ROUTE_LDK_LN_PROBE,
-    ROUTE_LDK_LN_RECEIVE, ROUTE_LDK_LN_SEND, ROUTE_LDK_ONCHAIN_RECEIVE, ROUTE_LDK_ONCHAIN_SEND,
-    ROUTE_LDK_PEER_CONNECT, ROUTE_LDK_PEER_DISCONNECT, ROUTE_LDK_PEER_LIST, ROUTE_MNEMONIC,
-    ROUTE_QUERY, WalletSendError, WalletSendFeeError,
+    ROUTE_LDK_ONCHAIN_RECEIVE, ROUTE_LDK_ONCHAIN_SEND, ROUTE_LDK_PEER_CONNECT,
+    ROUTE_LDK_PEER_DISCONNECT, ROUTE_LDK_PEER_LIST, ROUTE_MNEMONIC, ROUTE_QUERY, WalletSendError,
+    WalletSendFeeError,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
@@ -157,12 +155,6 @@ enum LdkChannelCommands {
 
 #[derive(Subcommand)]
 enum LdkLnCommands {
-    /// Create a bolt11 invoice to receive a payment
-    #[command(after_long_help = schema_fallible::<LdkLnReceiveResponse, LdkReceiveError>())]
-    Receive(LdkLnReceiveRequest),
-    /// Pay a bolt11 invoice
-    #[command(after_long_help = schema_fallible::<LdkLnSendResponse, LdkSendError>())]
-    Send(LdkLnSendRequest),
     /// Probe routes towards a node to warm the pathfinding scorer; outcomes
     /// surface only in the daemon's logs
     #[command(after_long_help = schema_fallible::<(), LdkError>())]
@@ -425,8 +417,6 @@ async fn main() {
                 }
             },
             LdkCommands::Ln(cmd) => match cmd {
-                LdkLnCommands::Receive(req) => request(d, ROUTE_LDK_LN_RECEIVE, req).await,
-                LdkLnCommands::Send(req) => request(d, ROUTE_LDK_LN_SEND, req).await,
                 LdkLnCommands::Probe(req) => request(d, ROUTE_LDK_LN_PROBE, req).await,
             },
             LdkCommands::Peer(cmd) => match cmd {

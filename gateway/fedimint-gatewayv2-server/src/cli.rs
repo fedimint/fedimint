@@ -16,7 +16,6 @@ use std::fs::{Permissions, remove_file, set_permissions};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener as StdUnixListener;
-use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::extract::State;
@@ -30,17 +29,13 @@ use fedimint_core::core::Account;
 use fedimint_core::error::ErrorCode;
 use fedimint_gatewayv2_cli_core as cli_core;
 use fedimint_gatewayv2_cli_core::{
-    LdkError, LdkReceiveError, LdkSendError, MintReceiveError, MintSendError, NotJoinedError,
-    WalletSendError, WalletSendFeeError,
+    LdkError, MintReceiveError, MintSendError, NotJoinedError, WalletSendError, WalletSendFeeError,
 };
 use fedimint_logging::LOG_GATEWAY;
 use fedimint_mintv2_client::MintClientModule as MintV2ClientModule;
 use fedimint_walletv2_client::WalletClientModule;
-use hex::ToHex as _;
 use ldk_node::UserChannelId;
 use ldk_node::lightning::routing::gossip::NodeId;
-use ldk_node::payment::{PaymentKind, PaymentStatus};
-use lightning_invoice::{Bolt11InvoiceDescription as LdkBolt11InvoiceDescription, Description};
 use serde::Serialize;
 use tokio::net::UnixListener;
 use tracing::{info, instrument};
@@ -173,8 +168,6 @@ fn router() -> Router<AppState> {
             cli_core::ROUTE_LDK_CHANNEL_SPLICE_OUT,
             post(ldk_channel_splice_out),
         )
-        .route(cli_core::ROUTE_LDK_LN_RECEIVE, post(ldk_ln_receive))
-        .route(cli_core::ROUTE_LDK_LN_SEND, post(ldk_ln_send))
         .route(cli_core::ROUTE_LDK_LN_PROBE, post(ldk_ln_probe))
         .route(cli_core::ROUTE_LDK_PEER_CONNECT, post(ldk_peer_connect))
         .route(
@@ -540,71 +533,6 @@ async fn ldk_channel_list(
     }
 
     Ok(Json(cli_core::LdkChannelListResponse { channels }))
-}
-
-/// Creates an invoice directly payable to the gateway's lightning node.
-#[instrument(target = LOG_GATEWAY, skip_all, err)]
-async fn ldk_ln_receive(
-    State(state): State<AppState>,
-    Json(req): Json<cli_core::LdkLnReceiveRequest>,
-) -> Result<Json<cli_core::LdkLnReceiveResponse>, CliError> {
-    let expiry_secs = req.expiry_secs.unwrap_or(3600);
-
-    let description = match req.description {
-        Some(description) => LdkBolt11InvoiceDescription::Direct(
-            Description::new(description)
-                .map_err(|_| CliError::rejected(LdkReceiveError::InvalidDescription))?,
-        ),
-        None => LdkBolt11InvoiceDescription::Direct(Description::empty()),
-    };
-
-    let invoice = state
-        .node
-        .bolt11_payment()
-        .receive(req.amount_msat, &description, expiry_secs)
-        .map_err(|e| CliError::rejected(LdkReceiveError::Ldk(e.to_string())))?;
-
-    Ok(Json(cli_core::LdkLnReceiveResponse {
-        invoice: invoice.to_string(),
-    }))
-}
-
-/// Pays an outgoing LN invoice using the gateway's own funds.
-#[instrument(target = LOG_GATEWAY, skip_all, err)]
-async fn ldk_ln_send(
-    State(state): State<AppState>,
-    Json(req): Json<cli_core::LdkLnSendRequest>,
-) -> Result<Json<cli_core::LdkLnSendResponse>, CliError> {
-    let payment_id = state
-        .node
-        .bolt11_payment()
-        .send(&req.invoice, None)
-        .map_err(|e| CliError::rejected(LdkSendError::Ldk(e.to_string())))?;
-
-    let preimage: [u8; 32] = loop {
-        if let Some(payment_details) = state.node.payment(&payment_id) {
-            match payment_details.status {
-                PaymentStatus::Pending => {}
-                PaymentStatus::Succeeded => {
-                    if let PaymentKind::Bolt11 {
-                        preimage: Some(preimage),
-                        ..
-                    } = payment_details.kind
-                    {
-                        break preimage.0;
-                    }
-                }
-                PaymentStatus::Failed => {
-                    return Err(CliError::rejected(LdkSendError::PaymentFailed));
-                }
-            }
-        }
-        fedimint_core::runtime::sleep(Duration::from_millis(100)).await;
-    };
-
-    Ok(Json(cli_core::LdkLnSendResponse {
-        preimage: preimage.encode_hex::<String>(),
-    }))
 }
 
 /// Sends payment probes over all routes towards a node for the given amount,

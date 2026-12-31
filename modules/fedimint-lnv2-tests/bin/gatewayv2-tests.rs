@@ -342,8 +342,6 @@ async fn test_payments(dev_fed: &DevJitFed) -> anyhow::Result<()> {
 
     let (hold_preimage, hold_invoice, hold_payment_hash) = lnd.create_hold_invoice(60000).await?;
 
-    let gateway_pairs = [(gw_lnd, gw_v2), (gw_v2, gw_lnd)];
-
     let gateway_matrix = [
         (gw_lnd, gw_lnd),
         (gw_lnd, gw_v2),
@@ -387,36 +385,23 @@ async fn test_payments(dev_fed: &DevJitFed) -> anyhow::Result<()> {
         common::await_receive_claimed(&client, receive_op).await?;
     }
 
-    info!("Testing payments from client to gateways...");
+    // gatewaydv2 has no command to issue or pay an invoice of its own node:
+    // every payment its node makes or takes belongs to a contract. So only
+    // the LND gateway is ever the bare Lightning end of a payment.
+    info!("Testing payment: client -> ldk -> lnd");
 
-    for (gw_send, gw_receive) in gateway_pairs {
-        info!(
-            "Testing payment: client -> {} -> {}",
-            gw_send.ln.ln_type(),
-            gw_receive.ln.ln_type()
-        );
+    let invoice = gw_lnd.client().create_invoice(1_000_000).await?;
 
-        let invoice = gw_receive.client().create_invoice(1_000_000).await?;
+    let state = common::send(&client, &gw_v2.addr, &invoice.to_string()).await?;
+    assert!(matches!(state, FinalSendOperationState::Success(_)));
 
-        let state = common::send(&client, &gw_send.addr, &invoice.to_string()).await?;
-        assert!(matches!(state, FinalSendOperationState::Success(_)));
-    }
+    info!("Testing payment: lnd -> ldk -> client");
 
-    info!("Testing payments from gateways to client...");
+    let (invoice, receive_op) = common::receive(&client, &gw_v2.addr, 1_000_000).await?;
 
-    for (gw_send, gw_receive) in gateway_pairs {
-        info!(
-            "Testing payment: {} -> {} -> client",
-            gw_send.ln.ln_type(),
-            gw_receive.ln.ln_type()
-        );
+    gw_lnd.client().pay_invoice(invoice).await?;
 
-        let (invoice, receive_op) = common::receive(&client, &gw_receive.addr, 1_000_000).await?;
-
-        gw_send.client().pay_invoice(invoice).await?;
-
-        common::await_receive_claimed(&client, receive_op).await?;
-    }
+    common::await_receive_claimed(&client, receive_op).await?;
 
     retry(
         "Waiting for the full balance to become available to the client".to_string(),
@@ -463,9 +448,9 @@ async fn test_payments(dev_fed: &DevJitFed) -> anyhow::Result<()> {
 
     let lnd_payment_summary = gw_lnd.client().payment_summary().await?;
 
-    assert_eq!(lnd_payment_summary.outgoing.total_success, 5);
+    assert_eq!(lnd_payment_summary.outgoing.total_success, 4);
     assert_eq!(lnd_payment_summary.outgoing.total_failure, 2);
-    assert_eq!(lnd_payment_summary.incoming.total_success, 4);
+    assert_eq!(lnd_payment_summary.incoming.total_success, 3);
     assert_eq!(lnd_payment_summary.incoming.total_failure, 0);
 
     assert!(lnd_payment_summary.outgoing.median_latency.is_some());
@@ -763,15 +748,14 @@ async fn test_remove_federation_with_send_in_flight(
 ///    abort before the receive state machine, so no receive rows
 ///  - circular payments: 2 successful sends (v2->lnd, v2->v2) and 2 successful
 ///    receives (lnd->v2 and the v2->v2 direct swap)
-///  - client -> gateways: 1 successful send (v2 pays lnd's invoice; the lnd->v2
-///    leg pays the LDK node's own invoice, which never touches a federation)
-///  - gateways -> client: 1 successful receive (lnd->v2; the v2->lnd leg is an
-///    operator-initiated LDK send with no outgoing contract)
+///  - client -> ldk -> lnd: 1 successful send
+///  - lnd -> ldk -> client: 1 successful receive
 ///  - hold invoice: 1 successful send
 ///  - `test_fees`: 1 successful receive
+///  - `test_iroh_payment`: 1 successful send and 1 successful receive
 ///  - `test_lnurl_pay`: 2 successful receives (clients a+b on the lnd->v2 leg)
 ///  - `test_lnurl_recovery`: 5 successful receives (3 pre- + 2 post-recovery)
-// Uncalled while the LNURL scenarios are disabled: seven of the eleven expected
+// Uncalled while the LNURL scenarios are disabled: seven of the twelve expected
 // successful receives come from them, so the counts below only hold once all
 // three run together again. Kept rather than deleted so re-enabling is a matter
 // of restoring the three calls in `main`.
@@ -815,34 +799,34 @@ fn assert_analytics(db_path: &Path) -> anyhow::Result<()> {
     };
 
     // Raw event tables
-    assert_count("SELECT COUNT(*) FROM send", 6)?;
-    assert_count("SELECT COUNT(*) FROM send_success", 4)?;
+    assert_count("SELECT COUNT(*) FROM send", 7)?;
+    assert_count("SELECT COUNT(*) FROM send_success", 5)?;
     assert_count("SELECT COUNT(*) FROM send_cancel", 2)?;
-    assert_count("SELECT COUNT(*) FROM receive", 11)?;
-    assert_count("SELECT COUNT(*) FROM receive_success", 11)?;
+    assert_count("SELECT COUNT(*) FROM receive", 12)?;
+    assert_count("SELECT COUNT(*) FROM receive_success", 12)?;
     assert_count("SELECT COUNT(*) FROM receive_failure", 0)?;
 
     // The views stitch the event tables into one row per payment
-    assert_count("SELECT COUNT(*) FROM outgoing_payments", 6)?;
+    assert_count("SELECT COUNT(*) FROM outgoing_payments", 7)?;
     assert_count(
         "SELECT COUNT(*) FROM outgoing_payments WHERE status = 'success'",
-        4,
+        5,
     )?;
     assert_count(
         "SELECT COUNT(*) FROM outgoing_payments WHERE status = 'cancelled'",
         2,
     )?;
-    assert_count("SELECT COUNT(*) FROM incoming_payments", 11)?;
+    assert_count("SELECT COUNT(*) FROM incoming_payments", 12)?;
     assert_count(
         "SELECT COUNT(*) FROM incoming_payments WHERE status = 'success'",
-        11,
+        12,
     )?;
 
     // Join key sanity — (federation, payment_image) must match across tables
     assert_count(
         "SELECT COUNT(*) FROM send s INNER JOIN send_success succ \
          ON succ.federation = s.federation AND succ.payment_image = s.payment_image",
-        4,
+        5,
     )?;
 
     // The v2->v2 circular payment is the run's only direct swap
@@ -850,7 +834,7 @@ fn assert_analytics(db_path: &Path) -> anyhow::Result<()> {
     assert_count("SELECT COUNT(*) FROM incoming_payments WHERE direct", 1)?;
 
     // Amount extraction
-    assert_count("SELECT SUM(amount_msat) FROM incoming_payments", 7_500_000)?;
+    assert_count("SELECT SUM(amount_msat) FROM incoming_payments", 12_500_000)?;
 
     // LN fee accounting is consistent on every successful send: the realized
     // fee never exceeds the budget and the gateway keeps the difference.
@@ -1038,7 +1022,9 @@ async fn test_lnurl_pay(dev_fed: &DevJitFed) -> anyhow::Result<()> {
     let gw_lnd = dev_fed.gw_lnd().await?;
     let gw_v2 = dev_fed.gw_v2().await?;
 
-    let gateway_pairs = [(gw_lnd, gw_v2), (gw_v2, gw_lnd)];
+    // gatewaydv2 has no command to pay an invoice from its node, so only the
+    // LND gateway pays the LNURL invoices.
+    let gateway_pairs = [(gw_lnd, gw_v2)];
 
     let recurringd = dev_fed.recurringdv2().await?.api_url().to_string();
 
@@ -1348,7 +1334,9 @@ async fn test_iroh_payment(
         }
     }
 
-    let invoice = gw_v2.client().create_invoice(5_000_000).await?;
+    // The other end of both payments is a contract at gatewaydv2, which has
+    // no command to issue or pay an invoice of its own node.
+    let (invoice, receive_op) = common::receive(client, &gw_v2.addr, 5_000_000).await?;
 
     let send_op = serde_json::from_value::<OperationId>(
         cmd!(client, "module", "lnv2", "send", invoice,)
@@ -1362,13 +1350,20 @@ async fn test_iroh_payment(
         "unexpected send state: {send_state:?}"
     );
 
+    common::await_receive_claimed(client, receive_op).await?;
+
     let (invoice, receive_op) = serde_json::from_value::<(Bolt11Invoice, OperationId)>(
         cmd!(client, "module", "lnv2", "receive", "5000000",)
             .out_json()
             .await?,
     )?;
 
-    gw_v2.client().pay_invoice(invoice).await?;
+    let send_state = common::send(client, &gw_v2.addr, &invoice.to_string()).await?;
+    assert!(
+        matches!(send_state, FinalSendOperationState::Success(_)),
+        "unexpected send state: {send_state:?}"
+    );
+
     common::await_receive_claimed(client, receive_op).await?;
 
     if util::FedimintCli::version_or_default().await < *VERSION_0_10_0_ALPHA

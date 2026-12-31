@@ -15,9 +15,8 @@ use esplora_client::Txid;
 use fedimint_gateway_common::ChannelInfo;
 use fedimint_gatewayv2_cli_core::{
     FederationBalanceResponse, FederationWalletReceiveResponse, InfoResponse,
-    LdkChannelListResponse, LdkLnReceiveResponse, LdkOnchainReceiveResponse,
+    LdkChannelListResponse, LdkOnchainReceiveResponse,
 };
-use fedimint_ln_server::common::lightning_invoice::Bolt11Invoice;
 use serde_json::Value;
 
 use crate::cmd;
@@ -161,27 +160,4 @@ pub async fn channel_list(data_dir: &Path) -> Result<Vec<ChannelInfo>> {
             parts_per_million: None,
         })
         .collect())
-}
-
-/// `gatewaydv2-cli ldk ln receive <amount_msat>` -> bolt11 invoice.
-pub async fn ln_receive(data_dir: &Path, amount_msats: u64) -> Result<Bolt11Invoice> {
-    let resp: LdkLnReceiveResponse =
-        cmd!(gateway_cmd(data_dir), "ldk", "ln", "receive", amount_msats)
-            .out_json()
-            .await?
-            .to_typed()?;
-    Ok(Bolt11Invoice::from_str(&resp.invoice)?)
-}
-
-/// `gatewaydv2-cli ldk ln send <invoice>`
-pub async fn ln_send(data_dir: &Path, invoice: &Bolt11Invoice) -> Result<()> {
-    cmd!(
-        gateway_cmd(data_dir),
-        "ldk",
-        "ln",
-        "send",
-        invoice.to_string()
-    )
-    .run()
-    .await
 }
