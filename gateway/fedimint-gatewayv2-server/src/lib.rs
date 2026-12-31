@@ -23,7 +23,6 @@ pub mod rate_limit;
 pub mod trailer;
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -39,7 +38,7 @@ use fedimint_client::ClientHandleArc;
 use fedimint_core::config::{ClientConfig, FederationId};
 use fedimint_core::core::{ModuleKind, OperationId};
 use fedimint_core::db::{
-    Committable, Database, DatabaseTransaction, IDatabaseTransactionOpsCore as _,
+    AutocommitError, Committable, Database, DatabaseTransaction, IDatabaseTransactionOpsCore as _,
     IDatabaseTransactionOpsCoreTyped as _,
 };
 use fedimint_core::encoding::Encodable as _;
@@ -669,6 +668,17 @@ impl AppState {
             return Self::subscribe_send(&f1_client, operation_id).await;
         }
 
+        let operation_start = now();
+
+        let started = || OutgoingPaymentStarted {
+            operation_start,
+            outgoing_contract: payload.contract.clone(),
+            min_contract_amount,
+            invoice_amount: Amount::from_msats(amount),
+            max_delay,
+            destination_node: Some(invoice.get_payee_pub_key()),
+        };
+
         {
             let f1_client_dbtx = dbtx.to_ref_with_prefix(client_db_prefix(&payload.federation_id));
 
@@ -677,17 +687,8 @@ impl AppState {
                 .0
                 .into_nc();
 
-            let event = OutgoingPaymentStarted {
-                operation_start: now(),
-                outgoing_contract: payload.contract.clone(),
-                min_contract_amount,
-                invoice_amount: Amount::from_msats(amount),
-                max_delay,
-                destination_node: Some(invoice.get_payee_pub_key()),
-            };
-
             f1_module
-                .log_send_started_dbtx(&mut f1_module_dbtx, operation_id, event)
+                .log_send_started_dbtx(&mut f1_module_dbtx, operation_id, started())
                 .await;
         }
 
@@ -695,31 +696,55 @@ impl AppState {
             .start_payment(&mut dbtx, &payload, &invoice, amount, max_fee, max_delay)
             .await
         {
-            Ok(dispatch) => dispatch,
+            Ok(dispatch) => {
+                dbtx.commit_tx().await;
+
+                dispatch
+            }
             Err(error) => {
-                let f1_client_dbtx =
-                    dbtx.to_ref_with_prefix(client_db_prefix(&payload.federation_id));
+                // Funding a direct swap's receive can fail after the mint has
+                // taken notes out of the wallet for it, and those writes sit
+                // in this transaction. So it is dropped whole, and the row,
+                // the send-started event and the forfeit are written to a
+                // fresh one that holds nothing of the failed attempt.
+                dbtx.ignore_uncommitted();
 
-                let mut f1_module_dbtx = f1_client_dbtx
-                    .with_prefix_module_id(f1_module.id)
-                    .0
-                    .into_nc();
+                drop(dbtx);
 
-                f1_module
-                    .finalize_send_dbtx(
-                        &mut f1_module_dbtx,
-                        operation_id,
-                        payload.contract.clone(),
-                        payload.outpoint,
-                        Err(error),
-                    )
+                let mut dbtx = self.gateway_db.begin_transaction().await;
+
+                dbtx.insert_entry(&OutgoingContractKey(operation_id), &row)
                     .await;
+
+                {
+                    let f1_client_dbtx =
+                        dbtx.to_ref_with_prefix(client_db_prefix(&payload.federation_id));
+
+                    let mut f1_module_dbtx = f1_client_dbtx
+                        .with_prefix_module_id(f1_module.id)
+                        .0
+                        .into_nc();
+
+                    f1_module
+                        .log_send_started_dbtx(&mut f1_module_dbtx, operation_id, started())
+                        .await;
+
+                    f1_module
+                        .finalize_send_dbtx(
+                            &mut f1_module_dbtx,
+                            operation_id,
+                            payload.contract.clone(),
+                            payload.outpoint,
+                            Err(error),
+                        )
+                        .await;
+                }
+
+                dbtx.commit_tx().await;
 
                 None
             }
         };
-
-        dbtx.commit_tx().await;
 
         // The row and the hash index are committed before the payment leaves,
         // so a crash after the dispatch cannot leave a paid invoice without
@@ -1144,6 +1169,11 @@ impl AppState {
     }
 }
 
+/// Funding the incoming contract of a claimable HTLC failed, for the payment
+/// hash it carries.
+#[derive(Debug)]
+struct ReceiveFundingFailed(sha256::Hash);
+
 // LDK event loop
 impl AppState {
     /// Drives the LDK node's event queue until the task is aborted (on process
@@ -1168,20 +1198,41 @@ impl AppState {
             // retried via autocommit. The handlers' LDK side effect
             // (`fail_for_hash`) is idempotent, so re-running the closure is
             // safe.
-            self.gateway_db
+            let outcome = self
+                .gateway_db
                 .autocommit(
                     |dbtx, _| {
                         let event = event.clone();
                         let this = &self;
-                        Box::pin(async move {
-                            this.process_ldk_event(dbtx, event).await;
-                            Ok::<_, Infallible>(())
-                        })
+                        Box::pin(async move { this.process_ldk_event(dbtx, event).await })
                     },
                     Some(100),
                 )
-                .await
-                .expect("Failed to commit LDK event dbtx");
+                .await;
+
+            match outcome {
+                Ok(()) => {}
+                // Funding the receive can fail after the mint has taken notes
+                // out of the wallet for it. The closure's error dropped that
+                // transaction with those writes; the once-per-event marker
+                // goes into a fresh one, and the HTLC is failed back.
+                Err(AutocommitError::ClosureError {
+                    error: ReceiveFundingFailed(payment_hash),
+                    ..
+                }) => {
+                    let mut dbtx = self.gateway_db.begin_transaction().await;
+
+                    dbtx.insert_entry(&ProcessedLdkEventKey(payment_hash.to_byte_array()), &())
+                        .await;
+
+                    dbtx.commit_tx().await;
+
+                    self.fail_for_hash(payment_hash);
+                }
+                Err(AutocommitError::CommitFailed { last_error, .. }) => {
+                    panic!("Failed to commit LDK event dbtx: {last_error}")
+                }
+            }
 
             drop(contract_guard);
 
@@ -1191,8 +1242,13 @@ impl AppState {
         }
     }
 
-    /// Processes one LDK event inside the caller's write transaction.
-    async fn process_ldk_event(&self, dbtx: &mut DatabaseTransaction<'_>, event: ldk_node::Event) {
+    /// Processes one LDK event inside the caller's write transaction, which
+    /// the caller commits on `Ok` and must drop on an error.
+    async fn process_ldk_event(
+        &self,
+        dbtx: &mut DatabaseTransaction<'_>,
+        event: ldk_node::Event,
+    ) -> Result<(), ReceiveFundingFailed> {
         match event {
             ldk_node::Event::PaymentClaimable {
                 payment_hash,
@@ -1207,7 +1263,7 @@ impl AppState {
                     claimable_amount_msat,
                     claim_deadline,
                 )
-                .await;
+                .await?;
             }
             ldk_node::Event::PaymentSuccessful {
                 payment_hash,
@@ -1238,6 +1294,8 @@ impl AppState {
             }
             _ => {}
         }
+
+        Ok(())
     }
 
     /// Handles an inbound Lightning payment that the LDK node reports as
@@ -1249,9 +1307,11 @@ impl AppState {
     /// failure (e.g. insufficient gateway liquidity) fails the HTLC back so
     /// the sender is refunded promptly.
     ///
-    /// Note selection fails before any client-side write, so on failure the
-    /// transaction still commits holding only the [`ProcessedLdkEventKey`]
-    /// marker: each payment hash gets one shot, as in picomint.
+    /// A funding failure returns [`ReceiveFundingFailed`] without failing the
+    /// HTLC: the funding may have written to the transaction before it
+    /// failed, so the caller drops the transaction and records the
+    /// [`ProcessedLdkEventKey`] marker in a fresh one. Either way each payment
+    /// hash gets one shot, as in picomint.
     ///
     /// The upstream HTLC is *not* claimed here — that is driven out-of-band by
     /// the per-client receive trailer once the Receive SM reaches success.
@@ -1263,13 +1323,13 @@ impl AppState {
         payment_hash: sha256::Hash,
         amount_msat: u64,
         claim_deadline: Option<u32>,
-    ) {
+    ) -> Result<(), ReceiveFundingFailed> {
         if dbtx
             .insert_entry(&ProcessedLdkEventKey(payment_hash.to_byte_array()), &())
             .await
             .is_some()
         {
-            return;
+            return Ok(());
         }
 
         let operation_id = OperationId::from_encodable(&payment_hash);
@@ -1288,7 +1348,7 @@ impl AppState {
                 "Claimable payment hash is paid by a direct swap; failing HTLC"
             );
             self.fail_for_hash(payment_hash);
-            return;
+            return Ok(());
         }
 
         // LDK only fires PaymentClaimable for hashes we registered via
@@ -1302,7 +1362,7 @@ impl AppState {
                 "Claimable payment's federation was removed; failing HTLC"
             );
             self.fail_for_hash(payment_hash);
-            return;
+            return Ok(());
         };
 
         // The HTLC pays the invoice amount, which is the contract amount plus
@@ -1314,7 +1374,7 @@ impl AppState {
                 "Claimable payment amount does not match the issued invoice; failing HTLC"
             );
             self.fail_for_hash(payment_hash);
-            return;
+            return Ok(());
         }
 
         let height = self.node.status().current_best_block.height;
@@ -1331,7 +1391,7 @@ impl AppState {
                 "Claimable payment deadline is too close; failing HTLC"
             );
             self.fail_for_hash(payment_hash);
-            return;
+            return Ok(());
         }
 
         let client = self
@@ -1357,7 +1417,7 @@ impl AppState {
                 "Claimable payment's contract is already funded; failing HTLC"
             );
             self.fail_for_hash(payment_hash);
-            return;
+            return Ok(());
         }
 
         let client_dbtx = dbtx.to_ref_with_prefix(client_db_prefix(&registered.federation_id));
@@ -1375,11 +1435,10 @@ impl AppState {
             .is_err()
         {
             // Funding the incoming contract failed (e.g. the gateway is not
-            // pegged in / has insufficient liquidity). Fail the HTLC back so
-            // the sender is refunded, matching the v1 relay-error path.
-            self.fail_for_hash(payment_hash);
-
-            return;
+            // pegged in / has insufficient liquidity). The caller fails the
+            // HTLC back so the sender is refunded, matching the v1
+            // relay-error path.
+            return Err(ReceiveFundingFailed(payment_hash));
         }
 
         info!(
@@ -1388,6 +1447,8 @@ impl AppState {
             amount_msat,
             "Funding incoming contract for claimable HTLC"
         );
+
+        Ok(())
     }
 
     /// Handles a terminal outbound LN payment: looks up the outgoing contract
