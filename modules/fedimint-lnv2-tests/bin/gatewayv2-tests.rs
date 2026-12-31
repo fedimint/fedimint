@@ -147,9 +147,8 @@ async fn main() -> anyhow::Result<()> {
                     // `test_lnurl_recovery` is left out, here and from the
                     // CI job list, because it turns on the client holding the
                     // ecash afterwards, which this harness does not observe
-                    // under mintv2. `test_lnurl_pay` does run: everything it
-                    // asserts still holds, and it stops short of the balance
-                    // check. The comment at the end of it explains the gap.
+                    // under mintv2. `test_lnurl_pay` does run, and asserts
+                    // the credit through `wait_for_lnurl_balance`.
                     //
                     // The subcommand is kept, so the scenario can be run by
                     // hand once the harness observes the credit:
@@ -949,15 +948,13 @@ async fn remove_all_gateways(client: &Client, peers: &[usize]) -> anyhow::Result
 
 // Keep this below the 310s `fm-run-test` timeout so LNURL flakes fail with
 // useful balance diagnostics instead of a generic test timeout.
-//
-// Only reachable from `wait_for_lnurl_balance`, which is itself uncalled for
-// now; an item used solely by dead code counts as dead too.
-#[allow(dead_code)]
-const LNURL_BALANCE_WAIT_ATTEMPTS: u64 = 120;
+const LNURL_BALANCE_WAIT_ATTEMPTS: u64 = 12;
 
-// Uncalled while the LNURL balance assertions are disabled; see the comment at
-// the end of `test_lnurl_pay`.
-#[allow(dead_code)]
+/// Waits for a client to hold the ecash of its LNURL receives. A devimint
+/// client only runs while one of its commands does, and the claim of an
+/// incoming contract does not finish within a one second `dev wait` under
+/// mintv2: the client is shut down mid-claim and starts over on the next
+/// command, forever. So each attempt keeps the client up for ten seconds.
 async fn wait_for_lnurl_balance(
     client: &Client,
     client_name: &str,
@@ -974,7 +971,7 @@ async fn wait_for_lnurl_balance(
                 attempt,
                 "Waiting for {client_name} to receive funds via LNURL"
             );
-            cmd!(client, "dev", "wait", "1").out_json().await?;
+            cmd!(client, "dev", "wait", "10").out_json().await?;
             last_balance_msats = client.balance().await?;
         } else {
             info!(
@@ -1083,23 +1080,10 @@ async fn test_lnurl_pay(dev_fed: &DevJitFed) -> anyhow::Result<()> {
         assert_eq!(verify_task_b.await??, response_b);
     }
 
-    // Everything above is asserted: both clients' LNURLs are paid through each
-    // gateway in turn, every payment settles, and each preimage verifies against
-    // its invoice. What is not asserted is that the clients end up holding the
-    // ecash: under mintv2 the balance these devimint clients report stays at
-    // zero, while a long-running mintv2 wallet is credited for the same kind
-    // of LNURL receive. A client claims an LNURL receive from a background task
-    // that only runs while one of its CLI commands does, so this is a gap in
-    // the harness, not a lost payment. It reproduces on upstream's own
-    // `lnv2-module-test.sh lnurl-pay` with the v2 modules forced, which
-    // upstream CI does not run, since its matrix runs LNURL only against the
-    // v1 mint.
-    //
-    // Restore once the harness observes the credit, together with the two
-    // calls the scenario used to end on:
-    //
-    //   wait_for_lnurl_balance(&client_a, "client A", 950 * 1000).await?;
-    //   wait_for_lnurl_balance(&client_b, "client B", 950 * 1000).await?;
+    // One payment of 500 sats each, less the gateway's and the federation's
+    // fees.
+    wait_for_lnurl_balance(&client_a, "client A", 475 * 1000).await?;
+    wait_for_lnurl_balance(&client_b, "client B", 475 * 1000).await?;
 
     Ok(())
 }
@@ -1151,7 +1135,7 @@ async fn test_lnurl_recovery(dev_fed: &DevJitFed) -> anyhow::Result<()> {
     .is_err()
     {
         info!("Waiting for pre-recovery LNURL payments to settle...");
-        cmd!(client, "dev", "wait", "1").out_json().await?;
+        cmd!(client, "dev", "wait", "10").out_json().await?;
     }
 
     let pre_recovery_balance = client.balance().await?;
@@ -1180,7 +1164,7 @@ async fn test_lnurl_recovery(dev_fed: &DevJitFed) -> anyhow::Result<()> {
 
     while restored.balance().await? < pre_recovery_balance {
         info!("Waiting for recovery to complete...");
-        cmd!(restored, "dev", "wait", "1").out_json().await?;
+        cmd!(restored, "dev", "wait", "10").out_json().await?;
     }
 
     let post_recovery_balance = restored.balance().await?;
@@ -1206,7 +1190,7 @@ async fn test_lnurl_recovery(dev_fed: &DevJitFed) -> anyhow::Result<()> {
     .is_err()
     {
         info!("Waiting for post-recovery LNURL payments to settle...");
-        cmd!(restored, "dev", "wait", "1").out_json().await?;
+        cmd!(restored, "dev", "wait", "10").out_json().await?;
     }
 
     let final_balance = restored.balance().await?;
