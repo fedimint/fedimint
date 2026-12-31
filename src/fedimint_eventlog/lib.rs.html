@@ -1069,11 +1069,11 @@
 <a href=#1069 id=1069 data-nosnippet>1069</a>                &amp;&amp; R::MODULE.as_ref() == r.as_raw().module_kind()
 <a href=#1070 id=1070 data-nosnippet>1070</a>                &amp;&amp; R::KIND == r.as_raw().kind
 <a href=#1071 id=1071 data-nosnippet>1071</a>                &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(latency_usecs) = r.inner.ts_usecs.checked_sub(l.inner.ts_usecs)
-<a href=#1072 id=1072 data-nosnippet>1072</a>                &amp;&amp; max_time_distance.is_none_or(|max| u128::from(latency_usecs) &lt;= max.as_millis())
+<a href=#1072 id=1072 data-nosnippet>1072</a>                &amp;&amp; max_time_distance.is_none_or(|max| u128::from(latency_usecs) &lt;= max.as_micros())
 <a href=#1073 id=1073 data-nosnippet>1073</a>                &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(l) = l.as_raw().to_event()
 <a href=#1074 id=1074 data-nosnippet>1074</a>                &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(r) = r.as_raw().to_event()
 <a href=#1075 id=1075 data-nosnippet>1075</a>            {
-<a href=#1076 id=1076 data-nosnippet>1076</a>                predicate(l, r, Duration::from_millis(latency_usecs))
+<a href=#1076 id=1076 data-nosnippet>1076</a>                predicate(l, r, Duration::from_micros(latency_usecs))
 <a href=#1077 id=1077 data-nosnippet>1077</a>            } <span class="kw">else </span>{
 <a href=#1078 id=1078 data-nosnippet>1078</a>                <span class="prelude-val">None
 <a href=#1079 id=1079 data-nosnippet>1079</a>            </span>}

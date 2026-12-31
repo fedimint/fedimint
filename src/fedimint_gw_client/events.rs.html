@@ -182,7 +182,7 @@
 <a href=#182 id=182 data-nosnippet>182</a>                        .outgoing_contract
 <a href=#183 id=183 data-nosnippet>183</a>                        .amount
 <a href=#184 id=184 data-nosnippet>184</a>                        .checked_sub(start_event.invoice_amount)
-<a href=#185 id=185 data-nosnippet>185</a>                        .map(|fee| (latency.as_millis() <span class="kw">as </span>u64, fee))
+<a href=#185 id=185 data-nosnippet>185</a>                        .map(|fee| (latency.as_micros() <span class="kw">as </span>u64, fee))
 <a href=#186 id=186 data-nosnippet>186</a>                } <span class="kw">else </span>{
 <a href=#187 id=187 data-nosnippet>187</a>                    <span class="prelude-val">None
 <a href=#188 id=188 data-nosnippet>188</a>                </span>}
@@ -196,7 +196,7 @@
 <a href=#196 id=196 data-nosnippet>196</a>        <span class="prelude-val">None</span>,
 <a href=#197 id=197 data-nosnippet>197</a>        |start_event, fail_event, latency| {
 <a href=#198 id=198 data-nosnippet>198</a>            <span class="kw">if </span>start_event.contract_id == fail_event.contract_id {
-<a href=#199 id=199 data-nosnippet>199</a>                <span class="prelude-val">Some</span>(latency.as_millis() <span class="kw">as </span>u64)
+<a href=#199 id=199 data-nosnippet>199</a>                <span class="prelude-val">Some</span>(latency.as_micros() <span class="kw">as </span>u64)
 <a href=#200 id=200 data-nosnippet>200</a>            } <span class="kw">else </span>{
 <a href=#201 id=201 data-nosnippet>201</a>                <span class="prelude-val">None
 <a href=#202 id=202 data-nosnippet>202</a>            </span>}
@@ -231,7 +231,7 @@
 <a href=#231 id=231 data-nosnippet>231</a>                <span class="kw">if </span>start_event.payment_hash == success_event.payment_hash {
 <a href=#232 id=232 data-nosnippet>232</a>                    start_event
 <a href=#233 id=233 data-nosnippet>233</a>                        .fee()
-<a href=#234 id=234 data-nosnippet>234</a>                        .map(|fee| (latency.as_millis() <span class="kw">as </span>u64, fee))
+<a href=#234 id=234 data-nosnippet>234</a>                        .map(|fee| (latency.as_micros() <span class="kw">as </span>u64, fee))
 <a href=#235 id=235 data-nosnippet>235</a>                } <span class="kw">else </span>{
 <a href=#236 id=236 data-nosnippet>236</a>                    <span class="prelude-val">None
 <a href=#237 id=237 data-nosnippet>237</a>                </span>}
@@ -245,7 +245,7 @@
 <a href=#245 id=245 data-nosnippet>245</a>        <span class="prelude-val">None</span>,
 <a href=#246 id=246 data-nosnippet>246</a>        |start_event, fail_event, latency| {
 <a href=#247 id=247 data-nosnippet>247</a>            <span class="kw">if </span>start_event.payment_hash == fail_event.payment_hash {
-<a href=#248 id=248 data-nosnippet>248</a>                <span class="prelude-val">Some</span>(latency.as_millis() <span class="kw">as </span>u64)
+<a href=#248 id=248 data-nosnippet>248</a>                <span class="prelude-val">Some</span>(latency.as_micros() <span class="kw">as </span>u64)
 <a href=#249 id=249 data-nosnippet>249</a>            } <span class="kw">else </span>{
 <a href=#250 id=250 data-nosnippet>250</a>                <span class="prelude-val">None
 <a href=#251 id=251 data-nosnippet>251</a>            </span>}
