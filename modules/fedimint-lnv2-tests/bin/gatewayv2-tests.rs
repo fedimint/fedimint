@@ -632,9 +632,11 @@ async fn test_restart_with_send_in_flight(
 
     lnd.await_hold_invoice_accepted(payment_hash).await?;
 
-    let gw_v2_restarted = gw_v2.restart(process_mgr).await?;
+    gw_v2.stop().await?;
 
     lnd.settle_hold_invoice(preimage, payment_hash).await?;
+
+    let gw_v2_restarted = gw_v2.restart(process_mgr).await?;
 
     let state = send_task.await??;
 

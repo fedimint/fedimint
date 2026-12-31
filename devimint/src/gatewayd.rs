@@ -1271,11 +1271,16 @@ impl Gatewayd {
         }
     }
 
-    /// Stops the gateway and starts it again on the same data directory.
-    /// Returns the handle of the new process, which lives as long as that
-    /// handle does.
+    /// Stops the gateway, leaving its data directory in place.
+    pub async fn stop(&self) -> Result<()> {
+        self.process.terminate().await
+    }
+
+    /// Stops the gateway, unless [`Self::stop`] already has, and starts it
+    /// again on the same data directory. Returns the handle of the new
+    /// process, which lives as long as that handle does.
     pub async fn restart(&self, process_mgr: &ProcessManager) -> Result<Self> {
-        self.process.terminate().await?;
+        self.stop().await?;
 
         Self::new_inner(process_mgr, self.ln.clone(), self.gateway_index, self.v2).await
     }
