@@ -1,8 +1,8 @@
 # gatewaydv2
 
 The gateway is a single container image, published with every Fedimint
-release under its release tag, starting with `fedimint/gatewaydv2:v0.14.0`.
-`docker-compose.yml` in this directory pins that tag and runs it beside a
+release: `fedimint/gatewaydv2:latest`, or a release tag for a reproducible
+deploy. `docker-compose.yml` in this directory runs it beside a
 pruned bitcoind and a Caddy reverse proxy for the public client API: persist
 `/data` in a volume, publish the LDK Lightning P2P port `9735` so peers can
 connect, and configure it through the environment variables the compose file
