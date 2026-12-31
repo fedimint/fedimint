@@ -41,7 +41,7 @@ use fedimint_logging::{LOG_GATEWAY, TracingSetup};
 use ldk_node::lightning::ln::msgs::SocketAddress;
 #[cfg(not(any(target_env = "msvc", target_os = "ios", target_os = "android")))]
 use tikv_jemallocator::Jemalloc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{info, warn};
 
 #[cfg(not(any(target_env = "msvc", target_os = "ios", target_os = "android")))]
@@ -174,6 +174,7 @@ fn main() -> anyhow::Result<()> {
             INVOICE_RATE_LIMIT_BURST,
             INVOICE_RATE_LIMIT_PER_SECOND,
         )),
+        trailer_failed: Arc::new(Notify::new()),
     };
 
     // 5. Bring every joined federation's client up, each spawning its own trailers,
@@ -188,22 +189,24 @@ fn main() -> anyhow::Result<()> {
     let admin = cli::run(state.clone())?;
     let public = run_public(state.clone())?;
     let node = state.node.clone();
+    let trailer_failed = state.trailer_failed.clone();
 
     let ldk_events = runtime.spawn(state.process_ldk_events());
     let admin = runtime.spawn(admin);
     let public = runtime.spawn(public);
 
     // 7. Block main until SIGTERM or until one of the tasks ends, which none of
-    //    them does on its own: a gateway that lost its LDK event loop no longer
-    //    settles payments, so it exits for its supervisor to restart it instead of
-    //    serving on. Either way, stop the node while its background tasks still
-    //    run: dropping it later, during runtime teardown, would find them gone and
-    //    trip ldk-node's shutdown assertion. The runtime drop then aborts the
-    //    remaining tasks.
+    //    them does on its own: a gateway that lost its LDK event loop or a
+    //    federation's receive trailer no longer settles payments, so it exits for
+    //    its supervisor to restart it instead of serving on. Either way, stop the
+    //    node while its background tasks still run: dropping it later, during
+    //    runtime teardown, would find them gone and trip ldk-node's shutdown
+    //    assertion. The runtime drop then aborts the remaining tasks.
     let outcome = runtime.block_on(async {
         tokio::select! {
             () = shutdown_signal() => Ok(()),
             _ = ldk_events => Err(anyhow!("The LDK event loop ended")),
+            () = trailer_failed.notified() => Err(anyhow!("A receive trailer ended")),
             _ = admin => Err(anyhow!("The admin socket server ended")),
             _ = public => Err(anyhow!("The public API server ended")),
         }

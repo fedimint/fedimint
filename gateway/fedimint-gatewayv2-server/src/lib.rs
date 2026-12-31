@@ -25,6 +25,7 @@ pub mod trailer;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -62,14 +63,14 @@ use fedimint_lnv2_common::gateway_api::{
 };
 use fedimint_lnv2_common::{Bolt11InvoiceDescription, LightningInvoice};
 use fedimint_logging::LOG_GATEWAY;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use lightning::routing::router::RouteParametersConfig;
 use lightning::types::payment::{PaymentHash, PaymentPreimage};
 use lightning_invoice::{
     Bolt11Invoice, Bolt11InvoiceDescription as LdkBolt11InvoiceDescription, Description,
 };
 use reqwest::StatusCode;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{info, warn};
 
 use crate::client::GatewayClientFactory;
@@ -207,6 +208,11 @@ pub struct AppState {
     /// Limits unauthenticated invoice creation, which burns CPU on contract
     /// verification and creates state on the Lightning node.
     pub invoice_rate_limiter: Arc<TokenBucketRateLimiter>,
+
+    /// Notified when a federation's receive trailer panics, which `main`
+    /// waits on to end the daemon: without its trailer a federation's
+    /// receives are funded but never settled on the Lightning node.
+    pub trailer_failed: Arc<Notify>,
 }
 
 impl AppState {
@@ -260,10 +266,19 @@ impl AppState {
     /// HTLCs as receives reach a terminal state; the analytics trailer mirrors
     /// the payment events into SQLite.
     fn spawn_trailers(&self, federation_id: FederationId, client: &ClientHandleArc) {
-        client.task_group().spawn_cancellable(
-            "gatewayv2 receive trailer",
-            trailer::run(self.clone(), federation_id, client.clone()),
-        );
+        let trailer = trailer::run(self.clone(), federation_id, client.clone());
+
+        let trailer_failed = self.trailer_failed.clone();
+
+        // The trailer persists its cursor only past the events it settled, so
+        // the restart that follows replays the one it panicked on.
+        client
+            .task_group()
+            .spawn_cancellable("gatewayv2 receive trailer", async move {
+                if AssertUnwindSafe(trailer).catch_unwind().await.is_err() {
+                    trailer_failed.notify_one();
+                }
+            });
 
         client.task_group().spawn_cancellable(
             "gatewayv2 analytics trailer",
