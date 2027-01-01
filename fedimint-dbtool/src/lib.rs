@@ -226,7 +226,7 @@ impl FedimintDBTool {
             } => {
                 let prefix = resolve_hex_source(prefix.as_deref(), prefix_file.as_deref())?;
                 let rocksdb = open_db(options).await;
-                let mut dbtx = rocksdb.begin_transaction().await;
+                let mut dbtx = rocksdb.begin_transaction_nc().await;
                 let prefix_iter = dbtx
                     .raw_find_by_prefix(&prefix)
                     .await?
@@ -235,7 +235,6 @@ impl FedimintDBTool {
                 for (key, value) in prefix_iter {
                     print_kv(&key, &value);
                 }
-                dbtx.commit_tx().await;
             }
             DbCommand::Write {
                 key,
@@ -254,7 +253,7 @@ impl FedimintDBTool {
                 dbtx.raw_insert_bytes(&key, &value)
                     .await
                     .expect("Error inserting entry into RocksDb");
-                dbtx.commit_tx().await;
+                dbtx.commit_tx_result().await?;
             }
             DbCommand::Delete { key, key_file } => {
                 let key = resolve_hex_source(key.as_deref(), key_file.as_deref())?;
@@ -263,7 +262,7 @@ impl FedimintDBTool {
                 dbtx.raw_remove_entry(&key)
                     .await
                     .expect("Error removing entry from RocksDb");
-                dbtx.commit_tx().await;
+                dbtx.commit_tx_result().await?;
             }
             DbCommand::Dump {
                 cfg_dir,
@@ -317,7 +316,7 @@ impl FedimintDBTool {
                 let rocksdb = open_db(options).await;
                 let mut dbtx = rocksdb.begin_transaction().await;
                 dbtx.raw_remove_by_prefix(&prefix).await?;
-                dbtx.commit_tx().await;
+                dbtx.commit_tx_result().await?;
             }
         }
 

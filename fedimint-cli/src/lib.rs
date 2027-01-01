@@ -1302,7 +1302,8 @@ impl FedimintCli {
                 auth: auth.as_str().to_string(),
             },
         )
-        .await;
+        .await
+        .map_err_cli()?;
 
         eprintln!("Admin credentials verified and saved successfully.");
         Ok(CliOutput::Raw(json!({

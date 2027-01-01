@@ -6,7 +6,7 @@
 use std::fmt;
 
 use fedimint_client::db::DbKeyPrefix as ClientDbKeyPrefix;
-use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
+use fedimint_core::db::{Database, DatabaseResult, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::{PeerId, impl_db_record};
 use serde::{Deserialize, Serialize};
@@ -81,11 +81,11 @@ pub async fn load_admin_creds(db: &Database) -> Option<StoredAdminCreds> {
 }
 
 /// Store admin credentials in the CLI database
-pub async fn store_admin_creds(db: &Database, creds: &StoredAdminCreds) {
+pub async fn store_admin_creds(db: &Database, creds: &StoredAdminCreds) -> DatabaseResult<()> {
     let cli_db = cli_database(db);
     let mut dbtx = cli_db.begin_transaction().await;
     dbtx.insert_entry(&AdminCredsKey, creds).await;
-    dbtx.commit_tx().await;
+    dbtx.commit_tx_result().await
 }
 
 #[cfg(test)]
