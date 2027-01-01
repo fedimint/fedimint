@@ -2073,20 +2073,20 @@ async fn test_accounts(dev_fed: &DevJitFed) -> anyhow::Result<()> {
     .run()
     .await?;
 
-    // Wait on the total so notes restored into the wrong account still end
-    // the wait and fail the per-account check below instead of hanging.
-    let expected_total = expected.values().sum::<u64>();
-
-    while account_balances(&restored).await?.values().sum::<u64>() < expected_total {
-        info!("Waiting for the recovery to complete...");
-        cmd!(restored, "dev", "wait", "1").out_json().await?;
-    }
-
-    let recovered = account_balances(&restored).await?;
+    // Restore finishes the scan, but MintV2 still has to fetch signatures
+    // for each account. Keep the client running until those requests settle.
+    let wait = cmd!(restored, "dev", "wait-complete", "--timeout", "60")
+        .run()
+        .await;
+    let recovered = account_balances(&restored).await;
+    wait.with_context(|| {
+        format!("Account recovery failed: expected {expected:?} msats, recovered {recovered:?}")
+    })?;
+    let recovered = recovered?;
 
     ensure!(
         recovered == expected,
-        "the recovered balances differ from the original ones: {recovered:?} vs {expected:?}"
+        "account recovery finished with incorrect balances: expected {expected:?} msats, recovered {recovered:?}"
     );
 
     info!("Spending the recovered secondary balance...");

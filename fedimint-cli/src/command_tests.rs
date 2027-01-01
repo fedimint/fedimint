@@ -54,6 +54,26 @@ fn dev_wait_preserves_optional_and_finite_durations() {
     }
 }
 
+#[test]
+fn dev_wait_complete_accepts_an_optional_timeout_in_seconds() {
+    let command = ["fedimint-cli", "dev", "wait-complete"];
+    for (args, expected) in [
+        (vec![], None),
+        (vec!["--timeout", "60"], Some(Duration::from_secs(60))),
+        (vec!["--timeout", "0.5"], Some(Duration::from_millis(500))),
+    ] {
+        let opts = Opts::try_parse_from(command.into_iter().chain(args))
+            .expect("valid wait-complete arguments");
+        match opts.command {
+            Command::Dev(DevCmd::WaitComplete { timeout }) => assert_eq!(timeout, expected),
+            _ => panic!("expected dev wait-complete"),
+        }
+    }
+    for invalid in ["-1", "NaN", "inf"] {
+        assert!(Opts::try_parse_from(command.into_iter().chain(["--timeout", invalid])).is_err());
+    }
+}
+
 /// Build a CLI with no database so local commands cannot accidentally open one.
 fn local_cli() -> FedimintCli {
     let mut cli_args = Opts::try_parse_from(["fedimint-cli", "version-hash"]).expect("valid CLI");

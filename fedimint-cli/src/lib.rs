@@ -1647,11 +1647,7 @@ impl FedimintCli {
             }
             DevCmd::WaitBlockCount { count: target } => self.wait_block_count(&cli, target).await,
 
-            DevCmd::WaitComplete => {
-                let client = self.client_open(&cli).await?;
-                client.wait_for_all_active_state_machines().await;
-                Ok(CliOutput::Raw(serde_json::Value::Null))
-            }
+            DevCmd::WaitComplete { timeout } => self.wait_complete(&cli, timeout).await,
             DevCmd::Wait { seconds } => self.wait_with_networking(&cli, seconds).await,
             DevCmd::Decode { decode_type } => self.handle_decode(&cli, decode_type).await,
             DevCmd::Encode { encode_type } => command_encoding::handle_encode(encode_type),
