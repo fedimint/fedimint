@@ -14,13 +14,12 @@ use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::module::{Amounts, ModuleConsensusVersion};
 use fedimint_core::secp256k1::Keypair;
 use fedimint_core::task::sleep;
-use fedimint_core::txoproof::TxOutProof;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_core::{OutPoint, TransactionId};
 use fedimint_logging::LOG_CLIENT_MODULE_WALLET;
 use fedimint_wallet_common::WalletInput;
 use fedimint_wallet_common::tweakable::Tweakable;
-use fedimint_wallet_common::txoproof::PegInProof;
+use fedimint_wallet_common::txoproof::{PegInProof, PegInProofError};
 use tracing::{debug, instrument, trace, warn};
 
 use crate::WalletClientContext;
@@ -82,12 +81,12 @@ impl State for DepositStateMachine {
                         global_context.clone(),
                         waiting_state.clone(),
                     ),
-                    move |dbtx, txout_proof, old_state| {
+                    move |dbtx, pegin_proof_and_version, old_state| {
                         Box::pin(transition_btc_tx_confirmed(
                             dbtx,
                             global_context.clone(),
                             old_state,
-                            txout_proof,
+                            pegin_proof_and_version,
                         ))
                     },
                 )]
@@ -203,7 +202,8 @@ async fn await_btc_transaction_confirmed(
     context: WalletClientContext,
     global_context: DynGlobalClientContext,
     waiting_state: WaitingForConfirmationsDepositState,
-) -> (TxOutProof, ModuleConsensusVersion) {
+) -> (PegInProof, ModuleConsensusVersion) {
+    let txid = waiting_state.btc_transaction.compute_txid();
     loop {
         // TODO: make everything subscriptions
         // Wait for confirmation
@@ -221,11 +221,7 @@ async fn await_btc_transaction_confirmed(
         };
         debug!(consensus_block_count, "Fetched consensus block count");
 
-        let confirmation_block_count = match context
-            .rpc
-            .get_tx_block_height(&waiting_state.btc_transaction.compute_txid())
-            .await
-        {
+        let confirmation_block_count = match context.rpc.get_tx_block_height(&txid).await {
             Ok(Some(confirmation_height)) => Some(confirmation_height + 1),
             Ok(None) => None,
             Err(e) => {
@@ -251,11 +247,7 @@ async fn await_btc_transaction_confirmed(
         }
 
         // Get txout proof
-        let txout_proof = match context
-            .rpc
-            .get_txout_proof(waiting_state.btc_transaction.compute_txid())
-            .await
-        {
+        let txout_proof = match context.rpc.get_txout_proof(txid).await {
             Ok(txout_proof) => txout_proof,
             Err(e) => {
                 warn!("Failed to fetch transaction proof: {}", e.fmt_compact());
@@ -266,6 +258,45 @@ async fn await_btc_transaction_confirmed(
 
         debug!(proof_block_hash = ?txout_proof.block_header.block_hash(), "Generated merkle proof");
 
+        // Validate before leaving the await loop. A well-formed proof for a
+        // different transaction fails with TransactionNotInProof; the Bitcoin
+        // backend is federation suggested by default, so treat that as retryable
+        // rather than panicking the deposit transition (and the whole client
+        // executor with it). Output-index / output-count errors come from our
+        // own deposit state and cannot heal by re-fetching, so fail loudly.
+        let pegin_proof = match PegInProof::new(
+            txout_proof,
+            waiting_state.btc_transaction.clone(),
+            waiting_state.out_idx,
+            waiting_state.tweak_key.public_key(),
+        ) {
+            Ok(pegin_proof) => pegin_proof,
+            Err(PegInProofError::TransactionNotInProof) => {
+                warn!(
+                    target: LOG_CLIENT_MODULE_WALLET,
+                    %txid,
+                    out_idx = waiting_state.out_idx,
+                    "Bitcoin backend returned a proof that does not cover this deposit; retrying"
+                );
+                sleep(TRANSACTION_STATUS_FETCH_INTERVAL).await;
+                continue;
+            }
+            Err(
+                error @ (PegInProofError::OutputIndexOutOfRange(..)
+                | PegInProofError::TooManyTransactionOutputs),
+            ) => {
+                panic!(
+                    "Deposit state is inconsistent with its bitcoin transaction \
+                     (txid={txid}, out_idx={}): {}",
+                    waiting_state.out_idx,
+                    error.fmt_compact()
+                );
+            }
+            Err(PegInProofError::ScriptDoesNotMatch) => {
+                unreachable!("PegInProof::new does not return ScriptDoesNotMatch")
+            }
+        };
+
         let consensus_version = match global_context.module_api().module_consensus_version().await {
             Ok(version) => version,
             Err(e) => {
@@ -275,7 +306,7 @@ async fn await_btc_transaction_confirmed(
             }
         };
 
-        return (txout_proof, consensus_version);
+        return (pegin_proof, consensus_version);
     }
 }
 
@@ -283,20 +314,12 @@ pub(crate) async fn transition_btc_tx_confirmed(
     dbtx: &mut ClientSMDatabaseTransaction<'_, '_>,
     global_context: DynGlobalClientContext,
     old_state: DepositStateMachine,
-    (txout_proof, consensus_version): (TxOutProof, ModuleConsensusVersion),
+    (pegin_proof, consensus_version): (PegInProof, ModuleConsensusVersion),
 ) -> DepositStateMachine {
     let DepositStates::WaitingForConfirmations(awaiting_confirmation_state) = old_state.state
     else {
         panic!("Invalid previous state")
     };
-
-    let pegin_proof = PegInProof::new(
-        txout_proof,
-        awaiting_confirmation_state.btc_transaction.clone(),
-        awaiting_confirmation_state.out_idx,
-        awaiting_confirmation_state.tweak_key.public_key(),
-    )
-    .expect("TODO: handle API returning faulty proofs");
 
     let amount = Amounts::new_bitcoin(pegin_proof.tx_output().value.into());
 
