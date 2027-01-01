@@ -28,9 +28,10 @@ use fedimint_gateway_common::{
     PaymentSummaryPayload, PaymentSummaryResponse, PeginFromOnchainPayload, RECEIVE_ECASH_ENDPOINT,
     ReceiveEcashPayload, ReceiveEcashResponse, SEND_ONCHAIN_ENDPOINT, SET_CHANNEL_FEES_ENDPOINT,
     SET_FEES_ENDPOINT, SET_PAYMENT_POLICY_ENDPOINT, SPEND_ECASH_ENDPOINT, STOP_ENDPOINT,
-    SendOnchainRequest, SetChannelFeesRequest, SetFeesPayload, SetMnemonicPayload,
-    SetPaymentPolicyPayload, SpendEcashPayload, SpendEcashResponse, WITHDRAW_ENDPOINT,
-    WITHDRAW_TO_ONCHAIN_ENDPOINT, WithdrawPayload, WithdrawResponse, WithdrawToOnchainPayload,
+    SendOnchainOutcome, SendOnchainRequest, SetChannelFeesRequest, SetFeesPayload,
+    SetMnemonicPayload, SetPaymentPolicyPayload, SpendEcashPayload, SpendEcashResponse,
+    WITHDRAW_ENDPOINT, WITHDRAW_TO_ONCHAIN_ENDPOINT, WithdrawPayload, WithdrawResponse,
+    WithdrawToOnchainPayload,
 };
 use fedimint_ln_common::Method;
 use fedimint_ln_common::client::GatewayApi;
@@ -320,7 +321,37 @@ pub async fn send_onchain(
     payload: SendOnchainRequest,
 ) -> ServerResult<Txid> {
     client
-        .request(base_url, Method::POST, SEND_ONCHAIN_ENDPOINT, Some(payload))
+        .request(
+            base_url,
+            Method::POST,
+            SEND_ONCHAIN_ENDPOINT,
+            Some(SendOnchainRequest {
+                report_refusal: false,
+                ..payload
+            }),
+        )
+        .await
+}
+
+/// Like [`send_onchain`], but tells a send that was refused before anything
+/// was broadcast from one whose outcome is unknown, which stays an error.
+///
+/// A gateway that predates this answers a refusal with an error too.
+pub async fn try_send_onchain(
+    client: &GatewayApi,
+    base_url: &SafeUrl,
+    payload: SendOnchainRequest,
+) -> ServerResult<SendOnchainOutcome> {
+    client
+        .request(
+            base_url,
+            Method::POST,
+            SEND_ONCHAIN_ENDPOINT,
+            Some(SendOnchainRequest {
+                report_refusal: true,
+                ..payload
+            }),
+        )
         .await
 }
 

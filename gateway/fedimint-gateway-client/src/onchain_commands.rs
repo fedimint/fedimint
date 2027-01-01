@@ -58,6 +58,7 @@ impl OnchainCommands {
                         address,
                         amount,
                         fee_rate_sats_per_vbyte,
+                        report_refusal: false,
                     },
                 )
                 .await?;

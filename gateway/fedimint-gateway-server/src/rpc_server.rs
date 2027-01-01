@@ -8,6 +8,7 @@ use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use bitcoin::Txid;
 use bitcoin::hashes::sha256;
 use fedimint_core::config::FederationId;
 use fedimint_core::task::TaskGroup;
@@ -28,11 +29,12 @@ use fedimint_gateway_common::{
     PayOfferPayload, PaymentLogPayload, PaymentSummaryPayload, PeginFromOnchainPayload,
     RECEIVE_ECASH_ENDPOINT, ReceiveEcashPayload, SEND_ONCHAIN_ENDPOINT, SET_CHANNEL_FEES_ENDPOINT,
     SET_FEES_ENDPOINT, SET_PAYMENT_POLICY_ENDPOINT, SPEND_ECASH_ENDPOINT, STOP_ENDPOINT,
-    SendOnchainRequest, SetChannelFeesRequest, SetFeesPayload, SetMnemonicPayload,
-    SetPaymentPolicyPayload, SpendEcashPayload, V1_API_ENDPOINT, WITHDRAW_ENDPOINT,
-    WITHDRAW_TO_ONCHAIN_ENDPOINT, WithdrawPayload, WithdrawToOnchainPayload,
+    SendOnchainOutcome, SendOnchainRequest, SetChannelFeesRequest, SetFeesPayload,
+    SetMnemonicPayload, SetPaymentPolicyPayload, SpendEcashPayload, V1_API_ENDPOINT,
+    WITHDRAW_ENDPOINT, WITHDRAW_TO_ONCHAIN_ENDPOINT, WithdrawPayload, WithdrawToOnchainPayload,
 };
 use fedimint_gateway_ui::IAdminGateway;
+use fedimint_lightning::LightningRpcError;
 use fedimint_lightning::ldk::MnemonicSource;
 use fedimint_ln_common::gateway_endpoint_constants::{
     GET_GATEWAY_ID_ENDPOINT, PAY_INVOICE_ENDPOINT,
@@ -50,7 +52,7 @@ use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 use tracing::{info, instrument, warn};
 
-use crate::error::{GatewayError, LnurlError, PublicGatewayError};
+use crate::error::{AdminGatewayError, GatewayError, LnurlError, PublicGatewayError};
 use crate::iroh_server::{Handlers, start_iroh_endpoint};
 use crate::{Gateway, GatewayState};
 
@@ -789,8 +791,28 @@ async fn send_onchain(
     Extension(gateway): Extension<Arc<Gateway>>,
     Json(payload): Json<SendOnchainRequest>,
 ) -> Result<Json<serde_json::Value>, GatewayError> {
-    let txid = gateway.handle_send_onchain_msg(payload).await?;
-    Ok(Json(json!(txid)))
+    let report_refusal = payload.report_refusal;
+    let result = gateway.handle_send_onchain_msg(payload).await;
+    Ok(Json(json!(send_onchain_outcome(result, report_refusal)?)))
+}
+
+/// Turns a refusal into an answer for callers that asked for it, and leaves
+/// every other failure an error.
+fn send_onchain_outcome(
+    result: Result<Txid, AdminGatewayError>,
+    report_refusal: bool,
+) -> Result<SendOnchainOutcome, AdminGatewayError> {
+    match result {
+        Err(AdminGatewayError::Lightning(LightningRpcError::OnchainSendRefused {
+            failure_reason,
+        })) if report_refusal => {
+            warn!(target: LOG_GATEWAY, %failure_reason, "Refused onchain send");
+            Ok(SendOnchainOutcome::Refused {
+                refused: failure_reason,
+            })
+        }
+        result => result.map(SendOnchainOutcome::Sent),
+    }
 }
 
 #[instrument(target = LOG_GATEWAY, skip_all, err)]

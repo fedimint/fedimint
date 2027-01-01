@@ -91,6 +91,10 @@ pub enum LightningRpcError {
     // persisted in gateway client state machines: only append new variants.
     #[error("HTLC completion cannot reach the requested outcome: {failure_reason}")]
     HtlcCompletionRejected { failure_reason: String },
+    /// Only for failures after which the transaction is certain not to have
+    /// been broadcast. Anything less certain is `FailedToWithdrawOnchain`.
+    #[error("Refused to send funds on-chain: {failure_reason}")]
+    OnchainSendRefused { failure_reason: String },
 }
 
 /// Represents an active connection to the lightning node.

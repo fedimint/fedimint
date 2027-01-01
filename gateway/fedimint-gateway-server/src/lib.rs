@@ -1997,6 +1997,7 @@ impl Gateway {
             address: address.into_unchecked(),
             amount: payload.amount,
             fee_rate_sats_per_vbyte: payload.fee_rate_sats_per_vbyte,
+            report_refusal: false,
         };
         let txid = self.handle_send_onchain_msg(send_onchain).await?;
 
@@ -3003,7 +3004,11 @@ impl IAdminGateway for Gateway {
 
     /// Send funds from the gateway's lightning node on-chain wallet.
     async fn handle_send_onchain_msg(&self, payload: SendOnchainRequest) -> AdminResult<Txid> {
-        let context = self.get_lightning_context().await?;
+        let context = self.get_lightning_context().await.map_err(|e| {
+            LightningRpcError::OnchainSendRefused {
+                failure_reason: e.to_string(),
+            }
+        })?;
         let response = context.lnrpc.send_onchain(payload.clone()).await?;
         let txid =
             Txid::from_str(&response.txid).map_err(|e| AdminGatewayError::WithdrawError {

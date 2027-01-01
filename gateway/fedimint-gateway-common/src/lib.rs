@@ -672,6 +672,27 @@ pub struct SendOnchainRequest {
     pub address: Address<NetworkUnchecked>,
     pub amount: BitcoinAmountOrAll,
     pub fee_rate_sats_per_vbyte: u64,
+    /// Answer a send that was refused before anything was broadcast with
+    /// [`SendOnchainOutcome::Refused`] instead of an error, so the caller can
+    /// tell it from a send whose outcome is unknown. Gateways that predate
+    /// this field ignore it and answer every failure with an error.
+    #[serde(default)]
+    pub report_refusal: bool,
+}
+
+/// What became of a [`SendOnchainRequest`] that asked to `report_refusal`.
+///
+/// An error in place of an outcome means the gateway cannot tell whether the
+/// transaction was broadcast.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SendOnchainOutcome {
+    /// The lightning node accepted the send. Encoded as the bare txid, which
+    /// is also what a gateway without support for `report_refusal` answers.
+    Sent(bitcoin::Txid),
+    /// Nothing was broadcast, and this request will not broadcast anything
+    /// later. It says nothing about earlier requests.
+    Refused { refused: String },
 }
 
 impl fmt::Display for SendOnchainRequest {
