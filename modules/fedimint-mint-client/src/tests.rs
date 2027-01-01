@@ -199,6 +199,24 @@ fn decoding_empty_oob_notes_fails() {
     assert!(res.is_err(), "An empty OOB notes string should not parse");
 }
 
+#[test]
+fn decoding_oob_notes_whose_total_overflows_fails() {
+    let note = SpendableNote::consensus_decode_hex("a5dd3ebacad1bc48bd8718eed5a8da1d68f91323bef2848ac4fa2e6f8eed710f3178fd4aef047cc234e6b1127086f33cc408b39818781d9521475360de6b205f3328e490a6d99d5e2553a4553207c8bd", &ModuleRegistry::default()).unwrap();
+    // Each note fits in an amount on its own, but their sum does not
+    let tier = Amount::from_msats(u64::MAX / 2 + 1);
+    let notes = vec![(tier, note), (tier, note)]
+        .into_iter()
+        .collect::<TieredMulti<_>>();
+    let oob_notes_string = OOBNotes::new(FederationId::dummy().to_prefix(), notes).to_string();
+
+    let res = oob_notes_string.parse::<OOBNotes>();
+
+    assert!(
+        res.is_err(),
+        "OOB notes whose value does not fit in an amount should not parse"
+    );
+}
+
 fn test_roundtrip_serialize_str<T, F>(data: T, assertions: F)
 where
     T: FromStr + Display + crate::Encodable + crate::Decodable,
