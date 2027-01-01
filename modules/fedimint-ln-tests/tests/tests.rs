@@ -12,7 +12,9 @@ use fedimint_client::transaction::{
 use fedimint_client::{Client, ClientHandleArc};
 use fedimint_client_module::error::OperationLookupError;
 use fedimint_client_module::oplog::OperationLogEntry;
+use fedimint_core::config::ClientModuleConfig;
 use fedimint_core::core::{Account, IntoDynInstance, OperationId};
+use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::module::{AmountUnit, Amounts, CommonModuleInit as _};
 use fedimint_core::util::backoff_util::aggressive_backoff_long;
 use fedimint_core::util::{BoxStream, NextOrPending, retry};
@@ -34,6 +36,7 @@ use fedimint_ln_client::{
     PayType, PaymentInfo, PaymentInfoError, ReceivingKey, ReclaimLnReceiveError,
     SpendableAmountError, create_incoming_contract_output,
 };
+use fedimint_ln_common::config::LightningClientConfig;
 use fedimint_ln_common::contracts::incoming::IncomingContractOffer;
 use fedimint_ln_common::contracts::{EncryptedPreimage, PreimageKey};
 use fedimint_ln_common::{
@@ -1597,6 +1600,122 @@ async fn peer_availability_reports_the_offline_peer() -> anyhow::Result<()> {
         let report = client.api().peer_availability(peer).await?;
         assert_eq!(report.windows[0].peers[&offline], 0, "{peer}: {report:?}");
     }
+
+    Ok(())
+}
+
+/// An incoming contract worth less than the federation fee to claim it must
+/// end in `Canceled(Uneconomical)` rather than panicking inside the state
+/// machine executor and shutting down the whole client.
+#[tokio::test(flavor = "multi_thread")]
+async fn uneconomical_incoming_contract_does_not_wedge_the_client() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_degraded().await;
+
+    // `LightningInit` hardcodes zero fees in test config generation, so give
+    // the clients a config with a non-zero `contract_input` fee (and keep both
+    // clients on the same config so internal-payment markers match).
+    let mut client_config = fed.new_client().await.config().await;
+    for (&module_id, module_cfg) in &mut client_config.modules {
+        if module_cfg.kind() == &LightningCommonInit::KIND {
+            let mut ln_cfg = module_cfg.cast::<LightningClientConfig>()?.clone();
+            ln_cfg.fee_consensus.contract_input = sats(10);
+            *module_cfg = ClientModuleConfig::from_typed(
+                module_id,
+                LightningCommonInit::KIND,
+                module_cfg.version,
+                ln_cfg,
+            );
+        }
+    }
+
+    let receiver = fed
+        .new_client_with(client_config.clone(), MemDatabase::new().into(), None)
+        .await;
+    let sender = fed
+        .new_client_with(client_config, MemDatabase::new().into(), None)
+        .await;
+
+    sender
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(10_000), AmountUnit::BITCOIN)
+        .await;
+
+    let receiver_ln = receiver.get_first_module::<LightningClientModule>()?;
+    assert_eq!(
+        receiver.get_balance_for_btc(Account::Primary).await?,
+        Amount::ZERO
+    );
+
+    // 1 sat is below the 10 sat `contract_input` claim fee, so claiming
+    // requires topping up from the receiver's empty wallet.
+    let (dust_op, dust_invoice, _) = receiver_ln
+        .create_bolt11_invoice(
+            sats(1),
+            Bolt11InvoiceDescription::Direct(Description::new("dust-invoice".to_string())?),
+            None,
+            (),
+            None,
+        )
+        .await?;
+    let mut dust_sub = receiver_ln
+        .subscribe_ln_receive(dust_op)
+        .await?
+        .into_stream();
+    assert_eq!(dust_sub.ok().await?, LnReceiveState::Created);
+    assert_matches!(
+        dust_sub.ok().await?,
+        LnReceiveState::WaitingForPayment { .. }
+    );
+
+    pay_invoice(&sender, dust_invoice, None).await?;
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), dust_sub.ok()).await??,
+        LnReceiveState::Canceled {
+            reason: LightningReceiveError::Uneconomical,
+        }
+    );
+
+    // Verify the client's state machine executor is still alive and can claim a
+    // subsequent normal invoice.
+    let (good_op, good_invoice, _) = receiver_ln
+        .create_bolt11_invoice(
+            sats(100),
+            Bolt11InvoiceDescription::Direct(Description::new("claimable-invoice".to_string())?),
+            None,
+            (),
+            None,
+        )
+        .await?;
+    let mut good_sub = receiver_ln
+        .subscribe_ln_receive(good_op)
+        .await?
+        .into_stream();
+    assert_eq!(good_sub.ok().await?, LnReceiveState::Created);
+    assert_matches!(
+        good_sub.ok().await?,
+        LnReceiveState::WaitingForPayment { .. }
+    );
+
+    pay_invoice(&sender, good_invoice, None).await?;
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), good_sub.ok()).await??,
+        LnReceiveState::Funded
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), good_sub.ok()).await??,
+        LnReceiveState::AwaitingFunds
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), good_sub.ok()).await??,
+        LnReceiveState::Claimed
+    );
+    assert_eq!(
+        receiver.get_balance_for_btc(Account::Primary).await?,
+        sats(90)
+    );
 
     Ok(())
 }
