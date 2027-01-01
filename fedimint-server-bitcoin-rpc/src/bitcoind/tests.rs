@@ -50,6 +50,43 @@ async fn ibd_uses_core_flag_not_nearly_complete_verification_progress() {
     server.await.unwrap();
 }
 
+/// libbitcoin-server answers JSON-RPC calls with `Transfer-Encoding: chunked`
+/// and no `Content-Length`. An HTTP/1.1 client has to accept that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_chunked_responses() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url: SafeUrl = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let server = spawn("core-test-http", async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !String::from_utf8_lossy(&request).contains("getblockcount") {
+            let mut chunk = [0; 4096];
+            let len = socket.read(&mut chunk).await.unwrap();
+            assert_ne!(len, 0, "request ended before method");
+            request.extend_from_slice(&chunk[..len]);
+        }
+        // The body is split in the middle of the number
+        let (first, second) = (r#"{"result":1"#, r#"00,"error":null,"id":1}"#);
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",
+                    first.len(),
+                    second.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let rpc = BitcoindClient::new("user".to_owned(), "pass".to_owned(), &url).unwrap();
+    // The node reports the height of the last block, the client returns the count
+    assert_eq!(rpc.get_block_count().await.unwrap(), 101);
+    server.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn already_in_chain_is_success() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
