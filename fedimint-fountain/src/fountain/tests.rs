@@ -1,4 +1,5 @@
 use assert_matches::assert_matches;
+use fedimint_core::encoding::MAX_DECODE_SIZE;
 
 use super::{Decoder, Encoder, EncodingMetadata, Error, Fragment, fragment_length};
 
@@ -78,4 +79,56 @@ fn test_empty_decoder_empty_fragment() {
         decoder.receive(fragment.clone()),
         Err(Error::InvalidFragment)
     );
+}
+
+#[test]
+fn test_decoder_rejects_metadata_no_encoder_produces() {
+    // A one byte message is never split into more than one fragment.
+    let fragment = Fragment {
+        meta: EncodingMetadata::new(u32::MAX as usize, 1, [0; 4]),
+        index: 0,
+        data: vec![0],
+    };
+
+    assert_matches!(
+        Decoder::default().receive(fragment),
+        Err(Error::InvalidFragment)
+    );
+
+    // Splitting 6 bytes into 4 fragments needs fragments of 2 bytes, but
+    // then the encoder only produces 3 fragments.
+    let fragment = Fragment {
+        meta: EncodingMetadata::new(4, 6, [0; 4]),
+        index: 0,
+        data: vec![0; 2],
+    };
+
+    assert_matches!(
+        Decoder::default().receive(fragment),
+        Err(Error::InvalidFragment)
+    );
+
+    // A message larger than any value we ever decode.
+    let fragment = Fragment {
+        meta: EncodingMetadata::new(MAX_DECODE_SIZE + 1, MAX_DECODE_SIZE + 1, [0; 4]),
+        index: 0,
+        data: vec![0],
+    };
+
+    assert_matches!(
+        Decoder::default().receive(fragment),
+        Err(Error::InvalidFragment)
+    );
+}
+
+#[test]
+fn test_decoder_accepts_metadata_of_every_encoder() {
+    for message_length in 1..300 {
+        for max_fragment_length in 1..=message_length {
+            let message = vec![0x42; message_length];
+            let mut encoder = Encoder::new(&message, max_fragment_length);
+
+            assert!(encoder.next_fragment().meta.verify());
+        }
+    }
 }

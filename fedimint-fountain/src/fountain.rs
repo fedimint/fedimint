@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use bitcoin_hashes::Hash;
-use fedimint_core::encoding::{Decodable, Encodable};
+use fedimint_core::encoding::{Decodable, Encodable, MAX_DECODE_SIZE};
 use rand::distributions::{Distribution, WeightedIndex};
 use rand::seq::IteratorRandom;
 use rand_chacha::ChaCha20Rng;
@@ -155,7 +155,14 @@ impl EncodingMetadata {
     }
 
     fn verify(&self) -> bool {
-        self.simple_fragments() > 0 && self.message_length() > 0 && self.fragment_length() > 0
+        self.simple_fragments() > 0
+            && self.message_length() > 0
+            && self.message_length() <= MAX_DECODE_SIZE
+            && self.fragment_length() > 0
+            // Only accept metadata an encoder can produce. Otherwise a single
+            // fragment with a huge fragment count makes `choose_fragments`
+            // allocate a weight for every fragment.
+            && self.message_length().div_ceil(self.fragment_length()) == self.simple_fragments()
     }
 }
 
