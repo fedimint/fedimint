@@ -188,6 +188,18 @@ pub struct RoutingInfo {
     /// `true` when absent.
     #[serde(default = "default_receive_enabled")]
     pub receive_enabled: bool,
+    /// Conservative snapshot of the largest active channel's inbound
+    /// liquidity, in millisatoshis. This does not account for route-specific
+    /// HTLC limits and may become stale as payments change channel balances.
+    /// `None` when talking to a gateway that predates capacity reporting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inbound_payment_msat: Option<u64>,
+    /// Conservative snapshot of the largest active channel's outbound
+    /// liquidity, in millisatoshis. This does not account for route-specific
+    /// HTLC limits and may become stale as payments change channel balances.
+    /// `None` when talking to a gateway that predates capacity reporting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_outbound_payment_msat: Option<u64>,
 }
 
 const fn default_receive_enabled() -> bool {

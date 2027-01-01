@@ -746,6 +746,17 @@ impl LightningClientModule {
         routing_info: RoutingInfo,
         custom_meta: Value,
     ) -> Result<OperationId, SendPaymentError> {
+        let is_direct_swap = invoice.recover_payee_pub_key() == routing_info.lightning_public_key;
+        if !is_direct_swap
+            && let Some(max_outbound_payment_msat) = routing_info.max_outbound_payment_msat
+            && amount > max_outbound_payment_msat
+        {
+            return Err(SendPaymentError::ExceedsGatewayCapacity {
+                amount_msat: amount,
+                capacity_msat: max_outbound_payment_msat,
+            });
+        }
+
         let (ephemeral_tweak, ephemeral_pk) =
             tweak::generate(self.keys(account).keypair.public_key());
 
@@ -1164,6 +1175,15 @@ impl LightningClientModule {
         routing_info: RoutingInfo,
         custom_meta: Value,
     ) -> Result<(Bolt11Invoice, OperationId), ReceiveError> {
+        if let Some(max_inbound_payment_msat) = routing_info.max_inbound_payment_msat
+            && amount.msats > max_inbound_payment_msat
+        {
+            return Err(ReceiveError::ExceedsGatewayCapacity {
+                amount_msat: amount.msats,
+                capacity_msat: max_inbound_payment_msat,
+            });
+        }
+
         if !routing_info
             .receive_fee
             .is_within(&PaymentFee::RECEIVE_FEE_LIMIT)
@@ -1399,7 +1419,8 @@ impl LightningClientModule {
     /// point-in-time and moves with the balance, exactly like
     /// [`Self::send_fee_quote`]; the eventual [`Self::send`] remains the source
     /// of truth and may still fail if balance or gateway state changes in
-    /// between.
+    /// between. When the gateway reports outbound capacity, the result is
+    /// capped at that snapshot as well.
     ///
     /// Returns [`SpendableAmountError::BalanceTooLow`] if the balance cannot
     /// cover even the smallest payable amount plus fees, and
@@ -1435,7 +1456,7 @@ impl LightningClientModule {
             });
         }
 
-        max_affordable_send_amount(
+        let balance_limited = max_affordable_send_amount(
             balance,
             Amount::from_msats(1),
             balance,
@@ -1444,7 +1465,15 @@ impl LightningClientModule {
         )
         .await
         .map_err(SpendableAmountError::Quote)?
-        .ok_or(SpendableAmountError::BalanceTooLow { balance })
+        .ok_or(SpendableAmountError::BalanceTooLow { balance })?;
+
+        Ok(Amount::from_msats(
+            routing_info
+                .max_outbound_payment_msat
+                .map_or(balance_limited.msats, |capacity| {
+                    balance_limited.msats.min(capacity)
+                }),
+        ))
     }
 
     // Receive an incoming contract locked to a public key derived from our
@@ -1792,6 +1821,13 @@ pub enum SendPaymentError {
     GatewayFeeExceedsLimit,
     #[error("Gateway expiration time exceeds the allowed limit")]
     GatewayExpirationExceedsLimit,
+    #[error(
+        "Payment amount {amount_msat} msat exceeds the gateway's current outbound capacity of {capacity_msat} msat"
+    )]
+    ExceedsGatewayCapacity {
+        amount_msat: u64,
+        capacity_msat: u64,
+    },
     #[error("Failed to request block count")]
     FailedToRequestBlockCount(String),
     /// The client's balance cannot fund the payment and its fees.
@@ -1836,6 +1872,13 @@ pub enum ReceiveError {
     FederationNotSupported,
     #[error("Gateway does not currently accept incoming payments for this federation")]
     ReceiveDisabled,
+    #[error(
+        "Invoice amount {amount_msat} msat exceeds the gateway's current inbound capacity of {capacity_msat} msat"
+    )]
+    ExceedsGatewayCapacity {
+        amount_msat: u64,
+        capacity_msat: u64,
+    },
     #[error("Gateway fee exceeds the allowed limit")]
     GatewayFeeExceedsLimit,
     #[error("Amount is too small to cover fees")]

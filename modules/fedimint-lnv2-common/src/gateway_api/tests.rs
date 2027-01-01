@@ -1,7 +1,8 @@
 use fedimint_core::Amount;
+use fedimint_core::secp256k1::{Keypair, SECP256K1, SecretKey};
 use lightning_invoice::RoutingFees;
 
-use super::{ParsePaymentFeeError, PaymentFee};
+use super::{ParsePaymentFeeError, PaymentFee, RoutingInfo};
 
 /// A lower `base` must not let an over-limit `parts_per_million` through,
 /// which is what the lexicographic ordering used to allow.
@@ -161,4 +162,25 @@ fn a_fee_round_trips_through_its_text_form() {
             .expect("The rendered form parses back"),
         fee
     );
+}
+
+/// Older gateways omit the capacity fields; clients must continue to accept
+/// their routing information and treat the unavailable values as unknown.
+#[test]
+fn routing_info_without_capacity_fields_remains_compatible() {
+    let secret_key = SecretKey::from_slice(&[1; 32]).expect("secret key is valid");
+    let public_key = Keypair::from_secret_key(SECP256K1, &secret_key).public_key();
+    let routing_info: RoutingInfo = serde_json::from_value(serde_json::json!({
+        "lightning_public_key": public_key,
+        "module_public_key": public_key,
+        "send_fee_default": PaymentFee::TRANSACTION_FEE_DEFAULT,
+        "send_fee_minimum": PaymentFee::TRANSACTION_FEE_DEFAULT,
+        "expiration_delta_default": 1440,
+        "expiration_delta_minimum": 144,
+        "receive_fee": PaymentFee::TRANSACTION_FEE_DEFAULT,
+    }))
+    .expect("legacy routing info decodes");
+
+    assert_eq!(routing_info.max_inbound_payment_msat, None);
+    assert_eq!(routing_info.max_outbound_payment_msat, None);
 }
