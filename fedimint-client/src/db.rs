@@ -61,6 +61,8 @@ pub enum DbKeyPrefix {
     EventLog = fedimint_eventlog::DB_KEY_PREFIX_EVENT_LOG,
     UnorderedEventLog = fedimint_eventlog::DB_KEY_PREFIX_UNORDERED_EVENT_LOG,
     EventLogTrimable = fedimint_eventlog::DB_KEY_PREFIX_EVENT_LOG_TRIMABLE,
+    UnorderedEventOperation = fedimint_eventlog::DB_KEY_PREFIX_UNORDERED_EVENT_OPERATION,
+    EventLogByOperation = fedimint_eventlog::DB_KEY_PREFIX_EVENT_LOG_BY_OPERATION,
     ChainId = 0x3c,
     ClientModuleRecovery = 0x40,
     GuardianMetadata = 0x42,

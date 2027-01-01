@@ -968,6 +968,17 @@ in
       ];
     };
 
+    # Kept separate from gateway-pkgs so the gatewaydv2 container doesn't
+    # pay for (or ship) the v1 gateway binaries.
+    gatewayv2-pkgs = fedimintBuildPackageGroup {
+      pname = "gatewayv2-pkgs";
+
+      packages = [
+        "fedimint-gatewayv2-server"
+        "fedimint-gatewayv2-cli"
+      ];
+    };
+
     client-pkgs = fedimintBuildPackageGroup {
       pname = "client-pkgs";
 
@@ -1015,6 +1026,14 @@ in
     gatewayd = pickBinary {
       pkg = gateway-pkgs;
       bin = "gatewayd";
+    };
+    gatewaydv2 = pickBinary {
+      pkg = gatewayv2-pkgs;
+      bin = "gatewaydv2";
+    };
+    gatewaydv2-cli = pickBinary {
+      pkg = gatewayv2-pkgs;
+      bin = "gatewaydv2-cli";
     };
     gateway-cli = pickBinary {
       pkg = gateway-pkgs;
@@ -1092,6 +1111,20 @@ in
           contents = [ gateway-pkgs ] ++ defaultPackages;
           config = {
             Cmd = [ "${gateway-pkgs}/bin/gatewayd" ];
+          };
+        };
+
+        gatewaydv2 = pkgs.dockerTools.buildLayeredImage {
+          name = "gatewaydv2";
+          # sqlite3 lets operators query the analytics db via `docker exec`;
+          # see gateway/fedimint-gatewayv2-server/README.md
+          contents = [
+            gatewayv2-pkgs
+            pkgs.sqlite-interactive.bin
+          ]
+          ++ defaultPackages;
+          config = {
+            Cmd = [ "${gatewayv2-pkgs}/bin/gatewaydv2" ];
           };
         };
 

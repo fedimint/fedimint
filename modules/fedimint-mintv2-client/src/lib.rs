@@ -56,6 +56,7 @@ use fedimint_core::config::FederationId;
 use fedimint_core::core::{Account, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::db::{DatabaseTransaction, DatabaseVersion, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::encoding::{Decodable, DecodeError, Encodable};
+use fedimint_core::error::ErrorCode;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::module::{
     AmountUnit, Amounts, ApiVersion, CommonModuleInit, ModuleCommon, ModuleInit, MultiApiVersion,
@@ -1665,7 +1666,7 @@ async fn download_slice(
 }
 
 /// A failure to send e-cash by preparing notes to hand to the recipient.
-#[derive(Error, Debug)]
+#[derive(Error, Debug, ErrorCode)]
 #[non_exhaustive]
 pub enum SendECashError {
     /// The client needs to reissue notes to make change, but has no
@@ -1686,7 +1687,7 @@ pub enum SendECashError {
 }
 
 /// A failure to receive e-cash by reissuing it.
-#[derive(Error, Debug)]
+#[derive(Error, Debug, ErrorCode)]
 #[non_exhaustive]
 pub enum ReceiveECashError {
     /// The e-cash was issued by a different federation.
