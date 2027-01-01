@@ -49,6 +49,12 @@ impl Denomination {
     pub fn amount(self) -> Amount {
         Amount::from_msats(1 << self.0 as usize)
     }
+
+    /// Convert to Amount, or `None` if 2^denomination msats does not fit in an
+    /// [`Amount`]
+    pub fn checked_amount(self) -> Option<Amount> {
+        1u64.checked_shl(u32::from(self.0)).map(Amount::from_msats)
+    }
 }
 
 impl fmt::Display for Denomination {

@@ -60,6 +60,16 @@ impl<T> TieredMulti<T> {
         Amount::from_msats(milli_sat)
     }
 
+    /// Returns the total value of all notes, or `None` if it does not fit in
+    /// an [`Amount`]
+    pub fn checked_total_amount(&self) -> Option<Amount> {
+        self.0
+            .iter()
+            .try_fold(Amount::ZERO, |total, (tier, notes)| {
+                total.checked_add(tier.checked_mul(u64::try_from(notes.len()).ok()?)?)
+            })
+    }
+
     /// Returns the number of items in all vectors
     pub fn count_items(&self) -> usize {
         self.0.values().map(Vec::len).sum()

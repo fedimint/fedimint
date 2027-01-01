@@ -404,6 +404,18 @@ impl Decodable for OOBNotes {
             ));
         }
 
+        // The notes are untrusted input and their tiers are not checked against
+        // the federation at this point, so their total value has to be an
+        // amount before anything sums them up with plain arithmetic.
+        if inner.iter().any(|data| match data {
+            OOBNotesPart::Notes(notes) => notes.checked_total_amount().is_none(),
+            _ => false,
+        }) {
+            return Err(DecodeError::from_str(
+                "The value of the e-cash notes in OOBNotes data does not fit in an amount",
+            ));
+        }
+
         let maybe_federation_id_prefix = inner.iter().find_map(|data| match data {
             OOBNotesPart::FederationIdPrefix(prefix) => Some(*prefix),
             _ => None,

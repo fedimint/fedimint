@@ -1,4 +1,3 @@
-use fedimint_core::PeerId;
 use fedimint_core::config::FederationId;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::AmountUnit;
@@ -6,6 +5,7 @@ use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::secp256k1::rand::thread_rng;
 use fedimint_core::secp256k1::{Keypair, SECP256K1};
 use fedimint_core::util::SafeUrl;
+use fedimint_core::{Amount, PeerId};
 use fedimint_mintv2_common::Denomination;
 
 use crate::SpendableNote;
@@ -118,4 +118,48 @@ fn legacy_ecash_without_unit_is_bitcoin() {
     assert_eq!(decoded.unit(), AmountUnit::BITCOIN);
     assert_eq!(decoded.mint(), Some(mint));
     assert_eq!(decoded.amount(), Denomination(10).amount());
+}
+
+fn note_with_denomination(denomination: u8) -> SpendableNote {
+    SpendableNote {
+        denomination: Denomination(denomination),
+        ..dummy_note()
+    }
+}
+
+fn try_decode(ecash: &ECash) -> Result<ECash, fedimint_core::encoding::DecodeError> {
+    ECash::consensus_decode_whole(
+        &ecash.consensus_encode_to_vec(),
+        &ModuleDecoderRegistry::default(),
+    )
+}
+
+#[test]
+fn ecash_whose_value_fits_decodes() {
+    let ecash = ECash::new(
+        FederationId::dummy(),
+        vec![note_with_denomination(63), note_with_denomination(0)],
+    );
+
+    let decoded = try_decode(&ecash).expect("e-cash decodes");
+    assert_eq!(decoded.amount(), Amount::from_msats((1 << 63) + 1));
+}
+
+#[test]
+fn ecash_with_a_denomination_past_u64_fails_to_decode() {
+    // 2^64 msats is not an amount, so no federation issues this denomination
+    let ecash = ECash::new(FederationId::dummy(), vec![note_with_denomination(64)]);
+
+    assert!(try_decode(&ecash).is_err());
+}
+
+#[test]
+fn ecash_whose_total_value_overflows_fails_to_decode() {
+    // Each note fits in an amount on its own, but their sum does not
+    let ecash = ECash::new(
+        FederationId::dummy(),
+        vec![note_with_denomination(63), note_with_denomination(63)],
+    );
+
+    assert!(try_decode(&ecash).is_err());
 }

@@ -1,14 +1,38 @@
+use std::io::Read;
+
 use fedimint_core::config::FederationId;
-use fedimint_core::encoding::{Decodable, Encodable};
+use fedimint_core::encoding::{Decodable, DecodeError, Encodable};
 use fedimint_core::invite_code::InviteCode;
 use fedimint_core::module::AmountUnit;
+use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::util::SafeUrl;
 use fedimint_core::{Amount, PeerId};
 
 use crate::SpendableNote;
 
-#[derive(Clone, Debug, Encodable, Decodable)]
+#[derive(Clone, Debug, Encodable)]
 pub struct ECash(Vec<ECashField>);
+
+impl Decodable for ECash {
+    fn consensus_decode_partial_from_finite_reader<R: Read>(
+        r: &mut R,
+        modules: &ModuleDecoderRegistry,
+    ) -> Result<Self, DecodeError> {
+        let ecash =
+            Self(Vec::<ECashField>::consensus_decode_partial_from_finite_reader(r, modules)?);
+
+        // The notes are untrusted input and their denominations are not checked
+        // against the federation at this point, so their total value has to be
+        // an amount before anything sums them up with plain arithmetic.
+        if ecash.checked_amount().is_none() {
+            return Err(DecodeError::from_str(
+                "The value of the e-cash notes does not fit in an amount",
+            ));
+        }
+
+        Ok(ecash)
+    }
+}
 
 #[derive(Clone, Debug, Decodable, Encodable)]
 enum ECashField {
@@ -93,6 +117,15 @@ impl ECash {
                 _ => None,
             })
             .sum()
+    }
+
+    fn checked_amount(&self) -> Option<Amount> {
+        self.0
+            .iter()
+            .try_fold(Amount::ZERO, |total, field| match field {
+                ECashField::Note(note) => total.checked_add(note.denomination.checked_amount()?),
+                _ => Some(total),
+            })
     }
 
     pub fn mint(&self) -> Option<FederationId> {
