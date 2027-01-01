@@ -100,9 +100,22 @@ async fn send_lnv1(client: &Client, gateway_id: &str, invoice: &str) -> anyhow::
 }
 
 async fn await_receive_lnv1(client: &Client, operation_id: OperationId) -> anyhow::Result<()> {
-    let lnv1_response = cmd!(client, "await-invoice", operation_id.fmt_full())
-        .out_json()
-        .await?;
-    assert!(lnv1_response.get("total_amount_msat").is_some());
+    // `module ln await-invoice` reports `{"status":"paid"}`. The old global
+    // command returned a note summary that included `total_amount_msat`.
+    let lnv1_response = cmd!(
+        client,
+        "module",
+        "ln",
+        "await-invoice",
+        operation_id.fmt_full()
+    )
+    .out_json()
+    .await?;
+    assert_eq!(
+        lnv1_response
+            .get("status")
+            .and_then(|status| status.as_str()),
+        Some("paid")
+    );
     Ok(())
 }
