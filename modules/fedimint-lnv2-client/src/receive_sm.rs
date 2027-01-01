@@ -1,21 +1,58 @@
+use std::time::Duration;
+
 use fedimint_client_module::DynGlobalClientContext;
 use fedimint_client_module::sm::{ClientSMDatabaseTransaction, State, StateTransition};
 use fedimint_client_module::transaction::{ClientInput, ClientInputBundle};
 use fedimint_core::core::OperationId;
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::Amounts;
+use fedimint_core::runtime::sleep;
 use fedimint_core::secp256k1::Keypair;
+use fedimint_core::time::duration_since_epoch;
 use fedimint_core::util::FmtCompact;
 use fedimint_core::{Amount, OutPoint};
 use fedimint_lnv2_common::contracts::{IncomingContract, fee_from_expiration};
-use fedimint_lnv2_common::{LightningInput, LightningInputV0};
+use fedimint_lnv2_common::gateway_api::PaymentFee;
+use fedimint_lnv2_common::{ContractId, LightningInput, LightningInputV0};
 use fedimint_logging::LOG_CLIENT_MODULE_LNV2;
+use tokio::sync::{Semaphore, watch};
 use tpe::AggregateDecryptionKey;
 use tracing::{instrument, warn};
 
 use crate::api::LightningFederationApi;
 use crate::events::ReceivePaymentEvent;
 use crate::{LightningClientContext, LightningOperationMeta};
+
+/// How many receives may wait at the guardians at once, for each of the two
+/// limits in [`ReceivePolls`]
+const MAX_RECEIVE_POLLS: usize = 10;
+
+/// The guardians vote on the time in whole minutes, so they agree that an
+/// invoice expired up to this long after it did.
+const CONSENSUS_TIME_STEP_SECS: u64 = 60;
+
+/// Limits how many pending receives long-poll the guardians.
+///
+/// A guardian serves a limited number of requests at once on a client's
+/// connection, and the long-poll of a receive occupies one of them until the
+/// invoice is paid or expires. The receives above the limit are woken through
+/// the stream of funded contracts instead.
+#[derive(Debug)]
+pub struct ReceivePolls {
+    open: Semaphore,
+    /// Expired receives do not queue behind open ones, the guardians confirm
+    /// their expiry at once.
+    expired: Semaphore,
+}
+
+impl Default for ReceivePolls {
+    fn default() -> Self {
+        Self {
+            open: Semaphore::new(MAX_RECEIVE_POLLS),
+            expired: Semaphore::new(MAX_RECEIVE_POLLS),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Decodable, Encodable)]
 pub struct ReceiveStateMachine {
@@ -76,7 +113,11 @@ impl State for ReceiveStateMachine {
         match &self.state {
             ReceiveSMState::Pending => {
                 vec![StateTransition::new(
-                    Self::await_incoming_contract(self.common.contract.clone(), gc.clone()),
+                    Self::await_incoming_contract(
+                        self.common.contract.clone(),
+                        gc.clone(),
+                        ctx.clone(),
+                    ),
                     move |dbtx, contract_confirmed, old_state| {
                         Box::pin(Self::transition_incoming_contract(
                             dbtx,
@@ -102,17 +143,28 @@ impl State for ReceiveStateMachine {
 }
 
 impl ReceiveStateMachine {
-    #[instrument(target = LOG_CLIENT_MODULE_LNV2, skip(global_context))]
+    #[instrument(target = LOG_CLIENT_MODULE_LNV2, skip(global_context, context))]
     async fn await_incoming_contract(
         contract: IncomingContract,
         global_context: DynGlobalClientContext,
+        context: LightningClientContext,
     ) -> Option<OutPoint> {
+        let contract_id = contract.contract_id();
+        let expiration = contract.commitment.expiration_or_fee;
+        let polls = context.receive_polls;
+
+        let _permit = tokio::select! {
+            () = await_funded(context.funded_contract, contract_id) => None,
+            permit = polls.open.acquire() => Some(permit),
+            permit = async {
+                await_unix_time(expiration.saturating_add(CONSENSUS_TIME_STEP_SECS)).await;
+                polls.expired.acquire().await
+            } => Some(permit),
+        };
+
         global_context
             .module_api()
-            .await_incoming_contract(
-                &contract.contract_id(),
-                contract.commitment.expiration_or_fee,
-            )
+            .await_incoming_contract(&contract_id, expiration)
             .await
     }
 
@@ -175,9 +227,7 @@ impl ReceiveStateMachine {
             // invoices; lnurl receives have no invoice on the client (and no
             // operation), so the fee is recovered from the fee-encoded expiration.
             Ok(LightningOperationMeta::Receive(meta)) => meta.gateway_fee(),
-            _ => Amount::from_msats(fee_from_expiration(
-                old_state.common.contract.commitment.expiration_or_fee,
-            )),
+            _ => encoded_gateway_fee(&old_state.common.contract),
         };
 
         // Log event when receive completes successfully
@@ -197,5 +247,42 @@ impl ReceiveStateMachine {
             .await;
 
         old_state.update(ReceiveSMState::Claiming(change_range.into_iter().collect()))
+    }
+}
+
+/// The gateway fee encoded in the contract's expiration, or zero if it holds
+/// none: whoever funds a contract chooses the expiration, and that of an
+/// invoice is a time.
+fn encoded_gateway_fee(contract: &IncomingContract) -> Amount {
+    let amount = contract.commitment.amount;
+    let fee = Amount::from_msats(fee_from_expiration(contract.commitment.expiration_or_fee));
+
+    match amount.checked_add(fee) {
+        Some(invoiced) if fee <= PaymentFee::RECEIVE_FEE_LIMIT.fee(invoiced.msats) => fee,
+        _ => Amount::ZERO,
+    }
+}
+
+async fn await_funded(
+    mut funded_contract: watch::Receiver<Option<ContractId>>,
+    contract_id: ContractId,
+) {
+    if funded_contract
+        .wait_for(|funded| *funded == Some(contract_id))
+        .await
+        .is_err()
+    {
+        // The client is shutting down
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Lnurl receives carry a fee in place of an expiration, as a time that never
+/// comes, so this sleeps in steps every platform's timer can represent.
+async fn await_unix_time(unix_time: u64) {
+    const MAX_SLEEP_SECS: u64 = 60 * 60;
+
+    while let Some(remaining @ 1..) = unix_time.checked_sub(duration_since_epoch().as_secs()) {
+        sleep(Duration::from_secs(remaining.min(MAX_SLEEP_SECS))).await;
     }
 }

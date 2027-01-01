@@ -369,7 +369,7 @@ async fn create_client_db_with_v0_data(database: Database) {
     dbtx.insert_new_entry(&db::GatewayKey(gateway_key()), &gateway_url())
         .await;
 
-    dbtx.insert_new_entry(&db::IncomingContractStreamIndexKey, &7)
+    dbtx.insert_new_entry(&db::LegacyIncomingContractStreamIndexKey, &7)
         .await;
 
     dbtx.commit_tx().await;
@@ -410,8 +410,16 @@ async fn test_client_db_migrations() -> anyhow::Result<()> {
                         );
                     }
                     db::DbKeyPrefix::IncomingContractStreamIndex => {
+                        ensure!(
+                            dbtx.get_value(&db::IncomingContractStreamIndexKey)
+                                .await
+                                .is_none(),
+                            "an upgraded client must read the stream from the start"
+                        );
+                    }
+                    db::DbKeyPrefix::LegacyIncomingContractStreamIndex => {
                         let index = dbtx
-                            .get_value(&db::IncomingContractStreamIndexKey)
+                            .get_value(&db::LegacyIncomingContractStreamIndexKey)
                             .await
                             .context("the seeded stream index must still decode")?;
 

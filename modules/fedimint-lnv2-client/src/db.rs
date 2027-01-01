@@ -8,7 +8,10 @@ use strum::EnumIter;
 #[derive(Clone, EnumIter, Debug)]
 pub enum DbKeyPrefix {
     Gateway = 0x41,
-    IncomingContractStreamIndex = 0x42,
+    /// Cursor of clients that only looked for lnurl receives in the stream, it
+    /// may have passed contracts of receives that are still pending
+    LegacyIncomingContractStreamIndex = 0x42,
+    IncomingContractStreamIndex = 0x43,
     /// Prefixes between 0xb0..=0xcf shall all be considered allocated for
     /// historical and future external use
     ExternalReservedStart = 0xb0,
@@ -25,6 +28,15 @@ impl_db_record!(
     key = GatewayKey,
     value = SafeUrl,
     db_prefix = DbKeyPrefix::Gateway,
+);
+
+#[derive(Debug, Encodable, Decodable)]
+pub struct LegacyIncomingContractStreamIndexKey;
+
+impl_db_record!(
+    key = LegacyIncomingContractStreamIndexKey,
+    value = u64,
+    db_prefix = DbKeyPrefix::LegacyIncomingContractStreamIndex
 );
 
 #[derive(Debug, Encodable, Decodable)]
