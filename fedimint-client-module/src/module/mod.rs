@@ -740,6 +740,41 @@ where
             .await
     }
 
+    /// Returns this module's active and inactive state machines for the
+    /// operation, both as of the same moment. A state machine that is read as
+    /// inactive is hence never read as active too, and none is missed because
+    /// it moved on between two reads.
+    pub async fn get_own_operation_states(
+        &self,
+        operation_id: OperationId,
+    ) -> (Vec<M::States>, Vec<M::States>) {
+        let to_own_state = |state: &DynState| {
+            state
+                .as_any()
+                .downcast_ref::<M::States>()
+                .expect("incorrect output type passed to module plugin")
+                .clone()
+        };
+        let db = self.global_db();
+        let mut dbtx = db.begin_transaction_nc().await;
+        let client = self.client.get();
+
+        let active = client
+            .read_operation_active_states(operation_id, self.module_instance_id, &mut dbtx)
+            .await
+            .map(|(key, _)| to_own_state(&key.state))
+            .collect()
+            .await;
+        let inactive = client
+            .read_operation_inactive_states(operation_id, self.module_instance_id, &mut dbtx)
+            .await
+            .map(|(key, _)| to_own_state(&key.state))
+            .collect()
+            .await;
+
+        (active, inactive)
+    }
+
     pub async fn get_config(&self) -> ClientConfig {
         self.client.get().config().await
     }

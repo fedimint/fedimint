@@ -528,6 +528,7 @@ pub struct MintClientModule {
 #[derive(Debug, Clone)]
 pub struct MintClientContext {
     client_ctx: ClientContext<MintClientModule>,
+    notifier: ModuleNotifier<MintClientStateMachines>,
     amount_unit: AmountUnit,
     tbs_agg_pks: BTreeMap<Denomination, AggregatePublicKey>,
     tbs_pks: BTreeMap<Denomination, BTreeMap<PeerId, tbs::PublicKeyShare>>,
@@ -549,6 +550,7 @@ impl ClientModule for MintClientModule {
     fn context(&self) -> Self::ModuleStateMachineContext {
         MintClientContext {
             client_ctx: self.client_ctx.clone(),
+            notifier: self.notifier.clone(),
             amount_unit: self.cfg.amount_unit,
             tbs_agg_pks: self.cfg.tbs_agg_pks.clone(),
             tbs_pks: self.cfg.tbs_pks.clone(),
@@ -1521,6 +1523,11 @@ impl MintClientModule {
     }
 
     /// Await the final state of the receive operation.
+    ///
+    /// If the federation rejects the e-cash, the notes that are still unspent
+    /// are refunded into this wallet one by one. This returns only once that
+    /// has settled, so it can take as long as the federation is not
+    /// reachable.
     pub async fn await_final_receive_operation_state(
         &self,
         operation_id: OperationId,
@@ -1535,13 +1542,19 @@ impl MintClientModule {
                     loop {
                         if let Some(MintClientStateMachines::Receive(state)) = stream.next().await {
                             match state.state {
-                                ReceiveSMState::Pending => {}
+                                ReceiveSMState::Pending | ReceiveSMState::Recovering(..) => {}
                                 ReceiveSMState::Success => {
                                     yield FinalReceiveOperationState::Success;
                                     return;
                                 }
                                 ReceiveSMState::Rejected(..) => {
-                                    yield FinalReceiveOperationState::Rejected;
+                                    yield FinalReceiveOperationState::Rejected {
+                                        recovered: None,
+                                    };
+                                    return;
+                                }
+                                ReceiveSMState::Recovered { recovered, .. } => {
+                                    yield FinalReceiveOperationState::Rejected { recovered };
                                     return;
                                 }
                             }
@@ -1738,8 +1751,45 @@ enum AwaitOutputError {
 pub enum FinalReceiveOperationState {
     // The ecash notes have been reissued
     Success,
-    // The ecash notes were already spent
-    Rejected,
+    // At least one of the ecash notes was already spent
+    Rejected {
+        /// What was refunded into this wallet from the notes that were still
+        /// unspent.
+        ///
+        /// `None` means unknown and must not be taken for zero. If the sender
+        /// repeats the whole payment, they may pay a part of it twice. It is
+        /// unknown for operations that were rejected by an older version, and
+        /// if the federation accepted a refund but its new notes could
+        /// not be completed.
+        recovered: Option<RecoveredAmount>,
+    },
+}
+
+/// What a rejected receive added to the wallet nevertheless.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Serialize, Deserialize, Encodable, Decodable)]
+pub struct RecoveredAmount {
+    /// The face value of the refunded notes, which is the part of the payment
+    /// that is settled. Like the amount of the e-cash it is before fees, so the
+    /// sender still owes the difference between the two.
+    pub face_value: Amount,
+    /// What the refund transactions added to the balance, after all of their
+    /// fees.
+    ///
+    /// A refund transaction can also reissue other notes of this wallet, to
+    /// fund itself or to rebalance the denominations. Those cancel out, but
+    /// their fees are deducted here. `None` if the fees exceed the face value,
+    /// or if the amount cannot be told, which is not the same as zero.
+    ///
+    /// Notes of this wallet that helped to fund the rejected receive are
+    /// refunded separately. What that costs is not included.
+    pub net_amount: Option<Amount>,
+}
+
+impl RecoveredAmount {
+    pub const ZERO: Self = Self {
+        face_value: Amount::ZERO,
+        net_amount: Some(Amount::ZERO),
+    };
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Decodable, Encodable)]

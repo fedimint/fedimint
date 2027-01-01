@@ -1941,9 +1941,15 @@ impl Gateway {
                 })?;
             match final_state {
                 fedimint_mintv2_client::FinalReceiveOperationState::Success => {}
-                fedimint_mintv2_client::FinalReceiveOperationState::Rejected => {
+                fedimint_mintv2_client::FinalReceiveOperationState::Rejected { recovered } => {
+                    let recovered = recovered.map_or_else(
+                        || "an unknown amount".to_string(),
+                        |recovered| recovered.face_value.to_string(),
+                    );
                     return Err(PublicGatewayError::ReceiveEcashError {
-                        failure_reason: "ECash receive was rejected".to_string(),
+                        failure_reason: format!(
+                            "ECash receive was rejected, {recovered} of {amount} was received"
+                        ),
                     });
                 }
             }

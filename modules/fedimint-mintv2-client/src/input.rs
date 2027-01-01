@@ -7,7 +7,6 @@ use fedimint_client::transaction::{ClientInput, ClientInputBundle};
 use fedimint_client_module::error::{AddStateMachinesError, TransactionSubmitError};
 use fedimint_client_module::module::OutPointRange;
 use fedimint_client_module::sm::{ClientSMDatabaseTransaction, State, StateTransition};
-use fedimint_core::TransactionId;
 use fedimint_core::core::OperationId;
 use fedimint_core::db::{
     AutocommitError, Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped,
@@ -17,13 +16,14 @@ use fedimint_core::module::Amounts;
 use fedimint_core::runtime::sleep;
 use fedimint_core::task::{MaybeSend, MaybeSync};
 use fedimint_core::util::{BoxFuture, FmtCompact as _};
+use fedimint_core::{Amount, TransactionId};
 use fedimint_mintv2_common::MintInput;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
 use crate::client_db::RefundAttemptKey;
-use crate::{MintClientContext, MintClientStateMachines, SpendableNote};
+use crate::{MintClientContext, MintClientStateMachines, RecoveredAmount, SpendableNote};
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Decodable, Encodable)]
 pub struct InputStateMachine {
@@ -50,7 +50,7 @@ pub enum InputSMState {
     RefundingBundle,
     RefundingSingle,
     /// The refund was accepted AND its output notes were stored.
-    Refunded,
+    Refunded(OutPointRange),
     /// A singleton refund was rejected. This is not successful recovery, and
     /// resubmitting an unchanged spent/invalid note cannot repair it.
     RefundRejected,
@@ -70,7 +70,7 @@ pub enum InputSMState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum RefundOutcome {
     Rejected,
-    Refunded,
+    Refunded(OutPointRange),
     OutputFailed(OutPointRange),
     SkippedNoOutputs,
 }
@@ -137,7 +137,7 @@ impl State for InputStateMachine {
                 )]
             }
             InputSMState::Success
-            | InputSMState::Refunded
+            | InputSMState::Refunded(_)
             | InputSMState::RefundRejected
             | InputSMState::RefundingPerNote
             | InputSMState::RefundOutputFailed(_)
@@ -148,6 +148,170 @@ impl State for InputStateMachine {
     fn operation_id(&self) -> OperationId {
         self.common.operation_id
     }
+}
+
+/// What became of the notes of a rejected transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recovery {
+    /// The refund of at least one note is still running.
+    Pending,
+    /// What was refunded, or `None` if that cannot be told.
+    Settled(Option<RefundTotals>),
+}
+
+/// The sums over all accepted refund transactions of a recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RefundTotals {
+    face_value: Amount,
+    /// The value of the notes the transactions issued and of the notes of this
+    /// wallet that they spent along with the refunded ones. `None` if another
+    /// module issued the notes.
+    issued_and_funded: Option<(Amount, Amount)>,
+}
+
+impl RefundTotals {
+    const ZERO: Self = Self {
+        face_value: Amount::ZERO,
+        issued_and_funded: Some((Amount::ZERO, Amount::ZERO)),
+    };
+
+    /// The net amount is only worked out here, from the totals. A single refund
+    /// can cost more than it adds.
+    pub(crate) fn recovered_amount(self) -> RecoveredAmount {
+        RecoveredAmount {
+            face_value: self.face_value,
+            net_amount: self
+                .issued_and_funded
+                .and_then(|(issued, funded)| issued.checked_sub(funded)),
+        }
+    }
+}
+
+impl Recovery {
+    /// Read the recovery of `notes`, which were inputs of the rejected `txid`,
+    /// off the state machines of the operation.
+    ///
+    /// Both lists have to be from the same database transaction. A state
+    /// machine that moves on in between could be in neither.
+    pub(crate) fn from_states(
+        txid: TransactionId,
+        notes: &[SpendableNote],
+        active: &[MintClientStateMachines],
+        inactive: &[MintClientStateMachines],
+    ) -> Self {
+        let own_states = |states: &[MintClientStateMachines]| {
+            states
+                .iter()
+                .filter_map(|state| match state {
+                    MintClientStateMachines::Input(sm)
+                        if sm.common.txid == txid && sm.common.spendable_notes == notes =>
+                    {
+                        Some(sm.state.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let past_states = own_states(inactive);
+
+        for state in &past_states {
+            match state {
+                InputSMState::Refunded(range) => {
+                    let face_value = notes.iter().map(SpendableNote::amount).sum();
+                    return Self::Settled(Some(RefundTotals {
+                        face_value,
+                        issued_and_funded: issued_and_funded(*range, active, inactive),
+                    }));
+                }
+                InputSMState::RefundRejected | InputSMState::RefundSkippedNoOutputs => {
+                    return Self::Settled(Some(RefundTotals::ZERO));
+                }
+                // The notes are consumed, but only some of the new ones may
+                // have made it into the wallet.
+                InputSMState::RefundOutputFailed(_) => return Self::Settled(None),
+                InputSMState::RefundingPerNote => {
+                    return notes
+                        .iter()
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .map(|note| {
+                            Self::from_states(txid, std::slice::from_ref(note), active, inactive)
+                        })
+                        .fold(Self::Settled(Some(RefundTotals::ZERO)), Self::and);
+                }
+                InputSMState::Pending
+                | InputSMState::Success
+                | InputSMState::Refunding(_)
+                | InputSMState::RefundingBundle
+                | InputSMState::RefundingSingle => {}
+            }
+        }
+
+        // This used to be a final state, so nothing will ever follow it.
+        if own_states(active).is_empty()
+            && past_states
+                .iter()
+                .any(|state| matches!(state, InputSMState::Refunding(_)))
+        {
+            return Self::Settled(None);
+        }
+
+        Self::Pending
+    }
+
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Settled(a), Self::Settled(b)) => Self::Settled(a.zip(b).map(|(a, b)| {
+                RefundTotals {
+                    face_value: a.face_value + b.face_value,
+                    issued_and_funded: a
+                        .issued_and_funded
+                        .zip(b.issued_and_funded)
+                        .map(|(a, b)| (a.0 + b.0, a.1 + b.1)),
+                }
+            })),
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// The value of the notes that an accepted refund transaction issued, and of
+/// the notes of this wallet that it spent along with the refunded ones. `None`
+/// if the notes were issued by another module.
+fn issued_and_funded(
+    range: OutPointRange,
+    active: &[MintClientStateMachines],
+    inactive: &[MintClientStateMachines],
+) -> Option<(Amount, Amount)> {
+    // A state machine is listed once for every state it was in
+    let mut issued = HashSet::new();
+    let mut funded = HashSet::new();
+
+    for state in active.iter().chain(inactive) {
+        match state {
+            MintClientStateMachines::Output(sm)
+                if sm.common.range.map(|r| r.txid()) == Some(range.txid()) =>
+            {
+                issued.extend(&sm.common.issuance_requests);
+            }
+            MintClientStateMachines::Input(sm) if sm.common.txid == range.txid() => {
+                funded.extend(&sm.common.spendable_notes);
+            }
+            _ => {}
+        }
+    }
+
+    if issued.len() != range.count() {
+        return None;
+    }
+
+    let issued = issued
+        .into_iter()
+        .map(|request| request.denomination.amount())
+        .sum::<Amount>();
+    let funded = funded.into_iter().map(SpendableNote::amount).sum();
+
+    Some((issued, funded))
 }
 
 impl InputStateMachine {
@@ -273,7 +437,7 @@ impl InputStateMachine {
     fn refund_result(mut self, outcome: RefundOutcome) -> (Self, Vec<Self>) {
         let mut children = vec![];
         self.state = match outcome {
-            RefundOutcome::Refunded => InputSMState::Refunded,
+            RefundOutcome::Refunded(range) => InputSMState::Refunded(range),
             RefundOutcome::OutputFailed(range) => InputSMState::RefundOutputFailed(range),
             RefundOutcome::SkippedNoOutputs => InputSMState::RefundSkippedNoOutputs,
             RefundOutcome::Rejected
@@ -336,7 +500,7 @@ async fn await_refund_outcome(
     if accepted.await.is_err() {
         RefundOutcome::Rejected
     } else if range.count() != 0 && outputs.await.is_ok() {
-        RefundOutcome::Refunded
+        RefundOutcome::Refunded(range)
     } else {
         RefundOutcome::OutputFailed(range)
     }

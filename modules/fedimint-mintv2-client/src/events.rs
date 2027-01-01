@@ -4,6 +4,8 @@ use fedimint_eventlog::{Event, EventKind, EventPersistence};
 use fedimint_mintv2_common::KIND;
 use serde::{Deserialize, Serialize};
 
+use crate::RecoveredAmount;
+
 /// Event emitted when e-cash is sent out-of-band.
 /// This is a final event - once e-cash is sent, the operation is complete.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -55,6 +57,12 @@ pub enum ReceivePaymentStatus {
 pub struct ReceivePaymentUpdateEvent {
     pub operation_id: OperationId,
     pub status: ReceivePaymentStatus,
+    /// What was refunded into this wallet from the notes that were still
+    /// unspent when the reissuance was rejected. `None` if that is unknown, as
+    /// in entries written by older versions, or if the reissuance was
+    /// successful.
+    #[serde(default)]
+    pub recovered: Option<RecoveredAmount>,
     /// Balance the operation acts on, repeated from the initiating event so a
     /// consumer can filter the final state by account without joining on the
     /// operation id. Defaulted so entries written before accounts existed
