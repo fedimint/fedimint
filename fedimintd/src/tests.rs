@@ -94,3 +94,18 @@ fn p2p_relay_does_not_require_enable_iroh_or_change_api_relays() {
     assert!(opts.iroh_relays.is_empty());
     assert_eq!(opts.iroh_p2p_relays.len(), 1);
 }
+
+#[test]
+fn iroh_api_limits_reject_zero() {
+    for flag in [
+        "--iroh-api-max-connections=0",
+        "--iroh-api-max-requests-per-connection=0",
+    ] {
+        let mut args = server_opts_args();
+        args.push(flag);
+        let Err(err) = ServerOpts::try_parse_from(args) else {
+            panic!("{flag} should fail argument parsing");
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+}
