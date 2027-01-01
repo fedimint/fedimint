@@ -232,3 +232,6 @@ impl ReceiveStateMachine {
             .await;
     }
 }
+
+#[cfg(test)]
+mod tests;

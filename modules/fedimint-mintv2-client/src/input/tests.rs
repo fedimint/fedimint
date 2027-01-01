@@ -431,3 +431,17 @@ fn outcomes_cached_without_the_recovered_amount_are_rebuilt() {
         FinalReceiveOperationState::Success
     );
 }
+
+#[test]
+fn unknown_recovery_is_serialized_differently_from_zero() {
+    for (recovered, json) in [
+        (None, serde_json::json!({"Rejected": {"recovered": null}})),
+        (
+            Some(RecoveredAmount::ZERO),
+            serde_json::json!({"Rejected": {"recovered": {"face_value": 0, "net_amount": 0}}}),
+        ),
+    ] {
+        let state = FinalReceiveOperationState::Rejected { recovered };
+        assert_eq!(serde_json::to_value(&state).unwrap(), json);
+    }
+}

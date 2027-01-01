@@ -2,16 +2,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fedimint_client::module::module::ClientModule as _;
 use fedimint_client::secret::{PlainRootSecretStrategy, RootSecretStrategy};
 use fedimint_client::transaction::{TransactionBuilder, TxSubmissionStates, TxSubmissionStatesSM};
 use fedimint_client::{ClientHandleArc, RootSecret};
 use fedimint_core::Amount;
+use fedimint_core::base32::{self, FEDIMINT_PREFIX};
 use fedimint_core::core::{Account, OperationId};
 use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_dummy_client::{DummyClientInit, DummyClientModule};
 use fedimint_dummy_server::DummyInit;
 use fedimint_mintv2_client::{
-    ECash, FinalReceiveOperationState, MintClientInit, MintClientModule, RecoveredAmount,
+    ECash, FinalReceiveOperationState, MintClientInit, MintClientModule, ReceiveECashError,
+    RecoveredAmount,
 };
 use fedimint_mintv2_server::MintInit;
 use fedimint_testing::fixtures::Fixtures;
@@ -230,6 +233,76 @@ async fn recovered_amount_is_known_after_a_restart() -> anyhow::Result<()> {
         amount.net_amount,
         Some(receiver.get_balance_for_btc(Account::Primary).await?)
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receiver_learns_that_the_sender_took_the_live_notes_back_first() -> anyhow::Result<()> {
+    let fixtures =
+        Fixtures::new_primary(MintClientInit, MintInit).with_module(DummyClientInit, DummyInit);
+    let fed = fixtures.new_fed_degraded().await;
+    let sender = fed.new_client().await;
+    let spender = fed.new_client().await;
+    let receiver = fed.new_client().await;
+
+    fund(&sender, Account::Primary).await?;
+    let sender_mint = sender.get_first_module::<MintClientModule>()?;
+    let (_, ecash) = sender_mint
+        .send(
+            Account::Primary,
+            Amount::from_msats((1 << 18) + (1 << 17)),
+            serde_json::Value::Null,
+            false,
+        )
+        .await?;
+    let notes = ecash.notes();
+    let live_amount = notes
+        .iter()
+        .skip(1)
+        .map(|note| note.amount())
+        .sum::<Amount>();
+    let spend = spender
+        .get_first_module::<MintClientModule>()?
+        .receive(
+            Account::Primary,
+            ECash::new(sender.federation_id(), vec![notes[0].clone()]),
+            serde_json::Value::Null,
+        )
+        .await?;
+    settle(&spender, spend).await;
+
+    let cancel = sender_mint
+        .receive(Account::Primary, ecash.clone(), serde_json::Value::Null)
+        .await?;
+    let amount = recovered_amount(
+        sender_mint
+            .await_final_receive_operation_state(cancel)
+            .await?,
+    );
+    assert_eq!(amount.face_value, live_amount);
+    settle(&sender, cancel).await;
+
+    // The command line reports a known zero, and does not start over
+    let receiver_mint = receiver.get_first_module::<MintClientModule>()?;
+    let args = [
+        "receive".into(),
+        base32::encode_prefixed(FEDIMINT_PREFIX, &ecash).into(),
+    ];
+    assert_eq!(
+        receiver_mint.handle_cli_command(&args).await?,
+        serde_json::json!({"Rejected": {"recovered": {"face_value": 0, "net_amount": 0}}})
+    );
+    receiver.wait_for_all_active_state_machines().await;
+    assert_eq!(
+        receiver.get_balance_for_btc(Account::Primary).await?,
+        Amount::ZERO
+    );
+    assert!(matches!(
+        receiver_mint
+            .receive(Account::Primary, ecash, serde_json::Value::Null)
+            .await,
+        Err(ReceiveECashError::AlreadyReceived)
+    ));
     Ok(())
 }
 
