@@ -32,6 +32,7 @@ use futures::StreamExt;
 use serde_json::Value;
 
 mod receive_atomicity;
+mod spent_notes;
 
 #[derive(Debug, PartialEq, Eq)]
 enum MintEvent {

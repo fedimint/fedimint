@@ -68,3 +68,17 @@ impl Event for ReceivePaymentUpdateEvent {
     const KIND: EventKind = EventKind::from_static("payment-receive-update");
     const PERSISTENCE: EventPersistence = EventPersistence::Persistent;
 }
+
+/// Event emitted when notes that were already spent are removed from the
+/// balance.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SpentNotesRemovedEvent {
+    pub account: Account,
+    pub amount: Amount,
+}
+
+impl Event for SpentNotesRemovedEvent {
+    const MODULE: Option<ModuleKind> = Some(KIND);
+    const KIND: EventKind = EventKind::from_static("spent-notes-removed");
+    const PERSISTENCE: EventPersistence = EventPersistence::Persistent;
+}

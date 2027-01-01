@@ -1,12 +1,16 @@
+use std::collections::BTreeMap;
+
 use clap::Parser;
 use fedimint_core::Amount;
 use fedimint_core::config::FederationId;
+use fedimint_core::core::Account;
 use fedimint_core::encoding::Encodable;
 use fedimint_mintv2_common::Denomination;
 
 use super::{
-    CliCommandError, ECash, FEDIMINT_PREFIX, Opts, base32, checked_note_total, resolve_ecash,
+    CliCommandError, ECash, FEDIMINT_PREFIX, Opts, base32, checked_note_total, json, resolve_ecash,
 };
+use crate::SpentNotes;
 
 fn ecash() -> ECash {
     ECash::new(FederationId::dummy(), vec![])
@@ -77,4 +81,19 @@ fn secret_file_conversion_and_redaction() {
     fedimint_core::util::write_overwrite(&path, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
     assert!(resolve_ecash(None, Some(path.clone())).is_err());
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn removed_spent_notes_are_listed_by_account_name() {
+    assert!(matches!(
+        Opts::try_parse_from(["mintv2", "remove-spent-notes"]),
+        Ok(Opts::RemoveSpentNotes)
+    ));
+    assert_eq!(
+        json(SpentNotes {
+            removed: BTreeMap::from([(Account::Secondary, Amount::from_msats(1024))]),
+            still_issuing: Amount::ZERO,
+        }),
+        serde_json::json!({ "removed": { "secondary": 1024 }, "still_issuing": 0 })
+    );
 }

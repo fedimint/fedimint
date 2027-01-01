@@ -20,6 +20,7 @@ pub mod issuance;
 mod migrations;
 mod output;
 mod receive;
+mod spent_notes;
 #[cfg(test)]
 mod tests;
 
@@ -72,7 +73,7 @@ use fedimint_mintv2_common::{
     Denomination, KIND, MintCommonInit, MintInput, MintModuleTypes, MintOutput, Note, RecoveryItem,
     verify_note,
 };
-use futures::{StreamExt, pin_mut};
+use futures::{Stream, StreamExt, pin_mut};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -86,6 +87,7 @@ use crate::input::{InputSMCommon, InputSMState, InputStateMachine};
 use crate::issuance::NoteIssuanceRequest;
 use crate::output::{MintOutputStateMachine, OutputSMCommon, OutputSMState};
 use crate::receive::{ReceiveSMState, ReceiveStateMachine};
+pub use crate::spent_notes::{RemoveSpentNotesError, SpentNotes};
 
 const TARGET_PER_DENOMINATION: usize = 3;
 /// How long a guardian sits out after failing to answer a slice request.
@@ -284,58 +286,22 @@ impl ClientModuleInit for MintClientInit {
             return Ok(None);
         }
 
-        let peer_pool = PeerPool::new(args.api().all_peers());
+        let recovery_items = recovery_items(
+            args.module_api().clone(),
+            state.next_index,
+            state.total_items,
+        );
 
-        let mut recovery_stream = futures::stream::iter(
-            (state.next_index..state.total_items).step_by(RECOVERY_SLICE_SIZE as usize),
-        )
-        .map(|start| {
-            let api = args.module_api().clone();
-            let end = std::cmp::min(start + RECOVERY_SLICE_SIZE, state.total_items);
-
-            async move { (start, end, api.fetch_recovery_slice_hash(start, end).await) }
-        })
-        .buffered(PARALLEL_HASH_REQUESTS)
-        .map(|(start, end, hash)| {
-            let module_api = args.module_api().clone();
-            let peer_pool = peer_pool.clone();
-
-            async move {
-                (
-                    start,
-                    download_slice(module_api, peer_pool, start, end, hash).await,
-                )
-            }
-        })
-        // Unordered, so a guardian that goes quiet holds up only its own
-        // slice. Delivering in order would let it halt everything: the other
-        // requests would finish, their results would fill the buffer, and no
-        // new request could start until the straggler returned. Downloading
-        // runs ahead of it instead, and the items are put back in order below.
-        .buffer_unordered(PARALLEL_SLICE_REQUESTS);
+        pin_mut!(recovery_items);
 
         // One filter for the whole wallet, so a candidate is found in a single
         // pass and only then tried against each account's nonces.
         let tweak_filter = issuance::tweak_filter(args.module_root_secret());
 
-        // Slices that arrived before the ones in front of them. An input
-        // spends an output that has to have been seen already, so items are
-        // scanned in index order however they turn up. This holds whatever
-        // downloaded while a slice was outstanding, which the timeout bounds.
-        let mut pending: BTreeMap<u64, Vec<RecoveryItem>> = BTreeMap::new();
-
         loop {
-            let items = loop {
-                if let Some(items) = pending.remove(&state.next_index) {
-                    break items;
-                }
-
-                let (start, items) = recovery_stream.next().await.ok_or_else(|| {
-                    ClientModuleError::other("Recovery stream finished before recovery is complete")
-                })?;
-
-                pending.insert(start, items);
-            };
+            let items = recovery_items.next().await.ok_or_else(|| {
+                ClientModuleError::other("Recovery stream finished before recovery is complete")
+            })?;
 
             for item in &items {
                 match item {
@@ -1624,6 +1590,73 @@ impl PeerPool {
         self.sender
             .try_send(peer)
             .expect("Only peers taken from the pool are put back");
+    }
+}
+
+/// Download the recovery items from `start` up to `end` and yield them slice by
+/// slice, in index order.
+///
+/// Retries without end while the federation cannot be reached, and finishes
+/// early only if a slice turns out shorter than requested.
+fn recovery_items(
+    module_api: DynModuleApi,
+    start: u64,
+    end: u64,
+) -> impl Stream<Item = Vec<RecoveryItem>> {
+    let peer_pool = PeerPool::new(module_api.all_peers());
+    let hash_api = module_api.clone();
+
+    let slices = futures::stream::iter((start..end).step_by(RECOVERY_SLICE_SIZE as usize))
+        .map(move |start| {
+            let api = hash_api.clone();
+            let end = std::cmp::min(start + RECOVERY_SLICE_SIZE, end);
+
+            async move { (start, end, api.fetch_recovery_slice_hash(start, end).await) }
+        })
+        .buffered(PARALLEL_HASH_REQUESTS)
+        .map(move |(start, end, hash)| {
+            let module_api = module_api.clone();
+            let peer_pool = peer_pool.clone();
+
+            async move {
+                (
+                    start,
+                    download_slice(module_api, peer_pool, start, end, hash).await,
+                )
+            }
+        })
+        // Unordered, so a guardian that goes quiet holds up only its own
+        // slice. Delivering in order would let it halt everything: the other
+        // requests would finish, their results would fill the buffer, and no
+        // new request could start until the straggler returned. Downloading
+        // runs ahead of it instead, and the items are put back in order below.
+        .buffer_unordered(PARALLEL_SLICE_REQUESTS);
+
+    async_stream::stream! {
+        pin_mut!(slices);
+
+        // Slices that arrived before the ones in front of them. An input
+        // spends an output that has to have been seen already, so items are
+        // yielded in index order however they turn up. This holds whatever
+        // downloaded while a slice was outstanding, which the timeout bounds.
+        let mut pending: BTreeMap<u64, Vec<RecoveryItem>> = BTreeMap::new();
+        let mut next_index = start;
+
+        while next_index < end {
+            if let Some(items) = pending.remove(&next_index) {
+                next_index += items.len() as u64;
+
+                yield items;
+
+                continue;
+            }
+
+            let Some((start, items)) = slices.next().await else {
+                return;
+            };
+
+            pending.insert(start, items);
+        }
     }
 }
 
