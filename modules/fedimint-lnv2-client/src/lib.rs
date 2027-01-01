@@ -502,6 +502,10 @@ impl LightningClientModule {
     /// gateways, checking if one of them match the invoice's payee public
     /// key, then queries the gateway for `RoutingInfo` to determine if it is
     /// online.
+    ///
+    /// This does not check whether the gateway currently accepts receives.
+    /// Callers that will request an invoice should use
+    /// [`Self::select_receive_gateway`] instead.
     pub async fn select_gateway(
         &self,
         invoice: Option<Bolt11Invoice>,
@@ -1120,7 +1124,15 @@ impl LightningClientModule {
     /// accepts incoming payments for this federation. A gateway that answers
     /// but has turned receives off is skipped rather than handed an invoice
     /// request it would refuse.
-    async fn select_receive_gateway(&self) -> Result<(SafeUrl, RoutingInfo), SelectGatewayError> {
+    ///
+    /// [`Self::select_gateway`] only checks that a gateway is online, so a
+    /// caller that picks a gateway and then calls [`Self::receive_with_terms`]
+    /// should use this method. Otherwise it can be handed a gateway with
+    /// receives turned off even when another registered gateway would issue
+    /// the invoice.
+    pub async fn select_receive_gateway(
+        &self,
+    ) -> Result<(SafeUrl, RoutingInfo), SelectGatewayError> {
         let gateways = self
             .module_api
             .gateways()
