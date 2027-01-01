@@ -19,21 +19,40 @@ get_published_crate_names() {
         | sort
 }
 
-# Query crates.io for owners of a crate
+# Keep the response body in a file so curl can discard it between retries.
+response_file=$(mktemp)
+trap 'rm -f "$response_file"' EXIT
+
+# Return 2 only for an unpublished crate, 1 for an inconclusive lookup.
 get_crate_owners() {
     local crate="$1"
-    local response
-    response=$(curl -sS --retry 3 --retry-delay 2 \
+    local status
+    status=$(curl -sS --retry 3 --retry-delay 2 \
+        --output "$response_file" --write-out '%{http_code}' \
         -H "User-Agent: fedimint-ci-ownership-check" \
-        "https://crates.io/api/v1/crates/${crate}/owners")
+        "https://crates.io/api/v1/crates/${crate}/owners") || {
+        echo "curl failed (exit $?)"
+        return 1
+    }
 
-    # Check if the crate exists on crates.io
-    if echo "$response" | jq -e '.errors // empty | length > 0' > /dev/null 2>&1; then
-        echo "NOT_PUBLISHED"
-        return
+    if [ "$status" = 404 ] && jq -es --arg crate "$crate" '
+        length == 1 and .[0].errors[0].detail == ("crate `" + $crate + "` does not exist")
+    ' "$response_file" >/dev/null; then
+        return 2
+    fi
+    if [ "$status" != 200 ]; then
+        echo "HTTP $status"
+        return 1
     fi
 
-    echo "$response" | jq -r '.users[]?.login' | sort
+    jq -ers '
+        select(length == 1) | .[0].users
+        | select(type == "array" and all(.[]; .login | type == "string" and length > 0))
+        | map(.login) | sort | join("\n")
+    ' "$response_file" || {
+        echo "invalid ownership response"
+        return 1
+    }
 }
 
 main() {
@@ -46,25 +65,29 @@ main() {
     local missing_owners=()
     local extra_owners=()
     local not_published=()
+    local lookup_failures=()
     local errors=0
 
     for crate in $crates; do
         echo -n "Checking ${crate}... "
         local owners
-        owners=$(get_crate_owners "$crate")
-
-        if [ "$owners" = "NOT_PUBLISHED" ]; then
-            echo "not yet published on crates.io"
-            not_published+=("$crate")
+        owners=$(get_crate_owners "$crate") || {
+            if [ "$?" -eq 2 ]; then
+                echo "not yet published on crates.io"
+                not_published+=("$crate")
+            else
+                echo "lookup failed: $owners"
+                lookup_failures+=("${crate}: $owners")
+            fi
             # Rate limit: crates.io asks for max 1 req/sec
             sleep 1
             continue
-        fi
+        }
 
         # Check for missing required owners
         local crate_missing=()
         for required in "${REQUIRED_OWNERS[@]}"; do
-            if ! echo "$owners" | grep -qx "$required"; then
+            if ! grep -Fxq "$required" <<< "$owners"; then
                 crate_missing+=("$required")
             fi
         done
@@ -112,6 +135,15 @@ main() {
             summary+="- \`${entry}\`\n"
         done
         summary+="\n"
+    fi
+
+    if [ ${#lookup_failures[@]} -gt 0 ]; then
+        summary+="### :x: Failed ownership lookups (${#lookup_failures[@]})\n\n"
+        for entry in "${lookup_failures[@]}"; do
+            summary+="- ${entry}\n"
+        done
+        summary+="\n"
+        errors=1
     fi
 
     if [ ${#missing_owners[@]} -gt 0 ]; then
