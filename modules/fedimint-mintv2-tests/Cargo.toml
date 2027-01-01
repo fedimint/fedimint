@@ -45,9 +45,12 @@ tracing = { workspace = true }
 [dev-dependencies]
 assert_matches = { workspace = true }
 async-trait = { workspace = true }
+fedimint-cursed-redb = { workspace = true }
 fedimint-dummy-client = { workspace = true }
 fedimint-dummy-common = { workspace = true }
 fedimint-dummy-server = { workspace = true }
+fedimint-rocksdb = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

@@ -4521,6 +4521,7 @@ dependencies = [
  "devimint",
  "fedimint-client",
  "fedimint-core",
+ "fedimint-cursed-redb",
  "fedimint-dummy-client",
  "fedimint-dummy-common",
  "fedimint-dummy-server",
@@ -4529,6 +4530,7 @@ dependencies = [
  "fedimint-mintv2-client",
  "fedimint-mintv2-common",
  "fedimint-mintv2-server",
+ "fedimint-rocksdb",
  "fedimint-server-core",
  "fedimint-tbs",
  "fedimint-testing",
@@ -4539,6 +4541,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.27.1",
+ "tempfile",
  "tokio",
  "tracing",
 ]

@@ -1390,6 +1390,78 @@ async fn unsolicited_dust_contract_does_not_wedge_the_client() -> anyhow::Result
     Ok(())
 }
 
+/// If building the claim transaction fails, the balance stays as it was and the
+/// claim is tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_claim_is_tried_again() -> anyhow::Result<()> {
+    let fixtures = fixtures();
+    let fed = fixtures.new_fed_degraded().await;
+    let client = fed.new_client().await;
+    let funder = fed.new_client().await;
+
+    let dummy = client.get_first_module::<DummyClientModule>()?;
+    dummy.mock_receive(sats(500), AmountUnit::BITCOIN).await;
+    funder
+        .get_first_module::<DummyClientModule>()?
+        .mock_receive(sats(10_000), AmountUnit::BITCOIN)
+        .await;
+
+    let lightning = client.get_first_module::<LightningClientModule>()?;
+    let operation_id = lightning
+        .receive(
+            Account::Primary,
+            sats(1_000),
+            3600,
+            Bolt11InvoiceDescription::Direct(String::new()),
+            Some(mock::gateway()),
+            Value::Null,
+        )
+        .await?
+        .1;
+    let contract = match client
+        .operation_log()
+        .get_operation(operation_id)
+        .await
+        .context("Operation not found")?
+        .meta::<LightningOperationMeta>()
+    {
+        LightningOperationMeta::Receive(meta) => meta.contract,
+        _ => panic!("Operation Meta is not a Receive variant"),
+    };
+
+    dummy.fail_next_receives(3);
+    fund_incoming_contract(&funder, &contract).await?;
+
+    retry(
+        "waiting for the claim to fail",
+        backoff_util::aggressive_backoff(),
+        || async {
+            anyhow::ensure!(dummy.failures_left() < 3);
+            Ok(())
+        },
+    )
+    .await?;
+    assert_eq!(
+        client.get_balance_for_btc(Account::Primary).await?,
+        sats(500)
+    );
+
+    assert_eq!(
+        lightning
+            .await_final_receive_operation_state(operation_id)
+            .await?,
+        FinalReceiveOperationState::Claimed
+    );
+    assert_eq!(dummy.failures_left(), 0);
+    client.await_no_active_states(operation_id).await;
+    assert_eq!(
+        client.get_balance_for_btc(Account::Primary).await?,
+        sats(500) + contract.commitment.amount - msats(1_000)
+    );
+
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 /// The test fixture's primary module is the dummy module, which holds a single
 /// balance. Every entry point that binds money to an account has to refuse

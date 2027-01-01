@@ -7,6 +7,8 @@
 use core::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::SeqCst;
 
 use db::{DbKeyPrefix, DummyClientFundsKey, DummyClientFundsKeyPrefixAll};
 use fedimint_client_module::db::ClientModuleMigrationFn;
@@ -41,7 +43,7 @@ use tokio::sync::watch;
 
 pub mod db;
 mod input_sm;
-mod output_sm;
+pub mod output_sm;
 
 use input_sm::{DummyInputSMCommon, DummyInputSMState, DummyInputStateMachine};
 use output_sm::{DummyOutputSMCommon, DummyOutputSMState, DummyOutputStateMachine};
@@ -99,6 +101,8 @@ pub struct DummyClientModule {
     notifier: ModuleNotifier<DummyStateMachine>,
     client_ctx: ClientContext<Self>,
     balance_update_sender: watch::Sender<()>,
+    /// See [`Self::fail_next_receives`]
+    failures_left: AtomicU64,
 }
 
 impl std::fmt::Debug for DummyClientModule {
@@ -176,6 +180,19 @@ impl ClientModule for DummyClientModule {
         ClientModuleError,
     > {
         dbtx.ensure_isolated().expect("must be isolated");
+
+        if output_amount < input_amount
+            && self
+                .failures_left
+                .fetch_update(SeqCst, SeqCst, |failures| failures.checked_sub(1))
+                .is_ok()
+        {
+            // Leave a write behind for the caller to undo
+            dbtx.insert_entry(&DummyClientFundsKey(unit), &Amount::ZERO)
+                .await;
+
+            return Err(ClientModuleError::other("Failing as told to"));
+        }
 
         match input_amount.cmp(&output_amount) {
             Ordering::Less => {
@@ -348,6 +365,18 @@ impl DummyClientModule {
             .make_client_inputs(ClientInputBundle::new_no_sm(vec![client_input]))
     }
 
+    /// Makes the next `n` transactions that would add funds to this module
+    /// fail, after it wrote to the database (for testing)
+    pub fn fail_next_receives(&self, n: u64) {
+        self.failures_left.store(n, SeqCst);
+    }
+
+    /// How many of the failures asked for with [`Self::fail_next_receives`]
+    /// are still to come (for testing)
+    pub fn failures_left(&self) -> u64 {
+        self.failures_left.load(SeqCst)
+    }
+
     /// Add funds to the local balance (for testing)
     pub async fn mock_receive(&self, amount: Amount, unit: AmountUnit) {
         let mut dbtx = self.db.begin_transaction().await;
@@ -440,6 +469,7 @@ impl ClientModuleInit for DummyClientInit {
             notifier: args.notifier().clone(),
             client_ctx: args.context(),
             balance_update_sender: watch::channel(()).0,
+            failures_left: AtomicU64::new(0),
         })
     }
 

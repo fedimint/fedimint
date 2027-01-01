@@ -2203,13 +2203,24 @@ async fn lnv2_incoming_contract_with_invalid_preimage_is_refunded() -> anyhow::R
 
     assert!(contract.verify());
 
+    let balance = client.get_balance_for_btc(Account::Primary).await?;
+    let dummy = client.get_first_module::<DummyClientModule>()?;
+    let operation_id = OperationId::from_encodable(&contract);
+    let gateway_module = client.get_first_module::<GatewayClientModuleV2>()?;
+
+    // Funding the contract takes funds, so only the first attempts to refund it
+    // fail.
+    dummy.fail_next_receives(2);
+
     assert_eq!(
-        client
-            .get_first_module::<GatewayClientModuleV2>()?
+        gateway_module
             .relay_direct_swap(contract, 900, true)
             .await?,
         Some(FinalReceiveState::Refunded)
     );
+    assert_eq!(dummy.failures_left(), 0);
+    client.await_no_active_states(operation_id).await;
+    assert!(client.get_balance_for_btc(Account::Primary).await? > balance - sats(10));
 
     Ok(())
 }

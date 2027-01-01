@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fedimint_client_module::error::AddStateMachinesError;
@@ -10,7 +11,9 @@ use fedimint_client_module::sm::{
 };
 use fedimint_core::core::{Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::db::mem_impl::MemDatabase;
-use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped as _};
+use fedimint_core::db::{
+    Database, IDatabaseTransactionOpsCore as _, IDatabaseTransactionOpsCoreTyped as _,
+};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::runtime;
@@ -28,6 +31,8 @@ use crate::sm::notifier::Notifier;
 enum MockStateMachine {
     Start,
     ReceivedNonNull(u64),
+    /// Aborts its transition, with a write in it, this many times
+    AbortTimes(u64),
     Final,
 }
 
@@ -96,6 +101,27 @@ impl State for MockStateMachine {
                     |_dbtx, (), _state| Box::pin(async { MockStateMachine::Final }),
                 )]
             }
+            MockStateMachine::AbortTimes(times) => {
+                let times = *times;
+                let attempts = context.attempts.clone();
+                vec![StateTransition::new(async {}, move |dbtx, (), state| {
+                    let attempts = attempts.clone();
+                    Box::pin(async move {
+                        let previous = dbtx
+                            .module_tx()
+                            .raw_insert_bytes(MOCK_WRITE_KEY, &[1])
+                            .await
+                            .unwrap();
+                        assert_eq!(previous, None, "Aborted attempts leave nothing behind");
+
+                        if attempts.fetch_add(1, Ordering::SeqCst) < times {
+                            dbtx.abort_transition("Not yet");
+                            return state;
+                        }
+                        MockStateMachine::Final
+                    })
+                })]
+            }
             MockStateMachine::Final => {
                 vec![]
             }
@@ -122,6 +148,8 @@ struct MockContext {
     /// triggers subscribe to `broadcast` before they are polled, so a value
     /// sent once the state is listed here reaches them.
     running: watch::Sender<Vec<MockStateMachine>>,
+    /// How often the transition of [`MockStateMachine::AbortTimes`] ran
+    attempts: Arc<AtomicU64>,
 }
 
 impl IntoDynInstance for MockContext {
@@ -135,6 +163,9 @@ impl IntoDynInstance for MockContext {
 impl Context for MockContext {
     const KIND: Option<ModuleKind> = None;
 }
+
+/// Module key that [`MockStateMachine::AbortTimes`] writes to
+const MOCK_WRITE_KEY: &[u8] = &[1];
 
 /// The operation every [`MockStateMachine`] belongs to.
 const MOCK_OPERATION: OperationId = OperationId([0u8; 32]);
@@ -173,6 +204,7 @@ fn build_executor() -> (
         MockContext {
             broadcast: broadcast.clone(),
             running,
+            attempts: Arc::default(),
         },
     );
     let (log_ordering_wakeup_tx, _log_ordering_wakeup_rx) = watch::channel(());
@@ -457,4 +489,54 @@ async fn awaiting_no_active_states_notices_a_terminal_state_being_inactivated() 
         .expect("The executor made the terminal state inactive");
 
     assert!(!executor.has_active_states(MOCK_OPERATION).await);
+}
+
+/// An aborted transition commits nothing and does not stop other state
+/// machines. It runs again until it goes through.
+#[tokio::test]
+async fn aborted_transition_is_retried_and_commits_nothing() {
+    const MOCK_INSTANCE: ModuleInstanceId = 42;
+
+    let (executor, sender, mut running, db) = build_executor();
+    start_executor(&executor);
+
+    executor
+        .add_state_machines(vec![
+            DynState::from_typed(MOCK_INSTANCE, MockStateMachine::AbortTimes(2)),
+            DynState::from_typed(MOCK_INSTANCE, MockStateMachine::ReceivedNonNull(7)),
+        ])
+        .await
+        .unwrap();
+
+    await_running(&mut running, &MockStateMachine::ReceivedNonNull(7)).await;
+    sender.send(7).unwrap();
+    runtime::sleep(NOT_YET).await;
+
+    assert!(
+        executor
+            .contains_inactive_state(MOCK_INSTANCE, MockStateMachine::ReceivedNonNull(7))
+            .await,
+        "The other state machine goes on"
+    );
+    assert!(
+        executor
+            .contains_active_state(MOCK_INSTANCE, MockStateMachine::AbortTimes(2))
+            .await,
+        "The aborted state stays active"
+    );
+    let written = || async {
+        db.begin_transaction_nc()
+            .await
+            .to_ref_with_prefix_module_id(MOCK_INSTANCE)
+            .0
+            .raw_get_bytes(MOCK_WRITE_KEY)
+            .await
+            .unwrap()
+    };
+    assert_eq!(written().await, None);
+
+    runtime::timeout(SOON, executor.await_no_active_states(MOCK_OPERATION))
+        .await
+        .expect("The transition goes through in the end");
+    assert_eq!(written().await, Some(vec![1]));
 }

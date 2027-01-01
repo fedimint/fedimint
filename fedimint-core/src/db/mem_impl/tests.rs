@@ -67,6 +67,11 @@ async fn test_dbtx_remove_by_prefix() {
 }
 
 #[test_log::test(tokio::test)]
+async fn test_dbtx_undo() {
+    fedimint_core::db::verify_undo(database()).await;
+}
+
+#[test_log::test(tokio::test)]
 async fn test_expect_write_conflict() {
     fedimint_core::db::expect_write_conflict(database()).await;
 }

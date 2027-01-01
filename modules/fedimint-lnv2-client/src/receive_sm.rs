@@ -148,7 +148,7 @@ impl ReceiveStateMachine {
             // this has to end in a state rather than a panic: the executor polls this
             // transition, a panic in it takes the whole client down, and because
             // nothing commits it would do so again on every restart.
-            Err(err) => {
+            Err(err) if err.is_insufficient_funds() => {
                 warn!(
                     target: LOG_CLIENT_MODULE_LNV2,
                     err = %err.fmt_compact(),
@@ -157,6 +157,16 @@ impl ReceiveStateMachine {
                 );
 
                 return old_state.update(ReceiveSMState::Uneconomical);
+            }
+            // The claim transaction was not submitted for another reason, so try
+            // again later.
+            Err(err) => {
+                dbtx.abort_transition(format!(
+                    "Failed to claim incoming contract: {}",
+                    err.fmt_compact()
+                ));
+
+                return old_state;
             }
         };
 

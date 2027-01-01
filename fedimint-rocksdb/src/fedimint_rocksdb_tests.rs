@@ -253,6 +253,11 @@ async fn test_dbtx_remove_by_prefix() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_dbtx_undo() {
+    fedimint_core::db::verify_undo(open_temp_db("fcb-rocksdb-test-undo")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_module_dbtx() {
     fedimint_core::db::verify_module_prefix(open_temp_db("fcb-rocksdb-test-module-prefix")).await;
 }

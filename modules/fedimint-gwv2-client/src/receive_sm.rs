@@ -326,7 +326,7 @@ impl ReceiveStateMachine {
             // for it, so the loss is bounded by the contract; a panic here would not
             // be, because it runs in the executor and would take down every payment
             // this gateway handles for the federation, on every restart.
-            Err(err) => {
+            Err(err) if err.is_insufficient_funds() => {
                 warn!(
                     target: LOG_CLIENT_MODULE_GW,
                     err = %err.fmt_compact(),
@@ -352,6 +352,16 @@ impl ReceiveStateMachine {
                     .await;
 
                 return old_state.update(ReceiveSMState::Failure);
+            }
+            // The refund transaction was not submitted for another reason, so try
+            // again later.
+            Err(err) => {
+                dbtx.abort_transition(format!(
+                    "Failed to refund incoming contract: {}",
+                    err.fmt_compact()
+                ));
+
+                return old_state;
             }
         };
 
