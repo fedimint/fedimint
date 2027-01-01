@@ -645,6 +645,13 @@ impl<'a> GatewayClient {
                 let parts_per_million = channel
                     .get("parts_per_million")
                     .and_then(serde_json::Value::as_u64);
+                let pending_open = channel
+                    .get("pending_open")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .context("pending_open must be valid")?
+                    .flatten();
                 Ok(ChannelInfo {
                     remote_pubkey: remote_pubkey
                         .parse()
@@ -658,6 +665,7 @@ impl<'a> GatewayClient {
                     remote_address,
                     base_fee_msat,
                     parts_per_million,
+                    pending_open,
                 })
             })
             .collect::<Result<Vec<ChannelInfo>>>()?;

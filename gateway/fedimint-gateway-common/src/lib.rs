@@ -517,6 +517,21 @@ pub struct ChannelInfo {
     /// fee policy.
     #[serde(default)]
     pub parts_per_million: Option<u64>,
+    /// Set while the channel's funding transaction is awaiting confirmations.
+    /// Such a channel is never `is_active` and its liquidity is not usable yet.
+    #[serde(default)]
+    pub pending_open: Option<PendingOpen>,
+}
+
+/// Progress of a channel that is still opening.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PendingOpen {
+    /// Confirmations of the funding transaction so far. `None` if the backend
+    /// does not report it.
+    pub confirmations: Option<u32>,
+    /// Confirmations needed before the channel can be used. `None` if the
+    /// backend does not report it.
+    pub confirmations_required: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
