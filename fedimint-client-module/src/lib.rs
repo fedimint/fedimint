@@ -47,7 +47,7 @@ pub use crate::error::{
 pub use crate::module::{ClientModule, StateGenerator};
 use crate::sm::executor::ContextGen;
 use crate::sm::{ClientSMDatabaseTransaction, DynState, IState, State};
-use crate::transaction::{ClientInput, ClientOutputBundle, TxSubmissionStates};
+use crate::transaction::{ClientInput, ClientOutputBundle, TxSubmissionStates, await_tx_decision};
 
 pub mod api;
 
@@ -390,20 +390,10 @@ impl DynGlobalClientContext {
         DynGlobalClientContext::from(())
     }
 
+    /// Waits until the transaction is accepted or rejected, even if the update
+    /// stream ends in the meantime, see [`await_tx_decision`].
     pub async fn await_tx_accepted(&self, query_txid: TransactionId) -> Result<(), String> {
-        self.transaction_update_stream()
-            .await
-            .filter_map(|tx_update| {
-                std::future::ready(match tx_update.state {
-                    TxSubmissionStates::Accepted(txid) if txid == query_txid => Some(Ok(())),
-                    TxSubmissionStates::Rejected(txid, submit_error) if txid == query_txid => {
-                        Some(Err(submit_error))
-                    }
-                    _ => None,
-                })
-            })
-            .next_or_pending()
-            .await
+        await_tx_decision(|| self.transaction_update_stream(), query_txid).await
     }
 
     /// The claim is credited to the operation's account, and any change the
