@@ -1,6 +1,8 @@
 use std::cell::Cell;
 
-use super::ensure_wallet_loaded;
+use fedimint_core::util::SafeUrl;
+
+use super::{ensure_wallet_loaded, wallet_rpc_urls};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalletError {
@@ -210,4 +212,59 @@ fn repeated_construction_reuses_wallet_after_loading_it() {
 
     assert_eq!(wallet.load_calls.get(), 1);
     assert_eq!(wallet.create_calls.get(), 0);
+}
+
+#[test]
+fn wallet_rpc_urls_preserve_base_path() {
+    let cases = [
+        (
+            "http://127.0.0.1:8332",
+            "gateway",
+            "http://127.0.0.1:8332/wallet/",
+            "http://127.0.0.1:8332/wallet/gateway",
+        ),
+        (
+            "http://127.0.0.1:8332/",
+            "gateway",
+            "http://127.0.0.1:8332/wallet/",
+            "http://127.0.0.1:8332/wallet/gateway",
+        ),
+        (
+            "http://proxy.local:8080/bitcoin/rpc",
+            "gateway",
+            "http://proxy.local:8080/bitcoin/rpc/wallet/",
+            "http://proxy.local:8080/bitcoin/rpc/wallet/gateway",
+        ),
+        (
+            "http://proxy.local:8080/bitcoin/rpc/",
+            "gateway",
+            "http://proxy.local:8080/bitcoin/rpc/wallet/",
+            "http://proxy.local:8080/bitcoin/rpc/wallet/gateway",
+        ),
+        (
+            "http://proxy.local:8080/bitcoin/rpc///",
+            "gateway",
+            "http://proxy.local:8080/bitcoin/rpc/wallet/",
+            "http://proxy.local:8080/bitcoin/rpc/wallet/gateway",
+        ),
+        (
+            "https://rpc.example.com/v1/endpoint",
+            "gateway",
+            "https://rpc.example.com/v1/endpoint/wallet/",
+            "https://rpc.example.com/v1/endpoint/wallet/gateway",
+        ),
+        (
+            "http://[::1]:8332/bitcoin/rpc",
+            "gateway",
+            "http://[::1]:8332/bitcoin/rpc/wallet/",
+            "http://[::1]:8332/bitcoin/rpc/wallet/gateway",
+        ),
+    ];
+
+    for (raw_url, wallet_name, expected_default, expected_wallet) in cases {
+        let url = SafeUrl::parse(raw_url).expect("valid test URL");
+        let (default_url, wallet_url) = wallet_rpc_urls(&url, wallet_name);
+        assert_eq!(default_url, expected_default, "default url for {raw_url}");
+        assert_eq!(wallet_url, expected_wallet, "wallet url for {raw_url}");
+    }
 }
