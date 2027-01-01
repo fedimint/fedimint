@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::future::{Future, pending};
-use std::pin::Pin;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use bitcoin::key::Secp256k1;
@@ -32,12 +33,13 @@ use fedimint_core::runtime::timeout;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::{Amount, NumPeers, PeerId};
 use fedimint_derive_secret::DerivableSecret;
+use futures::task::noop_waker_ref;
 use futures::{StreamExt as _, poll};
 use tokio::select;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::yield_now;
 
-use super::{Client, ModuleRecoveryFuture, RecoveryStatus};
+use super::{Client, ModuleRecoveryFactory, ModuleRecoveryFuture, RecoveryStatus};
 use crate::ClientHandle;
 use crate::db::{
     CachedApiVersionSet, CachedApiVersionSetKey, ClientModuleRecovery, PeerLastApiVersionsSummary,
@@ -67,6 +69,17 @@ fn is_recovery_failure(error: &ClientModuleError) -> bool {
 struct ModuleRecoveries {
     task: Pin<Box<dyn Future<Output = ()>>>,
     status_receiver: watch::Receiver<BTreeMap<ModuleInstanceId, RecoveryStatus>>,
+}
+
+/// A recovery whose only attempt is `recovery`, for tests that never retry it.
+fn single_attempt(
+    recovery: ModuleRecoveryFuture,
+    progress_receiver: watch::Receiver<RecoveryProgress>,
+) -> ModuleRecoveryFactory {
+    let mut attempt = Some((recovery, progress_receiver));
+    Box::new(move |_progress: RecoveryProgress| {
+        attempt.take().expect("Recovery must not be retried")
+    })
 }
 
 fn run_module_recoveries() -> ModuleRecoveries {
@@ -123,9 +136,19 @@ fn run_module_recoveries() -> ModuleRecoveries {
             db,
             log_ordering_wakeup_tx,
             recovery_sender,
-            module_recoveries,
-            module_recovery_progress_receivers,
+            module_recoveries
+                .into_iter()
+                .map(|(module_instance_id, recovery)| {
+                    let progress_receiver =
+                        module_recovery_progress_receivers[&module_instance_id].clone();
+                    (
+                        module_instance_id,
+                        single_attempt(recovery, progress_receiver),
+                    )
+                })
+                .collect(),
             module_kinds,
+            TaskGroup::new().make_handle(),
         )
         .await;
     });
@@ -262,18 +285,19 @@ fn run_single_module_recovery(
         db.clone(),
         log_ordering_wakeup_tx,
         recovery_sender,
-        [(FAILING_MODULE_INSTANCE_ID, recovery)]
-            .into_iter()
-            .collect(),
-        [(FAILING_MODULE_INSTANCE_ID, module_progress_receiver)]
-            .into_iter()
-            .collect(),
+        [(
+            FAILING_MODULE_INSTANCE_ID,
+            single_attempt(recovery, module_progress_receiver),
+        )]
+        .into_iter()
+        .collect(),
         [(
             FAILING_MODULE_INSTANCE_ID,
             ModuleKind::from_static_str("failing"),
         )]
         .into_iter()
         .collect(),
+        TaskGroup::new().make_handle(),
     ));
 
     SingleModuleRecovery {
@@ -644,6 +668,7 @@ async fn recovery_failure_wins_if_completion_is_also_observable() {
                         total: 10,
                     },
                     error: Arc::new(ClientModuleError::other(RecoveryFailure)),
+                    retry: Arc::default(),
                 },
             ),
             (
@@ -728,6 +753,7 @@ async fn failed_status_is_not_overwritten_by_late_module_progress() {
         RecoveryStatus::Failed {
             last_progress,
             error,
+            ..
         } => {
             assert_eq!(
                 progress_tuple(*last_progress),
@@ -798,6 +824,7 @@ async fn wait_for_module_kind_recovery_reports_failure_despite_other_kind_failin
             RecoveryStatus::Failed {
                 last_progress: in_progress,
                 error: Arc::new(ClientModuleError::other(RecoveryFailure)),
+                retry: Arc::default(),
             },
         );
     });
@@ -810,6 +837,7 @@ async fn wait_for_module_kind_recovery_reports_failure_despite_other_kind_failin
             RecoveryStatus::Failed {
                 last_progress: in_progress,
                 error: Arc::new(ClientModuleError::other("other module recovery went wrong")),
+                retry: Arc::default(),
             },
         );
     });
@@ -1183,4 +1211,493 @@ fn heal_cached_api_version_set_keeps_cached_entries() {
         vec![1, 2, 3]
     );
     assert_eq!(healed.modules.get(&3), Some(&cached_module_version));
+}
+
+/// The failure of one numbered attempt, so an old error can't pass as new.
+#[derive(Debug, thiserror::Error)]
+#[error("recovery attempt {0} failed")]
+struct AttemptFailure(usize);
+
+fn attempt_number(error: &ClientModuleError) -> usize {
+    match error {
+        ClientModuleError::Other(source) => {
+            source
+                .downcast_ref::<AttemptFailure>()
+                .expect("Failure must come from a test attempt")
+                .0
+        }
+        other => panic!("Unexpected module error: {other:?}"),
+    }
+}
+
+struct Attempt {
+    resumed_from: (u32, u32),
+    progress: watch::Sender<RecoveryProgress>,
+    outcome: Option<oneshot::Sender<Result<(), ClientModuleError>>>,
+}
+
+/// Recoveries that can be started any number of times, the test deciding the
+/// progress and outcome of each attempt. Attempts are numbered from 1.
+#[derive(Clone, Default)]
+struct RecoverySource(Arc<Mutex<BTreeMap<ModuleInstanceId, Vec<Attempt>>>>);
+
+impl RecoverySource {
+    fn factory(&self, id: ModuleInstanceId) -> ModuleRecoveryFactory {
+        let source = self.clone();
+        Box::new(move |resume_from: RecoveryProgress| {
+            let (progress, progress_receiver) = watch::channel(resume_from);
+            let (outcome, outcome_receiver) = oneshot::channel();
+            source
+                .0
+                .lock()
+                .expect("Not poisoned")
+                .entry(id)
+                .or_default()
+                .push(Attempt {
+                    resumed_from: progress_tuple(resume_from),
+                    progress,
+                    outcome: Some(outcome),
+                });
+            let recovery = Box::pin(async move {
+                outcome_receiver
+                    .await
+                    .expect("Outcome sender must stay alive")
+                    .map(|()| None)
+            }) as ModuleRecoveryFuture;
+            (recovery, progress_receiver)
+        })
+    }
+
+    fn with<T>(
+        &self,
+        id: ModuleInstanceId,
+        attempt: usize,
+        f: impl FnOnce(&mut Attempt) -> T,
+    ) -> T {
+        f(&mut self
+            .0
+            .lock()
+            .expect("Not poisoned")
+            .get_mut(&id)
+            .expect("Started")[attempt - 1])
+    }
+
+    fn starts(&self, id: ModuleInstanceId) -> usize {
+        self.0
+            .lock()
+            .expect("Not poisoned")
+            .get(&id)
+            .map_or(0, Vec::len)
+    }
+
+    fn report(&self, id: ModuleInstanceId, attempt: usize, complete: u32) {
+        self.with(id, attempt, |a| {
+            a.progress.send_replace(RecoveryProgress {
+                complete,
+                total: 10,
+            });
+        });
+    }
+
+    fn finish(&self, id: ModuleInstanceId, attempt: usize, result: Result<(), ClientModuleError>) {
+        let outcome = self
+            .with(id, attempt, |a| a.outcome.take())
+            .expect("Finished once");
+        outcome.send(result).expect("Attempt must still be running");
+    }
+}
+
+struct RetryRig {
+    task: Pin<Box<dyn Future<Output = ()>>>,
+    /// Shares its task group with the recovery task, as a real client does.
+    client: Arc<Client>,
+    db: Database,
+    source: RecoverySource,
+    status: watch::Receiver<BTreeMap<ModuleInstanceId, RecoveryStatus>>,
+}
+
+/// Starts the recovery task with the first attempt of every module running.
+async fn retry_rig(ids: &[ModuleInstanceId]) -> RetryRig {
+    let initial = RecoveryProgress {
+        complete: 0,
+        total: 10,
+    };
+    let (sender, status) = watch::channel(
+        ids.iter()
+            .map(|id| (*id, RecoveryStatus::InProgress(initial)))
+            .collect(),
+    );
+    let client = Arc::new(client_for_recovery_test(status.clone(), recovery_module_kinds()).await);
+    let db = Database::new(MemDatabase::new(), ModuleRegistry::default());
+    let source = RecoverySource::default();
+    let (wakeup, _) = watch::channel(());
+    let mut task: Pin<Box<dyn Future<Output = ()>>> = Box::pin(Client::run_module_recoveries_task(
+        db.clone(),
+        wakeup,
+        sender,
+        ids.iter().map(|id| (*id, source.factory(*id))).collect(),
+        ids.iter()
+            .map(|id| (*id, recovery_module_kinds()[id].clone()))
+            .collect(),
+        client.task_group.make_handle(),
+    ));
+    drive_recovery_task(&mut task).await;
+    RetryRig {
+        task,
+        client,
+        db,
+        source,
+        status,
+    }
+}
+
+/// Awaits `future` while running the recovery task, which may finish meanwhile.
+async fn drive_until<T>(
+    task: &mut Pin<Box<dyn Future<Output = ()>>>,
+    future: impl Future<Output = T>,
+) -> T {
+    let mut future = Box::pin(future);
+    timeout(WAIT_TIMEOUT, async {
+        select! {
+            // The call must be made before the task gets to run again.
+            biased;
+            result = &mut future => result,
+            () = task => future.await,
+        }
+    })
+    .await
+    .expect("Must not block forever")
+}
+
+impl RetryRig {
+    /// The number of the attempt whose failure the module's status shows.
+    fn failure(&self, id: ModuleInstanceId) -> Option<usize> {
+        match &self.status.borrow()[&id] {
+            RecoveryStatus::Failed { error, .. } => Some(attempt_number(error)),
+            RecoveryStatus::InProgress(_) => None,
+        }
+    }
+
+    /// Stops at the very poll in which the failure becomes visible.
+    async fn fail(&mut self, id: ModuleInstanceId, attempt: usize) {
+        let error = ClientModuleError::other(AttemptFailure(attempt));
+        self.source.finish(id, attempt, Err(error));
+        timeout(WAIT_TIMEOUT, async {
+            while self.failure(id) != Some(attempt) {
+                assert!(poll!(self.task.as_mut()).is_pending(), "Task finished");
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("The failure must be published");
+    }
+
+    async fn drive(&mut self) {
+        drive_recovery_task(&mut self.task).await;
+    }
+
+    async fn retry(&mut self) {
+        drive_until(&mut self.task, self.client.retry_failed_recoveries())
+            .await
+            .expect("Retry must be accepted");
+    }
+
+    async fn persisted(&self, id: ModuleInstanceId) -> Option<(u32, u32)> {
+        self.db
+            .begin_transaction_nc()
+            .await
+            .get_value(&ClientModuleRecovery {
+                module_instance_id: id,
+            })
+            .await
+            .map(|state| progress_tuple(state.progress))
+    }
+
+    async fn assert_waiter_sees_failure(&self, id: ModuleInstanceId, attempt: usize) {
+        assert!(self.client.has_pending_recoveries());
+        let error = timeout(WAIT_TIMEOUT, self.client.wait_for_all_recoveries())
+            .await
+            .expect("A failure must not block the wait")
+            .expect_err("The failure must be reported");
+        match error {
+            RecoveryError::Failed {
+                module_instance_id,
+                source,
+            } => {
+                assert_eq!(module_instance_id, id);
+                assert_eq!(attempt_number(&source), attempt);
+            }
+            other => panic!("Expected a failed module recovery, got {other:?}"),
+        }
+    }
+}
+
+const ONE: ModuleInstanceId = FAILING_MODULE_INSTANCE_ID;
+const TWO: ModuleInstanceId = RECOVERING_MODULE_INSTANCE_ID;
+
+#[tokio::test]
+async fn retried_recovery_can_succeed() {
+    let mut rig = retry_rig(&[ONE]).await;
+    rig.fail(ONE, 1).await;
+    rig.drive().await;
+    assert_eq!(rig.source.starts(ONE), 1, "No retry without a request");
+    rig.assert_waiter_sees_failure(ONE, 1).await;
+    assert_ne!(rig.persisted(ONE).await, Some((10, 10)));
+
+    rig.retry().await;
+    let mut wait = Box::pin(rig.client.wait_for_all_recoveries());
+    assert!(
+        poll!(wait.as_mut()).is_pending(),
+        "Old error or early success"
+    );
+    drive_recovery_task(&mut rig.task).await;
+    assert!(poll!(wait.as_mut()).is_pending());
+    assert_eq!(rig.source.starts(ONE), 2);
+
+    rig.source.finish(ONE, 2, Ok(()));
+    drive_until(&mut rig.task, wait)
+        .await
+        .expect("The retry succeeded");
+    assert!(!rig.client.has_pending_recoveries());
+    assert_eq!(rig.persisted(ONE).await, Some((10, 10)));
+    assert_eq!(rig.source.starts(ONE), 2);
+}
+
+#[tokio::test]
+async fn each_failed_retry_reports_its_own_error_and_parks_again() {
+    let mut rig = retry_rig(&[ONE]).await;
+    rig.fail(ONE, 1).await;
+    rig.retry().await;
+    rig.drive().await;
+    rig.fail(ONE, 2).await;
+    rig.drive().await;
+
+    rig.assert_waiter_sees_failure(ONE, 2).await;
+    assert_eq!(rig.source.starts(ONE), 2);
+    assert_ne!(rig.persisted(ONE).await, Some((10, 10)));
+
+    rig.retry().await;
+    rig.drive().await;
+    assert_eq!(rig.source.starts(ONE), 3);
+}
+
+#[tokio::test]
+async fn duplicate_requests_start_one_attempt_even_if_one_resolves_late() {
+    let mut rig = retry_rig(&[ONE]).await;
+    rig.fail(ONE, 1).await;
+
+    // Both requests are made once the failure shows, before the task runs.
+    let mut first = Box::pin(rig.client.retry_failed_recoveries());
+    let mut duplicate = Box::pin(rig.client.retry_failed_recoveries());
+    let first_poll = poll!(first.as_mut());
+    let duplicate_poll = poll!(duplicate.as_mut());
+    assert!(first_poll.is_pending(), "Acknowledged before the task ran");
+    assert!(
+        duplicate_poll.is_pending(),
+        "Acknowledged before the task ran"
+    );
+    drive_until(&mut rig.task, first)
+        .await
+        .expect("Retry must be accepted");
+    drive_recovery_task(&mut rig.task).await;
+    assert_eq!(rig.source.starts(ONE), 2);
+
+    let error = ClientModuleError::other(AttemptFailure(2));
+    rig.source.finish(ONE, 2, Err(error));
+    drive_recovery_task(&mut rig.task).await;
+    drive_until(&mut rig.task, duplicate)
+        .await
+        .expect("A duplicate request succeeds");
+    drive_recovery_task(&mut rig.task).await;
+    assert_eq!(rig.source.starts(ONE), 2);
+    assert_eq!(rig.failure(ONE), Some(2));
+}
+
+/// Requests a retry from inside the wake-up, so before the recovery task that
+/// is publishing the failure gets to wait for the request.
+struct RetryOnWake(Arc<Client>);
+
+impl Wake for RetryOnWake {
+    fn wake(self: Arc<Self>) {
+        let request = pin!(self.0.retry_failed_recoveries());
+        let _ = request.poll(&mut Context::from_waker(noop_waker_ref()));
+    }
+}
+
+#[tokio::test]
+async fn request_made_as_the_failure_appears_is_not_lost() {
+    let mut rig = retry_rig(&[ONE]).await;
+    let mut status = rig.status.clone();
+    status.mark_unchanged();
+    let waker = Waker::from(Arc::new(RetryOnWake(rig.client.clone())));
+    let mut changed = pin!(status.changed());
+    assert!(
+        changed
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    let error = ClientModuleError::other(AttemptFailure(1));
+    rig.source.finish(ONE, 1, Err(error));
+    rig.drive().await;
+    assert_eq!(rig.source.starts(ONE), 2);
+}
+
+#[tokio::test]
+async fn retry_survives_its_caller_being_dropped() {
+    let mut rig = retry_rig(&[ONE]).await;
+    rig.fail(ONE, 1).await;
+    {
+        let mut call = pin!(rig.client.retry_failed_recoveries());
+        assert!(poll!(call.as_mut()).is_pending());
+    }
+    rig.drive().await;
+    assert_eq!(rig.source.starts(ONE), 2);
+    assert_eq!(rig.failure(ONE), None);
+}
+
+#[tokio::test]
+async fn retry_leaves_running_and_completed_modules_alone() {
+    for other_completed in [false, true] {
+        let mut rig = retry_rig(&[ONE, TWO]).await;
+        rig.source.report(TWO, 1, 4);
+        rig.drive().await;
+        if other_completed {
+            rig.source.finish(TWO, 1, Ok(()));
+            rig.drive().await;
+        }
+        let expected = if other_completed { (10, 10) } else { (4, 10) };
+        rig.fail(ONE, 1).await;
+
+        rig.retry().await;
+        rig.drive().await;
+
+        assert_eq!(rig.source.starts(ONE), 2);
+        assert_eq!(rig.source.starts(TWO), 1);
+        assert_eq!(rig.failure(TWO), None);
+        assert_eq!(status_progress_tuple(&rig.status, TWO), expected);
+        assert_eq!(rig.persisted(TWO).await, Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn one_request_retries_every_failed_module() {
+    let mut rig = retry_rig(&[ONE, TWO]).await;
+    rig.fail(ONE, 1).await;
+    rig.fail(TWO, 1).await;
+
+    rig.retry().await;
+    assert_eq!((rig.failure(ONE), rig.failure(TWO)), (None, None));
+    rig.drive().await;
+    assert_eq!((rig.source.starts(ONE), rig.source.starts(TWO)), (2, 2));
+}
+
+#[tokio::test]
+async fn retry_without_a_failure_does_nothing() {
+    let mut rig = retry_rig(&[ONE]).await;
+
+    timeout(WAIT_TIMEOUT, rig.client.retry_failed_recoveries())
+        .await
+        .expect("Nothing to wait for")
+        .expect("Nothing to retry is a success");
+    rig.drive().await;
+
+    assert_eq!(rig.source.starts(ONE), 1);
+    assert_eq!(rig.failure(ONE), None);
+    assert_eq!(status_progress_tuple(&rig.status, ONE), (0, 10));
+}
+
+#[tokio::test]
+async fn retry_resumes_from_saved_progress_and_ignores_stale_updates() {
+    let mut rig = retry_rig(&[ONE]).await;
+    rig.source.report(ONE, 1, 3);
+    rig.drive().await;
+    rig.fail(ONE, 1).await;
+    rig.drive().await;
+    assert_eq!(status_progress_tuple(&rig.status, ONE), (3, 10));
+    assert_eq!(rig.persisted(ONE).await, Some((3, 10)));
+
+    rig.retry().await;
+    rig.drive().await;
+    assert_eq!(rig.source.with(ONE, 2, |a| a.resumed_from), (3, 10));
+    assert_eq!(status_progress_tuple(&rig.status, ONE), (3, 10));
+    assert_eq!(rig.persisted(ONE).await, Some((3, 10)));
+
+    rig.source.report(ONE, 2, 5);
+    rig.drive().await;
+    rig.source.report(ONE, 1, 9);
+    rig.drive().await;
+    assert_eq!(status_progress_tuple(&rig.status, ONE), (5, 10));
+    assert_eq!(rig.persisted(ONE).await, Some((5, 10)));
+
+    // A done progress is no completion; only the attempt returning `Ok` is.
+    rig.source.report(ONE, 2, 10);
+    rig.drive().await;
+    rig.fail(ONE, 2).await;
+    rig.drive().await;
+    rig.assert_waiter_sees_failure(ONE, 2).await;
+    assert_eq!(status_progress_tuple(&rig.status, ONE), (5, 10));
+    assert_eq!(rig.persisted(ONE).await, Some((5, 10)));
+    rig.retry().await;
+    rig.drive().await;
+    assert_eq!(rig.source.starts(ONE), 3);
+}
+
+#[tokio::test]
+async fn shutdown_releases_a_parked_recovery() {
+    let mut rig = retry_rig(&[ONE]).await;
+    rig.fail(ONE, 1).await;
+    rig.drive().await;
+    let persisted = rig.persisted(ONE).await;
+
+    rig.client.task_group.shutdown();
+    timeout(WAIT_TIMEOUT, &mut rig.task)
+        .await
+        .expect("A parked recovery must not hold up shutdown");
+
+    assert_eq!(rig.source.starts(ONE), 1);
+    assert_eq!(rig.persisted(ONE).await, persisted);
+}
+
+#[tokio::test]
+async fn shutdown_lets_a_running_recovery_finish() {
+    let mut rig = retry_rig(&[ONE, TWO]).await;
+    rig.fail(ONE, 1).await;
+
+    rig.client.task_group.shutdown();
+    rig.drive().await;
+    // Panics if the running attempt was cancelled.
+    rig.source.finish(TWO, 1, Ok(()));
+    timeout(WAIT_TIMEOUT, &mut rig.task)
+        .await
+        .expect("The task must finish with the last recovery");
+
+    assert_eq!(rig.persisted(TWO).await, Some((10, 10)));
+    assert_eq!((rig.source.starts(ONE), rig.source.starts(TWO)), (1, 1));
+}
+
+/// `ClientStopped` is our own choice; the issue thread doesn't say.
+#[tokio::test]
+async fn retry_on_a_stopping_or_stopped_client_is_an_error() {
+    for task_is_gone in [false, true] {
+        let mut rig = retry_rig(&[ONE]).await;
+        rig.fail(ONE, 1).await;
+
+        let result = if task_is_gone {
+            drop(rig.task);
+            timeout(WAIT_TIMEOUT, rig.client.retry_failed_recoveries())
+                .await
+                .expect("Must not block forever")
+        } else {
+            rig.client.task_group.shutdown();
+            drive_until(&mut rig.task, rig.client.retry_failed_recoveries()).await
+        };
+
+        assert!(
+            matches!(result, Err(RecoveryError::ClientStopped)),
+            "task gone: {task_is_gone}, got {result:?}"
+        );
+        assert_eq!(rig.source.starts(ONE), 1);
+    }
 }
