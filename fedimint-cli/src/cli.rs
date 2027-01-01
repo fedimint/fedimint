@@ -338,7 +338,11 @@ Examples:
     },
 
     /// Wait for all state machines to complete
-    WaitComplete,
+    WaitComplete {
+        /// Fail and report pending operations after this many seconds
+        #[arg(long, value_name = "SECONDS", value_parser = parse_wait_duration)]
+        timeout: Option<Duration>,
+    },
 
     /// Decode invite code or ecash notes string into a JSON representation
     Decode {
