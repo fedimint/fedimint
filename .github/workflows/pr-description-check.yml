@@ -15,7 +15,7 @@ jobs:
         with:
           script: |
             const pr = context.payload.pull_request;
-            const description = pr.body;
+            const description = pr.body ?? '';
 
             // Remove HTML comments
             const cleanedDescription = description.replace(/<!--[\s\S]*?-->/g, '').trim();
