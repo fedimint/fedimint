@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
-use super::ensure_wallet_loaded;
+use super::{BitcoindClient, ensure_wallet_loaded};
+use crate::BitcoinRpcError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalletError {
@@ -210,4 +211,27 @@ fn repeated_construction_reuses_wallet_after_loading_it() {
 
     assert_eq!(wallet.load_calls.get(), 1);
     assert_eq!(wallet.create_calls.get(), 0);
+}
+
+#[test]
+fn https_url_is_refused_before_connecting() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+
+    let result = BitcoindClient::new(
+        &url,
+        "user".to_owned(),
+        "pass".to_owned(),
+        "gateway",
+        bitcoin::Network::Regtest,
+    );
+
+    assert!(matches!(result, Err(BitcoinRpcError::InvalidUrl { .. })));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

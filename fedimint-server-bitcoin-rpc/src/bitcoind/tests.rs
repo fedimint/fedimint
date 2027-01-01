@@ -87,3 +87,12 @@ async fn already_in_chain_is_success() {
     .unwrap();
     server.await.unwrap();
 }
+
+#[test]
+fn https_url_is_refused() {
+    let url: SafeUrl = "https://127.0.0.1:8332".parse().unwrap();
+
+    let error = BitcoindClient::new("user".to_owned(), "pass".to_owned(), &url).unwrap_err();
+
+    assert!(error.to_string().contains("https is not supported"));
+}
