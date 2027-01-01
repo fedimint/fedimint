@@ -122,9 +122,10 @@ impl WalletConfigConsensus {
                     + change_output_weight,
             ),
             // This is intentionally lower than the 1 sat/vB minimum feerate
-            // vote floor. This allows for at least three pending transactions
-            // which only pay the consensus feerate before the exponential
-            // doubling kicks in.
+            // vote floor. The consensus feerate therefore sets the price of the
+            // first transactions of a pending stack, and the exponential
+            // doubling in the server only kicks in once the stack outgrows its
+            // flat region.
             feerate_base: 250,
             dust_limit: bitcoin::Amount::from_sat(10_000),
             fee_consensus,

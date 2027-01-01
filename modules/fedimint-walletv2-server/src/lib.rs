@@ -117,6 +117,21 @@ const TEST_MAX_BLOCK_COUNT_INCREMENT: u64 = 100;
 /// below what Bitcoin Core will relay.
 const MIN_FEERATE_VOTE_SATS_PER_KVB: u64 = 1000;
 
+/// Number of transactions in a pending stack, the new transaction included,
+/// for which the feerate floor stays at `feerate_base` instead of doubling.
+///
+/// A send quotes the fee it carries against the pending stack at the time it is
+/// created, so a few transactions prepared at the same quote — several users
+/// sending at once, or a claim racing a send — reach consensus one after
+/// another. Keeping the floor flat for the first transactions of a stack
+/// leaves the required fee at the consensus feerate for all of them, so the
+/// later ones are accepted at the fee they were quoted instead of being
+/// rejected with `InsufficientTotalFee` after the floor doubles under them.
+///
+/// The floor only exists to guard against a catastrophic feerate estimate, so
+/// it loses nothing by starting to double after a short stack.
+const FEERATE_FLOOR_FLAT_STACK: usize = 4;
+
 /// The fee rate item to propose given the vote our peers recorded for us, if
 /// any, and our current vote, where `None` retracts it. We only propose a vote
 /// that `process_consensus_item` accepts, i.e. one that differs from the
@@ -1308,24 +1323,29 @@ impl Wallet {
         let pending_txs = pending_txs_unordered(dbtx).await;
 
         // A defensive backstop, not a liveness bound a user hits under the
-        // generated configuration. The feerate floor below is
-        // `feerate_base << pending_txs.len()`, which doubles with each pending
-        // transaction, and the feerate the next tx is charged is the max of that
+        // generated configuration. The feerate floor below stays at
+        // `feerate_base` for a stack of up to `FEERATE_FLOOR_FLAT_STACK`
+        // transactions and from there is `feerate_base << (stack_len -
+        // FEERATE_FLOOR_FLAT_STACK)`, doubling with each further pending
+        // transaction; the feerate the next tx is charged is the max of that
         // floor and the consensus feerate. With the default `feerate_base` (set
         // below the 1 sat/vB vote floor) the floor only overtakes the consensus
-        // feerate past the first few pending txs; from there it doubles each step.
-        // By depth 32 the floor is `feerate_base << 32`, ~1.07e9 sat/vByte (~10.7
-        // BTC/vByte) for the default 250 sat/kvB, so under those parameters driving
-        // the stack to 33 costs tens of thousands of BTC in fees and it stays far
-        // below the cap. The cap also bounds the shift amount `pending_txs.len()`
-        // below u64's width, keeping `feerate_base << n` well-defined, and bounds
-        // the `stack_vbytes` fold the `expect` below relies on.
+        // feerate past the first few pending txs; from there it doubles each
+        // step. By depth 32 the floor is `feerate_base << 29` for the default
+        // 250 sat/kvB, so under those parameters driving the stack to 33 costs
+        // on the order of ten thousand BTC in fees and it stays far below the
+        // cap. The cap also bounds the shift amount below u64's width, keeping
+        // `feerate_base << n` well-defined, and bounds the `stack_vbytes` fold
+        // the `expect` below relies on.
         assert!(pending_txs.len() <= 32);
+
+        let stack_len = pending_txs.len() + 1;
+        let floor_depth = stack_len.saturating_sub(FEERATE_FLOOR_FLAT_STACK);
 
         let feerate = self
             .consensus_feerate(dbtx)
             .await?
-            .max(self.cfg.consensus.feerate_base << pending_txs.len());
+            .max(self.cfg.consensus.feerate_base << floor_depth);
 
         let tx_fee = tx_vbytes.saturating_mul(feerate).saturating_div(1000);
 
