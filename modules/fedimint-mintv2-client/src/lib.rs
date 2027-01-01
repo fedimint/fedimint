@@ -47,7 +47,8 @@ use fedimint_client_module::module::init::{
 };
 use fedimint_client_module::module::recovery::{NoModuleBackup, RecoveryProgress};
 use fedimint_client_module::module::{
-    AccountSupport, ClientContext, OutPointRange, PrimaryModulePriority, PrimaryModuleSupport,
+    AccountSupport, ClientContext, IdxRange, OutPointRange, PrimaryModulePriority,
+    PrimaryModuleSupport,
 };
 use fedimint_client_module::sm::{Context, DynState, ModuleNotifier, State, StateTransition};
 use fedimint_client_module::{DynGlobalClientContext, sm_enum_variant_translation};
@@ -1126,10 +1127,11 @@ impl MintClientModule {
         let output = self
             .create_output_bundle(account, operation_id, represent_amount(amount))
             .await;
+        let exact_output_count = output.outputs().len() as u64;
         let output = self.client_ctx.make_client_outputs(output);
         let cm = custom_meta.clone();
 
-        let range = self
+        let change_range = self
             .client_ctx
             .finalize_and_submit_transaction(
                 operation_id,
@@ -1147,7 +1149,13 @@ impl MintClientModule {
                 other => SendECashError::Failed(other),
             })?;
 
-        for outpoint in range {
+        // The returned range is only the change, which follows the exact notes we
+        // asked for and may be empty. Wait for the exact notes as well: the retry
+        // below hands them out.
+        let output_count = exact_output_count + change_range.count() as u64;
+        let all_outputs = OutPointRange::new(change_range.txid(), IdxRange::from(0..output_count));
+
+        for outpoint in all_outputs {
             self.await_output_sm_success(operation_id, outpoint)
                 .await
                 .map_err(|_| SendECashError::Failure)?;
