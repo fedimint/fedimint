@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use anyhow::{bail, ensure};
+use anyhow::{anyhow, bail, ensure};
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -13,7 +13,7 @@ use fedimint_core::base32::{FEDIMINT_PREFIX, decode_prefixed};
 use fedimint_core::config::FederationId;
 use fedimint_core::encoding::Encodable;
 use fedimint_core::secp256k1::Scalar;
-use fedimint_core::util::SafeUrl;
+use fedimint_core::util::{FmtCompact as _, SafeUrl};
 use fedimint_core::{Amount, BitcoinHash};
 use fedimint_lnurl::{InvoiceResponse, LnurlResponse, PayResponse, pay_request_tag};
 use fedimint_lnv2_common::contracts::{IncomingContract, PaymentImage, fee_encoded_expiration};
@@ -30,6 +30,9 @@ use tower_http::cors;
 use tower_http::cors::CorsLayer;
 use tpe::AggregatePublicKey;
 use tracing::{info, warn};
+
+#[cfg(test)]
+mod main_tests;
 
 const MAX_SENDABLE_MSAT: u64 = 100_000_000_000;
 const MIN_SENDABLE_MSAT: u64 = 100_000;
@@ -254,7 +257,12 @@ async fn create_contract_and_fetch_invoice(
             Bolt11InvoiceDescription::Hash(metadata_hash),
             expiry_secs,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            // The error can quote the gateway's response, which is not for the payer to see
+            warn!(%gateway, err = %err.fmt_compact(), "Gateway failed to create an invoice");
+            anyhow!("Gateway failed to create an invoice")
+        })?;
 
     ensure!(
         invoice.payment_hash() == &preimage.consensus_hash(),
