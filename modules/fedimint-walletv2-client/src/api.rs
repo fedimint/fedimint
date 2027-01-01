@@ -7,7 +7,6 @@ use fedimint_api_client::api::{
     FederationApiExt, FederationError, FederationGeneralError, FederationResult,
     IModuleFederationApi,
 };
-use fedimint_api_client::query::ThresholdAgreement;
 use fedimint_core::module::ApiRequestErased;
 use fedimint_core::task::{MaybeSend, MaybeSync};
 use fedimint_core::{NumPeersExt, OutPoint, PeerId, apply, async_trait_maybe_send};
@@ -105,14 +104,11 @@ where
         // wallet v1's `fetch_peg_out_fees`. walletv2 is if anything more exposed:
         // this single amount folds together the consensus feerate, a floor that
         // doubles with every pending federation transaction, and the fees already
-        // paid by that pending stack, so any one of them diverging is enough to
-        // stop a threshold ever agreeing and hang the caller forever.
+        // paid by that pending stack. Healthy guardians disagree for a moment
+        // whenever one of them changes, and any one of them diverging is enough
+        // to stop a threshold ever agreeing and hang the caller forever.
         let quotes = match self
-            .request_with_strategy(
-                ThresholdAgreement::new(self.all_peers().to_num_peers()),
-                SEND_FEE_ENDPOINT.to_string(),
-                ApiRequestErased::new(()),
-            )
+            .request_threshold_agreement(SEND_FEE_ENDPOINT.to_string(), ApiRequestErased::new(()))
             .await?
         {
             Ok(fee) => return Ok(fee),
@@ -142,8 +138,7 @@ where
         // for as long as the divergence lasts and resumes on its own, instead of
         // wedging the scanner inside a request that never returns.
         let quotes = match self
-            .request_with_strategy(
-                ThresholdAgreement::new(self.all_peers().to_num_peers()),
+            .request_threshold_agreement(
                 RECEIVE_FEE_ENDPOINT.to_string(),
                 ApiRequestErased::new(()),
             )

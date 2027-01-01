@@ -2,12 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::future::{Future, ready};
 use std::mem;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
+use std::time::Duration;
 
 use fedimint_connectors::ServerResult;
 use fedimint_connectors::error::ServerError;
-use fedimint_core::task::{MaybeSend, MaybeSync};
-use fedimint_core::{NumPeers, PeerId, maybe_add_send, maybe_add_send_sync};
+use fedimint_core::task::{MaybeSend, MaybeSync, sleep};
+use fedimint_core::{NumPeers, NumPeersExt as _, PeerId, maybe_add_send, maybe_add_send_sync};
+use futures::future::{Fuse, FusedFuture as _, FutureExt as _};
+use futures::stream::{FuturesUnordered, StreamExt as _};
 
 /// Fedimint query strategy
 ///
@@ -179,10 +182,15 @@ impl<R: Eq + Clone + MaybeSend> QueryStrategy<R> for ThresholdConsensus<R> {
 /// peers rather than the first `threshold` to reply, so one lagging peer
 /// cannot mask an agreement that exists among the others.
 ///
-/// Unlike it, a disagreement is never retried. Values worth querying this way
-/// are a pure function of the ordered consensus log, so a peer that has fallen
-/// behind never converges, and re-requesting it renews the transport timeout
+/// Unlike it, a disagreement is never retried. A peer that has fallen behind
+/// may never converge, and re-requesting it renews the transport timeout
 /// indefinitely. Asking each peer exactly once is what bounds the call.
+///
+/// Healthy peers apply a consensus item a moment apart, so a value that such an
+/// item changes can differ between them for that moment. To get past it, use
+/// [`FederationApiExt::request_threshold_agreement`].
+///
+/// [`FederationApiExt::request_threshold_agreement`]: crate::api::FederationApiExt::request_threshold_agreement
 pub struct ThresholdAgreement<R> {
     responses: BTreeMap<PeerId, R>,
     errors: usize,
@@ -243,6 +251,105 @@ impl<R: Eq + Clone + MaybeSend> QueryStrategy<R, Result<R, BTreeMap<PeerId, R>>>
         self.errors += 1;
 
         self.diverged().unwrap_or(QueryStep::Continue)
+    }
+}
+
+/// How long [`threshold_agreement_with_retry`] goes on after the first
+/// disagreement.
+const DISAGREEMENT_BUDGET: Duration = Duration::from_secs(2);
+/// The pause before peers that disagree are asked again, growing up to the
+/// maximum.
+const DISAGREEMENT_PAUSE_MIN: Duration = Duration::from_millis(150);
+const DISAGREEMENT_PAUSE_MAX: Duration = Duration::from_millis(400);
+
+/// Returns the answer a threshold of peers agree on, or - when they still
+/// disagree after [`DISAGREEMENT_BUDGET`] - the latest answer of each, as
+/// `Ok(Err(_))`. Fails with the peer errors when too many peers fail for a
+/// threshold to answer at all.
+///
+/// The peers are asked in rounds. Once a threshold has answered or, after the
+/// first disagreement, failed in a round without agreeing, there is a short
+/// pause, in which further answers still count. After it a new round starts,
+/// and every peer is asked again unless its last request is still running. Only
+/// answers that arrived in the same round are counted together: with older
+/// ones, a single peer could complete a threshold for a value that the others
+/// have already moved on from.
+///
+/// This is not a [`QueryStrategy`], as a strategy only gets to act when a
+/// request completes, and this has to end on time even if none does.
+pub(crate) async fn threshold_agreement_with_retry<R, Fut>(
+    peers: &BTreeSet<PeerId>,
+    request: impl Fn(PeerId) -> Fut,
+) -> Result<Result<R, BTreeMap<PeerId, R>>, BTreeMap<PeerId, ServerError>>
+where
+    R: Eq,
+    Fut: Future<Output = ServerResult<R>>,
+{
+    let num_peers = peers.to_num_peers();
+    let ask = |peer: PeerId| request(peer).map(move |result| (peer, result));
+
+    let mut running: FuturesUnordered<_> = peers.iter().copied().map(ask).collect();
+    // The peers whose request completed in this round, with an answer or an error
+    let mut idle = BTreeSet::new();
+    let mut answers = BTreeMap::new();
+    // The peers whose answer arrived in this round
+    let mut answered = BTreeSet::new();
+    let mut errors = BTreeMap::new();
+    let mut next_pause = DISAGREEMENT_PAUSE_MIN;
+    let mut pause = pin!(Fuse::terminated());
+    // Starts with the first disagreement
+    let mut budget = pin!(Fuse::terminated());
+
+    loop {
+        tokio::select! {
+            biased;
+            Some((peer, result)) = running.next() => {
+                idle.insert(peer);
+                match result {
+                    Ok(answer) => {
+                        answers.insert(peer, answer);
+                        answered.insert(peer);
+                        let votes = answered
+                            .iter()
+                            .filter(|other| answers.get(other) == answers.get(&peer))
+                            .count();
+                        if votes >= num_peers.threshold() {
+                            return Ok(Ok(answers.remove(&peer).expect("Was just inserted")));
+                        }
+                    }
+                    // Once a threshold has answered, the disagreement is what
+                    // matters, and a peer that fails just has no vote.
+                    Err(error) if budget.is_terminated() => {
+                        errors.insert(peer, error);
+                        if errors.len() >= num_peers.one_honest() {
+                            return Err(errors);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            () = &mut budget => return Ok(Err(answers)),
+            () = &mut pause => {
+                answered.clear();
+                running.extend(mem::take(&mut idle).into_iter().map(ask));
+            }
+        }
+
+        // The first disagreement takes a threshold of answers. In later rounds
+        // peers that failed count too, or a peer that fails once while another is
+        // silent would end the retries.
+        let finished = if budget.is_terminated() {
+            answered.len()
+        } else {
+            idle.len()
+        };
+        if finished >= num_peers.threshold() && pause.is_terminated() {
+            if budget.is_terminated() {
+                budget.set(sleep(DISAGREEMENT_BUDGET).fuse());
+            }
+            pause.set(sleep(next_pause).fuse());
+            next_pause = (next_pause * 3 / 2).min(DISAGREEMENT_PAUSE_MAX);
+        }
     }
 }
 
