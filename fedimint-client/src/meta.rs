@@ -200,17 +200,17 @@ impl<S: MetaSource + ?Sized> MetaService<S> {
                 current_revision,
             )
             .await;
-        let failed_initial = meta_values.is_err();
-        match meta_values {
+        let saved_initial = match meta_values {
             Ok(meta_values) => self.save_meta_values(client, &meta_values).await,
             Err(error) => {
                 warn!(target: LOG_CLIENT, err = %error.fmt_compact(), "failed to fetch source");
+                false
             }
         };
         self.initial_fetch_waiter.done();
 
         // don't wait if we failed first item
-        if !failed_initial {
+        if saved_initial {
             self.source.wait_for_update().await;
         }
 
@@ -226,14 +226,18 @@ impl<S: MetaSource + ?Sized> MetaService<S> {
                 )
                 .await
             {
-                current_revision = Some(meta_values.revision);
-                self.save_meta_values(client, &meta_values).await;
+                // Keep the old revision if saving failed, so the next fetch does not skip
+                // these values
+                if self.save_meta_values(client, &meta_values).await {
+                    current_revision = Some(meta_values.revision);
+                }
             }
             self.source.wait_for_update().await;
         }
     }
 
-    async fn save_meta_values(&self, client: &Client, meta_values: &MetaValues) {
+    /// Returns whether the values were saved.
+    async fn save_meta_values(&self, client: &Client, meta_values: &MetaValues) -> bool {
         let mut dbtx = client.db().begin_transaction().await;
         dbtx.remove_by_prefix(&MetaFieldPrefix).await;
         dbtx.insert_entry(
@@ -248,9 +252,17 @@ impl<S: MetaSource + ?Sized> MetaService<S> {
             dbtx.insert_entry(&MetaFieldKey(key.clone()), &MetaFieldValue(value.clone()))
                 .await;
         }
-        dbtx.commit_tx().await;
+        if let Err(err) = dbtx.commit_tx_result().await {
+            warn!(
+                target: LOG_CLIENT,
+                err = %err.fmt_compact(),
+                "Failed to save meta values"
+            );
+            return false;
+        }
         // notify everyone about changes
         self.meta_update_notify.notify_waiters();
+        true
     }
 }
 

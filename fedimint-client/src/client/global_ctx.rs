@@ -12,9 +12,11 @@ use fedimint_client_module::{
 use fedimint_core::config::ClientConfig;
 use fedimint_core::core::{Account, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::module::registry::ModuleDecoderRegistry;
-use fedimint_core::util::BoxStream;
+use fedimint_core::util::{BoxStream, FmtCompact as _};
 use fedimint_core::{apply, async_trait_maybe_send, maybe_add_send_sync};
 use fedimint_eventlog::{EventKind, EventPersistence};
+use fedimint_logging::LOG_CLIENT_EVENT_LOG;
+use tracing::warn;
 
 use super::Client;
 
@@ -140,7 +142,13 @@ impl IGlobalClientContext for ModuleGlobalClientContext {
                 persist,
             )
             .await;
-        dbtx.commit_tx().await;
+        if let Err(err) = dbtx.commit_tx_result().await {
+            warn!(
+                target: LOG_CLIENT_EVENT_LOG,
+                err = %err.fmt_compact(),
+                "Failed to log an event"
+            );
+        }
     }
 
     async fn core_api_version(&self) -> fedimint_core::module::ApiVersion {

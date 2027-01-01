@@ -320,7 +320,14 @@ impl Client {
     async fn store_last_backup(&self, backup: &ClientBackup) {
         let mut dbtx = self.db().begin_transaction().await;
         dbtx.insert_entry(&LastBackupKey, backup).await;
-        dbtx.commit_tx().await;
+        // Only a fallback for later backups, so it must not stop this one
+        if let Err(err) = dbtx.commit_tx_result().await {
+            warn!(
+                target: LOG_CLIENT_BACKUP,
+                err = %err.fmt_compact(),
+                "Failed to store the last backup"
+            );
+        }
     }
 
     /// Prepare an encrypted backup and send it to federation for storing
