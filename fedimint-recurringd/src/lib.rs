@@ -34,7 +34,7 @@ use fedimint_mint_client::MintClientInit;
 use futures::StreamExt;
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Sha256};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, RwLock, watch};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tracing::{debug, info, warn};
 
 use crate::db::{
@@ -52,6 +52,10 @@ pub struct RecurringInvoiceServer {
     clients: Arc<RwLock<HashMap<FederationId, ClientHandleArc>>>,
     gateway_cache: Arc<RwLock<HashMap<FederationId, watch::Receiver<Vec<CachedGateway>>>>>,
     invoice_generated: Arc<Notify>,
+    /// One lock per payment code, held while an invoice index is picked and its
+    /// operation created, so concurrent requests to one code use different
+    /// indices. An entry is removed once no request holds or waits for it.
+    invoice_creation_locks: Arc<std::sync::Mutex<HashMap<PaymentCodeId, Arc<Mutex<()>>>>>,
     base_url: SafeUrl,
 }
 
@@ -103,6 +107,7 @@ impl RecurringInvoiceServer {
             clients: Arc::new(RwLock::new(clients)),
             gateway_cache: Arc::new(RwLock::new(gateway_cache)),
             invoice_generated: Arc::new(Default::default()),
+            invoice_creation_locks: Arc::new(Default::default()),
             base_url,
             connectors,
         };
@@ -309,7 +314,19 @@ impl RecurringInvoiceServer {
             .get_cached_gateway(payment_code.federation_id, amount)
             .await?;
 
-        let (operation_id, invoice) = self
+        // The operation id derives from the invoice index, and the client keeps
+        // the operation outside this transaction. Two requests that read the same
+        // index would create the same operation, and the second one fails.
+        let invoice_creation_lock = self
+            .invoice_creation_locks
+            .lock()
+            .expect("locking failed")
+            .entry(payment_code_id)
+            .or_default()
+            .clone();
+        let invoice_creation_guard = invoice_creation_lock.lock().await;
+
+        let created = self
             .db
             .autocommit(
                 |dbtx, _| {
@@ -397,7 +414,16 @@ impl RecurringInvoiceServer {
                 None,
             )
             .await
-            .unwrap_autocommit()?;
+            .unwrap_autocommit();
+        drop(invoice_creation_guard);
+        {
+            let mut locks = self.invoice_creation_locks.lock().expect("locking failed");
+            // Only the map and this request hold it, so no request waits on it
+            if Arc::strong_count(&invoice_creation_lock) == 2 {
+                locks.remove(&payment_code_id);
+            }
+        }
+        let (operation_id, invoice) = created?;
 
         await_invoice_confirmed(&federation_client.get_ln_module()?, operation_id).await?;
 
