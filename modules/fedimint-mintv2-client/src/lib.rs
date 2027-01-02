@@ -926,6 +926,7 @@ impl MintClientModule {
                         operation_id,
                         txid: range.txid(),
                         spendable_notes: notes.clone(),
+                        refund_txid: None,
                     },
                     state: InputSMState::Pending,
                 })];
@@ -1209,7 +1210,8 @@ impl MintClientModule {
         } else {
             ECash::new(self.federation_id, notes)
         }
-        .with_unit(self.cfg.amount_unit);
+        .with_unit(self.cfg.amount_unit)
+        .with_module_instance_id(self.client_ctx.module_instance_id());
         let amount = ecash.amount();
         let operation_id = OperationId::new_random();
 
@@ -1692,6 +1694,18 @@ pub enum ReceiveECashError {
     /// The e-cash was issued by a different federation.
     #[error("The ECash is from a different federation")]
     WrongFederation,
+
+    /// The e-cash was issued by a different Mint v2 module instance.
+    /// When provided in the error, the correct module instance id for receiving this ecash.
+    #[error(
+        "The ECash was issued by a different Mint v2 instance (expected {expected}, got {actual})"
+    )]
+    WrongModuleInstance {
+        /// The module instance that this e-cash is from.
+        actual: ModuleInstanceId,
+        /// The module instance that received the e-cash, which is incorrect.
+        expected: ModuleInstanceId,
+    },
 
     /// One of the notes is worth no more than the fee to reissue it.
     #[error("ECash contains an uneconomical denomination")]
