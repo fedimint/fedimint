@@ -371,6 +371,14 @@ impl Bitcoind {
         Ok(spawn_blocking(move || client.get_block_hash(height)).await??)
     }
 
+    /// Returns the time of the block that confirmed `txid`, or `None` while it
+    /// is unconfirmed. `txid` has to be a transaction of bitcoind's wallet.
+    pub async fn get_wallet_tx_block_time(&self, txid: bitcoin::Txid) -> Result<Option<u64>> {
+        let client = self.wallet_client().await?.clone();
+        let tx = spawn_blocking(move || client.client.get_transaction(&txid, None)).await??;
+        Ok(tx.info.blocktime)
+    }
+
     pub async fn get_new_address(&self) -> Result<Address> {
         let client = self.wallet_client().await?.clone();
         let addr = spawn_blocking(move || client.client.get_new_address(None, None))

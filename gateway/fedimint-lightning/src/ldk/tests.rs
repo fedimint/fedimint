@@ -1,17 +1,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bitcoin::hashes::Hash as _;
+use bitcoin::{BlockHash, Txid};
 use fedimint_core::util::SafeUrl;
 use ldk_node::NodeError;
-use ldk_node::payment::PaymentDirection;
+use ldk_node::payment::{
+    ConfirmationStatus, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+};
 use lightning::ln::channelmanager::PaymentId;
 use lockable::LockPool;
 use tokio::sync::{RwLock, oneshot};
 
 use super::{
     GatewayLdkClient, InboundRegistrationRefusal, LdkClientInitError, MnemonicSource,
-    PendingPaymentWakeup, channel_push_amount_msats, check_inbound_registration, get_esplora_url,
-    htlc_completion_error,
+    PendingPaymentWakeup, channel_push_amount_msats, check_inbound_registration, drop_listed_sends,
+    get_esplora_url, htlc_completion_error, payment_timestamp_secs,
 };
 use crate::LightningRpcError;
 
@@ -197,4 +201,66 @@ async fn registration_try_lock_is_refused_while_pay_holds_the_hash_lock() {
 
     drop(pay_guard);
     assert!(pool.try_lock(payment_id).is_some());
+}
+
+#[test]
+fn confirmed_onchain_payments_are_dated_by_their_block() {
+    const BLOCK_TIME: u64 = 1_700_000_000;
+    const LAST_UPDATE: u64 = 1_800_000_000;
+    let payment = |status| PaymentDetails {
+        id: PaymentId([1; 32]),
+        kind: PaymentKind::Onchain {
+            txid: Txid::all_zeros(),
+            status,
+        },
+        amount_msat: Some(1_000),
+        fee_paid_msat: None,
+        direction: PaymentDirection::Outbound,
+        status: PaymentStatus::Succeeded,
+        latest_update_timestamp: LAST_UPDATE,
+    };
+
+    let confirmed = payment(ConfirmationStatus::Confirmed {
+        block_hash: BlockHash::all_zeros(),
+        height: 100,
+        timestamp: BLOCK_TIME,
+    });
+    assert_eq!(payment_timestamp_secs(&confirmed), BLOCK_TIME);
+
+    let unconfirmed = payment(ConfirmationStatus::Unconfirmed);
+    assert_eq!(payment_timestamp_secs(&unconfirmed), LAST_UPDATE);
+}
+
+#[test]
+fn remembered_sends_are_dropped_once_ldk_lists_them() {
+    let send = |byte| fedimint_gateway_common::PaymentDetails {
+        payment_hash: None,
+        preimage: None,
+        payment_kind: fedimint_gateway_common::PaymentKind::Onchain,
+        amount: fedimint_core::Amount::from_sats(1_000),
+        direction: fedimint_gateway_common::PaymentDirection::Outbound,
+        status: fedimint_gateway_common::PaymentStatus::Pending,
+        timestamp_secs: 0,
+        txid: Some(Txid::from_byte_array([byte; 32])),
+    };
+    let mut unlisted_sends = vec![send(1), send(2), send(3)];
+
+    drop_listed_sends(
+        &mut unlisted_sends,
+        [
+            Txid::from_byte_array([2; 32]),
+            Txid::from_byte_array([9; 32]),
+        ],
+    );
+
+    assert_eq!(
+        unlisted_sends
+            .iter()
+            .map(|send| send.txid.expect("has txid"))
+            .collect::<Vec<_>>(),
+        vec![
+            Txid::from_byte_array([1; 32]),
+            Txid::from_byte_array([3; 32])
+        ]
+    );
 }
