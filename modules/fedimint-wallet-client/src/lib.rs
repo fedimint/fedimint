@@ -55,7 +55,8 @@ use fedimint_core::core::{
     Account, Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId,
 };
 use fedimint_core::db::{
-    Committable, Database, DatabaseError, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped,
+    Committable, Database, DatabaseError, DatabaseResult, DatabaseTransaction,
+    IDatabaseTransactionOpsCoreTyped,
 };
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::envs::{BitcoinRpcConfig, is_running_in_test_env};
@@ -229,7 +230,7 @@ impl WalletClientInit {
         &self,
         args: &ClientModuleRecoverArgs<Self>,
         total_items: u64,
-    ) -> Option<fedimint_core::Amount> {
+    ) -> Result<Option<fedimint_core::Amount>, ClientModuleError> {
         let data = WalletClientModuleData {
             cfg: args.cfg().clone(),
             module_root_secret: args.module_root_secret().clone(),
@@ -281,12 +282,15 @@ impl WalletClientInit {
             })
             .collect();
 
-        store_recovered_peg_in_indexes(args.db(), entries, state.new_start_idx()).await;
+        let dbtx = args.db().begin_transaction().await;
+        store_recovered_peg_in_indexes(dbtx, entries, state.new_start_idx())
+            .await
+            .map_err(ClientModuleError::other)?;
 
         // The wallet only discovers which on-chain outputs belonged to the
         // client during recovery; their value isn't known until the deposits
         // are later claimed, so no amount is reported here.
-        None
+        Ok(None)
     }
 }
 
@@ -309,22 +313,20 @@ async fn recovery_already_finalized(db: &Database) -> bool {
 /// Writes what a recovery run found together with the marker saying it
 /// finished, in one transaction, and reports whether it wrote anything.
 ///
-/// Returns false without writing when a previous run already finalized.
+/// Returns `Ok(false)` without writing when a previous run already finalized.
 /// That case is reachable because the client only records a module's
 /// recovery as done after `recover()` returns, so a crash in between
 /// reruns this with the keys already present, and `insert_new_entry`
 /// panics on an existing key, on that open and every open after it.
 async fn store_recovered_peg_in_indexes(
-    db: &Database,
+    mut dbtx: DatabaseTransaction<'_, Committable>,
     entries: Vec<(TweakIdx, PegInTweakIndexData)>,
     new_start_idx: TweakIdx,
-) -> bool {
-    let mut dbtx = db.begin_transaction().await;
-
+) -> DatabaseResult<bool> {
     if dbtx.get_value(&RecoveryFinalizedKey).await == Some(true)
         || dbtx.get_value(&NextPegInTweakIndexKey).await.is_some()
     {
-        return false;
+        return Ok(false);
     }
 
     for (tweak_idx, entry) in entries {
@@ -336,9 +338,9 @@ async fn store_recovered_peg_in_indexes(
         .await;
     dbtx.insert_entry(&RecoveryFinalizedKey, &true).await;
 
-    dbtx.commit_tx().await;
+    dbtx.commit_tx_result().await?;
 
-    true
+    Ok(true)
 }
 
 impl ModuleInit for WalletClientInit {
@@ -525,7 +527,7 @@ impl ClientModuleInit for WalletClientInit {
         // count fetched here is reused by the slice recovery so that it is not
         // requested a second time (and cannot transiently fail there).
         match args.module_api().fetch_recovery_count().await {
-            Ok(total_items) => Ok(self.recover_from_slices(args, total_items).await),
+            Ok(total_items) => self.recover_from_slices(args, total_items).await,
             Err(_) => {
                 args.recover_from_history::<WalletRecovery>(self, snapshot)
                     .await
