@@ -41,6 +41,17 @@ where
     })
 }
 
+fn descending_range_stream<D: rocksdb::DBAccess>(
+    iter: rocksdb::DBIteratorWithThreadMode<'_, D>,
+    end: Vec<u8>,
+) -> PrefixStream<'_> {
+    Box::pin(convert_to_async_stream(iter.filter_map(move |res| {
+        let (key, value) = res.expect("Error reading from RocksDb");
+        // Reverse seek includes the target if it exists; the range excludes it.
+        (key.as_ref() < end.as_slice()).then(|| (key.into_vec(), value.into_vec()))
+    })))
+}
+
 #[derive(Debug)]
 pub struct RocksDb(rocksdb::OptimisticTransactionDB);
 
@@ -451,6 +462,21 @@ impl IDatabaseTransactionOpsCore for RocksDbTransaction<'_> {
         }))
     }
 
+    async fn raw_find_by_range_sorted_descending(
+        &mut self,
+        range: Range<&[u8]>,
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        Ok(fedimint_core::runtime::block_in_place(|| {
+            let mut options = rocksdb::ReadOptions::default();
+            options.set_iterate_lower_bound(range.start.to_vec());
+            let iter = self.0.snapshot().iterator_opt(
+                rocksdb::IteratorMode::From(range.end, rocksdb::Direction::Reverse),
+                options,
+            );
+            descending_range_stream(iter, range.end.to_vec())
+        }))
+    }
+
     async fn raw_remove_by_prefix(&mut self, key_prefix: &[u8]) -> DatabaseResult<()> {
         fedimint_core::runtime::block_in_place(|| {
             // Note: delete_range is not supported in Transactions :/
@@ -578,6 +604,21 @@ impl IDatabaseTransactionOpsCore for RocksDbReadOnlyTransaction<'_> {
                     .then_some((key_bytes.into_vec(), value_bytes.into_vec()))
             });
             Box::pin(convert_to_async_stream(rocksdb_iter))
+        }))
+    }
+
+    async fn raw_find_by_range_sorted_descending(
+        &mut self,
+        range: Range<&[u8]>,
+    ) -> DatabaseResult<PrefixStream<'_>> {
+        Ok(fedimint_core::runtime::block_in_place(|| {
+            let mut options = rocksdb::ReadOptions::default();
+            options.set_iterate_lower_bound(range.start.to_vec());
+            let iter = self.0.snapshot().iterator_opt(
+                rocksdb::IteratorMode::From(range.end, rocksdb::Direction::Reverse),
+                options,
+            );
+            descending_range_stream(iter, range.end.to_vec())
         }))
     }
 

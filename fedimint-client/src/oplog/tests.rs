@@ -1,19 +1,51 @@
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use assert_matches::assert_matches;
 use fedimint_client_module::oplog::{JsonStringed, OperationOutcome, UpdateStreamOrOutcome};
 use fedimint_core::core::{Account, OperationId};
 use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::db::{
-    Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped, IRawDatabaseExt,
+    Database, DatabaseKeyPrefix, DatabaseTransaction, IDatabaseTransactionOpsCore,
+    IDatabaseTransactionOpsCoreTyped, IRawDatabaseExt,
 };
 use fedimint_core::module::registry::ModuleRegistry;
+use fedimint_core::time::UnixTimestamp;
 use futures::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::Client;
 use crate::db::{ChronologicalOperationLogKey, OperationLogKey};
 use crate::oplog::{OperationLog, OperationLogEntry};
+
+#[test]
+fn chronological_keys_preserve_legacy_bytes_and_order() {
+    use fedimint_core::encoding::{Decodable, Encodable};
+
+    let mut previous = None;
+    for (secs, nanos, id, timestamp_bytes) in [
+        (252, 252, 0, &[252, 252][..]),
+        (252, 253, 0, &[252, 253, 0, 253]),
+        (252, 253, 1, &[252, 253, 0, 253]),
+        (253, 0, 0, &[253, 0, 253, 0]),
+    ] {
+        let key = ChronologicalOperationLogKey {
+            creation_time: UnixTimestamp::from_duration_since_epoch(Duration::new(secs, nanos)),
+            operation_id: OperationId([id; 32]),
+        };
+        let mut bytes = timestamp_bytes.to_vec();
+        bytes.extend_from_slice(&[id; 32]);
+        assert_eq!(key.consensus_encode_to_vec(), bytes);
+        assert_eq!(
+            ChronologicalOperationLogKey::consensus_decode_whole(&bytes, &Default::default())
+                .unwrap(),
+            key
+        );
+        if let Some(prev) = previous {
+            assert!(prev < bytes);
+        }
+        previous = Some(bytes);
+    }
+}
 
 #[test]
 fn test_operation_log_entry_serde() {
@@ -44,7 +76,7 @@ fn test_operation_log_entry_serde_extra_meta() {
         "test".to_string(),
         JsonStringed(serde_json::to_value(meta.clone()).unwrap()),
         Some(OperationOutcome {
-            time: fedimint_core::time::now(),
+            time: UnixTimestamp::now(),
             outcome: JsonStringed(serde_json::to_value("test_outcome").unwrap()),
         }),
     );
@@ -350,9 +382,9 @@ async fn test_pagination_multiple_operations_same_time() {
     async fn insert_oplog(dbtx: &mut DatabaseTransaction<'_>, idx: u8, time: u64) {
         let operation_id = OperationId([idx; 32]);
         // Some time in the 2010s
-        let creation_time = SystemTime::UNIX_EPOCH
-            + Duration::from_secs(60 * 60 * 24 * 365 * 40)
-            + Duration::from_secs(time * 60 * 60 * 24);
+        let creation_time = UnixTimestamp::from_duration_since_epoch(
+            Duration::from_secs(60 * 60 * 24 * 365 * 40) + Duration::from_secs(time * 60 * 60 * 24),
+        );
 
         dbtx.insert_new_entry(
             &OperationLogKey { operation_id },
@@ -468,6 +500,80 @@ async fn test_pagination_empty_then_not() {
 
     let page = op_log.paginate_operations_rev(10, None).await;
     assert_eq!(page.len(), 1);
+    let cursor = ChronologicalOperationLogKey {
+        creation_time: UnixTimestamp::from_duration_since_epoch(Duration::MAX),
+        operation_id: OperationId([0; 32]),
+    };
+    let historical = op_log.paginate_operations_rev(10, Some(cursor)).await;
+    assert_eq!(historical.len(), 1);
+    assert_eq!(historical[0].0, page[0].0);
+}
+
+#[tokio::test]
+async fn test_pagination_across_gap_only_decodes_requested_rows() {
+    let db = Database::new(MemDatabase::new(), ModuleRegistry::default());
+    let op_log = OperationLog::new(db.clone());
+    let cursor = ChronologicalOperationLogKey {
+        creation_time: UnixTimestamp::from_duration_since_epoch(Duration::from_hours(24 * 8)),
+        operation_id: OperationId([1; 32]),
+    };
+    let older = ChronologicalOperationLogKey {
+        creation_time: cursor
+            .creation_time
+            .checked_sub(Duration::from_hours(24 * 7) + Duration::from_secs(1))
+            .unwrap(),
+        operation_id: OperationId([0; 32]),
+    };
+    let oldest = ChronologicalOperationLogKey {
+        creation_time: UnixTimestamp::UNIX_EPOCH,
+        operation_id: OperationId([101; 32]),
+    };
+
+    let mut dbtx = db.begin_transaction().await;
+    for key in [oldest, older, cursor] {
+        op_log
+            .add_operation_log_entry_dbtx_with_creation_time(
+                &mut dbtx.to_ref_nc(),
+                key.operation_id,
+                Account::Primary,
+                "foo",
+                (),
+                key.creation_time,
+            )
+            .await;
+    }
+    let older_history_time = older
+        .creation_time
+        .checked_sub(Duration::from_secs(1))
+        .unwrap();
+    for id in 2..=100 {
+        let newer = ChronologicalOperationLogKey {
+            // The first newer key differs from the cursor only by operation ID.
+            creation_time: cursor
+                .creation_time
+                .saturating_add(Duration::from_secs(u64::from(id - 2))),
+            operation_id: OperationId([id; 32]),
+        };
+        // A nonempty value cannot decode as (). Make the test fail if the
+        // pagination query walks the newer range instead of seeking below it.
+        dbtx.raw_insert_bytes(&newer.to_bytes(), &[0])
+            .await
+            .unwrap();
+
+        let before_page = ChronologicalOperationLogKey {
+            creation_time: older_history_time,
+            operation_id: OperationId([id; 32]),
+        };
+        // Stop at the page limit instead of decoding the older history too.
+        dbtx.raw_insert_bytes(&before_page.to_bytes(), &[0])
+            .await
+            .unwrap();
+    }
+    dbtx.commit_tx().await;
+
+    let page = op_log.paginate_operations_rev(1, Some(cursor)).await;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].0, older);
 }
 
 #[tokio::test]
@@ -476,7 +582,9 @@ async fn test_pagination_after_historical_insert() {
     let op_log = OperationLog::new(db.clone());
 
     let recent_operation_id = OperationId([1; 32]);
-    let recent_creation_time = fedimint_core::time::now() - Duration::from_secs(60);
+    let recent_creation_time = UnixTimestamp::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap();
     let mut dbtx = db.begin_transaction().await;
     op_log
         .add_operation_log_entry_dbtx_with_creation_time(
@@ -495,7 +603,9 @@ async fn test_pagination_after_historical_insert() {
     assert_eq!(page[0].0.operation_id, recent_operation_id);
 
     let historical_operation_id = OperationId([0; 32]);
-    let historical_creation_time = recent_creation_time - Duration::from_secs(60);
+    let historical_creation_time = recent_creation_time
+        .checked_sub(Duration::from_secs(60))
+        .unwrap();
     let mut dbtx = db.begin_transaction().await;
     op_log
         .add_operation_log_entry_dbtx_with_creation_time(

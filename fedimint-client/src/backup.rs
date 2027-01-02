@@ -252,7 +252,7 @@ impl EncryptedClientBackup {
     pub fn into_backup_request(self, keypair: &Keypair) -> SignedBackupRequest {
         let request = BackupRequest {
             id: keypair.public_key(),
-            timestamp: fedimint_core::time::now(),
+            timestamp: fedimint_core::time::UnixTimestamp::now(),
             payload: self.0,
         };
 

@@ -1650,7 +1650,9 @@ async fn allocate_deposit_address_pooled_reuse_resets_monitoring_schedule() -> a
     // race the fixture write or update the schedule before we inspect the reset.
     client.task_group().clone().shutdown_join_all(None).await?;
 
-    let distant_past = fedimint_core::time::now() - Duration::from_secs(24 * 60 * 60);
+    let distant_past = fedimint_core::time::UnixTimestamp::now()
+        .checked_sub(Duration::from_hours(24))
+        .unwrap();
     {
         let mut dbtx = wallet_module.db.begin_transaction().await;
         let mut data = dbtx
@@ -1661,7 +1663,7 @@ async fn allocate_deposit_address_pooled_reuse_resets_monitoring_schedule() -> a
             .expect("allocated tweak must exist");
         data.creation_time = distant_past;
         data.last_check_time = Some(distant_past);
-        data.next_check_time = Some(distant_past + Duration::from_secs(60 * 60));
+        data.next_check_time = Some(distant_past.saturating_add(Duration::from_hours(1)));
         dbtx.insert_entry(
             &fedimint_wallet_client::client_db::PegInTweakIndexKey(original.tweak_idx),
             &data,

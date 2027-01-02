@@ -6,6 +6,7 @@ use async_stream::stream;
 use fedimint_client_module::meta::{FetchKind, MetaSource, MetaValue, MetaValues};
 use fedimint_core::db::{Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::task::waiter::Waiter;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_logging::LOG_CLIENT;
 use futures::StreamExt as _;
@@ -239,7 +240,7 @@ impl<S: MetaSource + ?Sized> MetaService<S> {
         dbtx.insert_entry(
             &MetaServiceInfoKey,
             &MetaServiceInfo {
-                last_updated: fedimint_core::time::now(),
+                last_updated: UnixTimestamp::now(),
                 revision: meta_values.revision,
             },
         )

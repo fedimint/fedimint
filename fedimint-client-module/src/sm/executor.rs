@@ -1,14 +1,11 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use fedimint_core::core::{ModuleInstanceId, OperationId};
 use fedimint_core::db::DatabaseTransaction;
-use fedimint_core::encoding::{
-    Decodable, DecodeError, Encodable, decode_legacy_system_time_from_finite_reader,
-    encode_legacy_system_time, with_decoding_context,
-};
+use fedimint_core::encoding::{Decodable, DecodeError, Encodable};
 use fedimint_core::module::registry::ModuleDecoderRegistry;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::{apply, async_trait_maybe_send, maybe_add_send_sync};
 
 use super::DynState;
@@ -58,36 +55,16 @@ impl Decodable for ActiveStateKey {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Encodable, Decodable, Debug, Copy, Clone)]
 pub struct ActiveStateMeta {
-    pub created_at: SystemTime,
-}
-
-impl Encodable for ActiveStateMeta {
-    fn consensus_encode<W: Write>(&self, writer: &mut W) -> Result<(), io::Error> {
-        encode_legacy_system_time(&self.created_at, writer)
-    }
-}
-
-impl Decodable for ActiveStateMeta {
-    fn consensus_decode_partial_from_finite_reader<R: Read>(
-        reader: &mut R,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            created_at: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(reader, modules),
-                "Decoding named block field: ActiveStateMeta{ ... created_at ... }",
-            )?,
-        })
-    }
+    pub created_at: UnixTimestamp,
 }
 
 impl ActiveStateMeta {
     pub fn into_inactive(self) -> InactiveStateMeta {
         InactiveStateMeta {
             created_at: self.created_at,
-            exited_at: fedimint_core::time::now(),
+            exited_at: UnixTimestamp::now(),
         }
     }
 }
@@ -95,7 +72,7 @@ impl ActiveStateMeta {
 impl Default for ActiveStateMeta {
     fn default() -> Self {
         Self {
-            created_at: fedimint_core::time::now(),
+            created_at: UnixTimestamp::now(),
         }
     }
 }
@@ -140,35 +117,10 @@ impl Decodable for InactiveStateKey {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Encodable, Decodable, Debug, Copy, Clone)]
 pub struct InactiveStateMeta {
-    pub created_at: SystemTime,
-    pub exited_at: SystemTime,
-}
-
-impl Encodable for InactiveStateMeta {
-    fn consensus_encode<W: Write>(&self, writer: &mut W) -> Result<(), io::Error> {
-        encode_legacy_system_time(&self.created_at, writer)?;
-        encode_legacy_system_time(&self.exited_at, writer)
-    }
-}
-
-impl Decodable for InactiveStateMeta {
-    fn consensus_decode_partial_from_finite_reader<R: Read>(
-        reader: &mut R,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            created_at: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(reader, modules),
-                "Decoding named block field: InactiveStateMeta{ ... created_at ... }",
-            )?,
-            exited_at: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(reader, modules),
-                "Decoding named block field: InactiveStateMeta{ ... exited_at ... }",
-            )?,
-        })
-    }
+    pub created_at: UnixTimestamp,
+    pub exited_at: UnixTimestamp,
 }
 
 #[apply(async_trait_maybe_send!)]

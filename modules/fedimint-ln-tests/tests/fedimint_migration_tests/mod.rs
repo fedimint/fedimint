@@ -13,6 +13,7 @@ use fedimint_core::db::{
 use fedimint_core::encoding::Encodable;
 use fedimint_core::module::ModuleConsensusVersion;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::SafeUrl;
 use fedimint_core::{Amount, OutPoint, PeerId, TransactionId, secp256k1};
 use fedimint_ln_client::db::{PaymentResult, PaymentResultKey, PaymentResultPrefix};
@@ -168,7 +169,7 @@ async fn create_server_db_with_v0_data(db: Database) {
             gateway_id: pk,
             supports_private_payments: false,
         },
-        valid_until: fedimint_core::time::now(),
+        valid_until: UnixTimestamp::now(),
         vetted: false,
         auth: None,
     };
@@ -241,7 +242,7 @@ async fn create_client_db_with_v0_data(db: Database) {
     let lightning_gateway_registration = LightningGatewayRegistration {
         info: gateway_info,
         vetted: false,
-        valid_until: fedimint_core::time::now(),
+        valid_until: UnixTimestamp::now(),
         auth: None,
     };
 
@@ -280,7 +281,7 @@ async fn create_client_db_with_v0_data(db: Database) {
         code: "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nz7cmgv9ex7tmpwp5hg6ryv96x7un9v35kuurjd9jnsctrv5cqp5rzepn".to_string(),
         recurringd_api: SafeUrl::from_str("http://recurringd.example.com").expect("SafeUrl parsing should not fail"),
         last_derivation_index: 5,
-        creation_time: fedimint_core::time::now(),
+        creation_time: UnixTimestamp::now(),
         meta: "[\"text/plain\", \"Fedimint LNURL Pay\"]".to_string(),
     };
 

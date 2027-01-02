@@ -404,6 +404,12 @@ async fn test_retrieve_descending_order() {
         ]
     );
     let query = dbtx
+        .find_by_range_sorted_descending(TestKey(vec![254])..TestKey(vec![255]))
+        .await
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(query, vec![(TestKey(vec![254]), TestVal(vec![1]))]);
+    let query = dbtx
         .find_by_prefix_sorted_descending(&DbPrefixTestPrefixMax)
         .await
         .collect::<Vec<_>>()

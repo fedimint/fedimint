@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use fedimint_api_client::api::DynGlobalApi;
 use fedimint_core::config::ClientConfig;
 use fedimint_core::encoding::{Decodable, DecodeError, Encodable};
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::task::{MaybeSend, MaybeSync};
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::{FmtCompact as _, backoff_util, retry};
 use fedimint_core::{apply, async_trait_maybe_send};
 use fedimint_logging::LOG_CLIENT;
@@ -44,7 +45,7 @@ pub struct MetaValues {
 
 #[derive(Debug, Clone, Copy)]
 pub struct MetaValue<T> {
-    pub fetch_time: SystemTime,
+    pub fetch_time: UnixTimestamp,
     pub value: Option<T>,
 }
 

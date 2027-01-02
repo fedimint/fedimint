@@ -1,19 +1,16 @@
 use std::cmp;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use assert_matches::assert_matches;
 use fedimint_client_module::DynGlobalClientContext;
 use fedimint_client_module::sm::{ClientSMDatabaseTransaction, State, StateTransition};
 use fedimint_client_module::transaction::{ClientInput, ClientInputBundle};
 use fedimint_core::core::OperationId;
-use fedimint_core::encoding::{
-    Decodable, DecodeError, Encodable, decode_field_from_finite_reader,
-    decode_legacy_system_time_from_finite_reader, encode_legacy_system_time, with_decoding_context,
-};
-use fedimint_core::module::registry::ModuleDecoderRegistry;
+use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::{Amounts, ModuleConsensusVersion};
 use fedimint_core::secp256k1::Keypair;
 use fedimint_core::task::sleep;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::txoproof::TxOutProof;
 use fedimint_core::util::FmtCompact as _;
 use fedimint_core::{OutPoint, TransactionId};
@@ -67,7 +64,7 @@ impl State for DepositStateMachine {
                         },
                     ),
                     StateTransition::new(
-                        await_deposit_address_timeout(created_state.timeout_at),
+                        created_state.timeout_at.sleep_until(),
                         |_db, (), old_state| {
                             Box::pin(async move { transition_deposit_timeout(&old_state) })
                         },
@@ -176,12 +173,6 @@ fn transition_tx_seen(
             }),
         },
         state => panic!("Invalid previous state: {state:?}"),
-    }
-}
-
-async fn await_deposit_address_timeout(timeout_at: SystemTime) {
-    if let Ok(time_until_deadline) = timeout_at.duration_since(fedimint_core::time::now()) {
-        sleep(time_until_deadline).await;
     }
 }
 
@@ -334,36 +325,10 @@ pub enum DepositStates {
     TimedOut(TimedOutDepositState),
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Encodable, Decodable, Debug, Clone, Eq, PartialEq, Hash)]
 pub struct CreatedDepositState {
     pub(crate) tweak_key: Keypair,
-    pub(crate) timeout_at: SystemTime,
-}
-
-impl Encodable for CreatedDepositState {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        self.tweak_key.consensus_encode(writer)?;
-        encode_legacy_system_time(&self.timeout_at, writer)
-    }
-}
-
-impl Decodable for CreatedDepositState {
-    fn consensus_decode_partial_from_finite_reader<D: std::io::Read>(
-        decoder: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            tweak_key: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: CreatedDepositState{ ... tweak_key ... }",
-            )?,
-            timeout_at: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: CreatedDepositState{ ... timeout_at ... }",
-            )?,
-        })
-    }
+    pub(crate) timeout_at: UnixTimestamp,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Decodable, Encodable)]

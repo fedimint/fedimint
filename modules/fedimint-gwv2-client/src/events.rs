@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::time::Duration;
 
 use fedimint_core::Amount;
 use fedimint_core::config::FederationId;
@@ -19,7 +19,8 @@ pub struct OutgoingPaymentStarted {
     /// The timestamp that the operation begins, including the API calls to the
     /// federation to get the consensus block height.
     #[serde(with = "serde_millis")]
-    pub operation_start: SystemTime,
+    #[serde(rename = "operation_start")]
+    pub operation_start_since_epoch: Duration,
 
     /// The outgoing contract for this payment.
     pub outgoing_contract: OutgoingContract,
@@ -80,7 +81,8 @@ pub struct IncomingPaymentStarted {
     /// The timestamp that the operation begins, including any metadata checks
     /// before the state machine has spawned.
     #[serde(with = "serde_millis")]
-    pub operation_start: SystemTime,
+    #[serde(rename = "operation_start")]
+    pub operation_start_since_epoch: Duration,
 
     /// The commitment for the incoming contract.
     pub incoming_contract_commitment: Commitment,

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use bitcoin::address::NetworkUnchecked;
@@ -17,6 +17,7 @@ use fedimint_client::{Client, ClientHandleArc};
 use fedimint_core::config::{ClientModuleConfig, FederationId};
 use fedimint_core::core::{Account, ModuleInstanceId, ModuleKind, OperationId};
 use fedimint_core::encoding::Encodable;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::{Amount, BitcoinAmountOrAll, TieredCounts, TieredMulti};
 use fedimint_ln_client::cli::LnInvoiceResponse;
 use fedimint_ln_client::{LightningClientModule, LnReceiveState, OutgoingLightningPayment};
@@ -931,19 +932,18 @@ pub struct InfoResponse {
     denominations_msat: TieredCounts,
 }
 
-pub(crate) fn time_to_iso8601(time: &SystemTime) -> String {
+pub(crate) fn time_to_iso8601(time: &UnixTimestamp) -> String {
     const ISO8601_CONFIG: iso8601::EncodedConfig = iso8601::Config::DEFAULT
         .set_formatted_components(iso8601::FormattedComponents::DateTime)
         .encode();
 
     OffsetDateTime::from_unix_timestamp_nanos(
-        time.duration_since(UNIX_EPOCH)
-            .expect("Couldn't convert time from SystemTime to timestamp")
+        time.duration_since_epoch()
             .as_nanos()
             .try_into()
             .expect("Time overflowed"),
     )
-    .expect("Couldn't convert time from SystemTime to OffsetDateTime")
-    .format(&iso8601::Iso8601::<ISO8601_CONFIG>)
-    .expect("Couldn't format OffsetDateTime as ISO8601")
+    .ok()
+    .and_then(|time| time.format(&iso8601::Iso8601::<ISO8601_CONFIG>).ok())
+    .unwrap_or_else(|| "out of calendar range".to_owned())
 }

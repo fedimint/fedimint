@@ -5,7 +5,7 @@ use std::fmt::{Display, Formatter};
 use std::future::pending;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use api::{RecurringdApiError, RecurringdClient};
 use async_stream::stream;
@@ -19,13 +19,10 @@ use fedimint_core::BitcoinHash;
 use fedimint_core::config::FederationId;
 use fedimint_core::core::{Account, ModuleKind};
 use fedimint_core::db::{DatabaseError, IDatabaseTransactionOpsCoreTyped};
-use fedimint_core::encoding::{
-    Decodable, DecodeError, Encodable, decode_field_from_finite_reader,
-    decode_legacy_system_time_from_finite_reader, encode_legacy_system_time, with_decoding_context,
-};
-use fedimint_core::module::registry::ModuleDecoderRegistry;
+use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::secp256k1::{Keypair, PublicKey};
 use fedimint_core::task::sleep;
+use fedimint_core::time::UnixTimestamp;
 use fedimint_core::util::{BoxFuture, FmtCompact, SafeUrl};
 use fedimint_derive_secret::ChildId;
 use fedimint_eventlog::{Event, EventKind, EventPersistence};
@@ -101,7 +98,7 @@ impl LightningClientModule {
                             code: register_response.recurring_payment_code,
                             recurringd_api: recurringd_api_inner,
                             last_derivation_index: 0,
-                            creation_time: fedimint_core::time::now(),
+                            creation_time: UnixTimestamp::now(),
                             meta: meta.to_owned(),
                         };
                         dbtx.insert_new_entry(
@@ -586,71 +583,15 @@ pub enum RecurringPaymentError {
     InvoiceNotConfirmed,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Encodable, Decodable, Debug, Clone, Serialize)]
 pub struct RecurringPaymentCodeEntry {
     pub protocol: RecurringPaymentProtocol,
     pub root_keypair: Keypair,
     pub code: String,
     pub recurringd_api: SafeUrl,
     pub last_derivation_index: u64,
-    pub creation_time: SystemTime,
+    pub creation_time: UnixTimestamp,
     pub meta: String,
-}
-
-impl Encodable for RecurringPaymentCodeEntry {
-    fn consensus_encode<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
-        self.protocol.consensus_encode(writer)?;
-        self.root_keypair.consensus_encode(writer)?;
-        self.code.consensus_encode(writer)?;
-        self.recurringd_api.consensus_encode(writer)?;
-        self.last_derivation_index.consensus_encode(writer)?;
-        encode_legacy_system_time(&self.creation_time, writer)?;
-        self.meta.consensus_encode(writer)
-    }
-}
-
-impl Decodable for RecurringPaymentCodeEntry {
-    fn consensus_decode_partial_from_finite_reader<D: std::io::Read>(
-        decoder: &mut D,
-        modules: &ModuleDecoderRegistry,
-    ) -> Result<Self, DecodeError> {
-        Ok(Self {
-            protocol: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: RecurringPaymentCodeEntry{ ... protocol ... }",
-            )?,
-            root_keypair: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: RecurringPaymentCodeEntry{ ... root_keypair ... }",
-            )?,
-            code: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: RecurringPaymentCodeEntry{ ... code ... }",
-            )?,
-            recurringd_api: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: RecurringPaymentCodeEntry{ ... recurringd_api ... }",
-            )?,
-            last_derivation_index: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: RecurringPaymentCodeEntry{ ... last_derivation_index ... }",
-            )?,
-            creation_time: with_decoding_context(
-                decode_legacy_system_time_from_finite_reader(decoder, modules),
-                "Decoding named block field: RecurringPaymentCodeEntry{ ... creation_time ... }",
-            )?,
-            meta: decode_field_from_finite_reader(
-                decoder,
-                modules,
-                "Decoding named block field: RecurringPaymentCodeEntry{ ... meta ... }",
-            )?,
-        })
-    }
 }
 
 /// Event that is fired when a recurring payment code (i.e. LNURL) had an
