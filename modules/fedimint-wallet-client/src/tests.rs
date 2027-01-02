@@ -212,8 +212,18 @@ async fn recovery_rerun_after_an_interrupted_finalize_writes_nothing() {
     let mut entries = vec![recovered_entry(0), recovered_entry(1)];
     entries[0].1.claimed.push(bitcoin::OutPoint::null());
 
-    assert!(store_recovered_peg_in_indexes(&db, entries.clone(), TweakIdx(2)).await);
-    assert!(!store_recovered_peg_in_indexes(&db, vec![recovered_entry(0)], TweakIdx(99)).await);
+    let dbtx = db.begin_transaction().await;
+    assert!(
+        store_recovered_peg_in_indexes(dbtx, entries.clone(), TweakIdx(2))
+            .await
+            .unwrap()
+    );
+    let dbtx = db.begin_transaction().await;
+    assert!(
+        !store_recovered_peg_in_indexes(dbtx, vec![recovered_entry(0)], TweakIdx(99))
+            .await
+            .unwrap()
+    );
 
     let mut dbtx = db.begin_transaction_nc().await;
     for (idx, entry) in entries {

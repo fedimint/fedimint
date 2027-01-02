@@ -6,6 +6,8 @@ use fedimint_client_module::module::FinalClientIface;
 use fedimint_client_module::module::init::recovery::RecoveryFromHistoryCommon;
 use fedimint_connectors::{DynGuaridianConnection, PeerStatus, ServerResult};
 use fedimint_core::config::FederationId;
+use fedimint_core::db::DatabaseError;
+use fedimint_core::db::mem_impl::MemDatabase;
 use fedimint_core::encoding::Encodable;
 use fedimint_core::module::ApiRequestErased;
 use fedimint_core::{NumPeers, PeerId};
@@ -114,7 +116,45 @@ async fn empty_or_false_marker_is_not_finalized() {
     dbtx.insert_entry(&RecoveryFinalizedKey, &false).await;
     dbtx.commit_tx().await;
     assert!(!recovery_already_finalized(&db).await);
-    assert!(store_recovered_peg_in_indexes(&db, vec![], TweakIdx(0)).await);
+    let dbtx = db.begin_transaction().await;
+    assert!(
+        store_recovered_peg_in_indexes(dbtx, vec![], TweakIdx(0))
+            .await
+            .unwrap()
+    );
+    assert!(recovery_already_finalized(&db).await);
+}
+
+#[tokio::test]
+async fn failed_recovery_commit_can_be_retried() {
+    let db: Database = MemDatabase::new().into();
+    let stale = db.begin_transaction().await;
+
+    // Force a write conflict on the finalization marker without completing
+    // recovery.
+    let mut competing = db.begin_transaction().await;
+    competing.insert_entry(&RecoveryFinalizedKey, &false).await;
+    competing.commit_tx().await;
+
+    assert!(matches!(
+        store_recovered_peg_in_indexes(stale, vec![recovered_entry(0)], TweakIdx(1)).await,
+        Err(DatabaseError::WriteConflict)
+    ));
+    assert!(!recovery_already_finalized(&db).await);
+    assert!(
+        db.begin_transaction_nc()
+            .await
+            .get_value(&PegInTweakIndexKey(TweakIdx(0)))
+            .await
+            .is_none()
+    );
+
+    let retry = db.begin_transaction().await;
+    assert!(
+        store_recovered_peg_in_indexes(retry, vec![recovered_entry(0)], TweakIdx(1))
+            .await
+            .unwrap()
+    );
     assert!(recovery_already_finalized(&db).await);
 }
 
@@ -133,7 +173,12 @@ async fn true_marker_without_cursor_skips_recovery() {
             .unwrap(),
         None
     );
-    assert!(!store_recovered_peg_in_indexes(&args.db, vec![], TweakIdx(0)).await);
+    let dbtx = args.db.begin_transaction().await;
+    assert!(
+        !store_recovered_peg_in_indexes(dbtx, vec![], TweakIdx(0))
+            .await
+            .unwrap()
+    );
     assert_eq!(
         args.db
             .begin_transaction_nc()
@@ -177,8 +222,11 @@ async fn finalized_recovery_skips_history_and_api_preserving_records() {
             None
         );
         // The lower-level finalizer must also leave legacy results untouched.
+        let dbtx = args.db.begin_transaction().await;
         assert!(
-            !store_recovered_peg_in_indexes(&args.db, vec![recovered_entry(1)], TweakIdx(2)).await
+            !store_recovered_peg_in_indexes(dbtx, vec![recovered_entry(1)], TweakIdx(2))
+                .await
+                .unwrap()
         );
         let mut dbtx = args.db.begin_transaction_nc().await;
         assert_eq!(
