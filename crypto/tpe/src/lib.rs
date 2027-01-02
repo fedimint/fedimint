@@ -122,7 +122,13 @@ fn hash_to_message(
     G2Projective::random(&mut ChaChaRng::from_seed(seed)).to_affine()
 }
 
-/// Verifying a ciphertext guarantees that it has not been malleated.
+/// Checks the ciphertext's pairing equation.
+///
+/// The equation also accepts an identity ephemeral public key and signature.
+/// For such a ciphertext, [`create_dk_share`] returns the identity for every
+/// secret key share, so those decryption shares reveal nothing about the
+/// secret key shares. The aggregate decryption key is also the identity, so
+/// the ciphertext does not keep its preimage secret.
 pub fn verify_ciphertext(ct: &CipherText, commitment: &sha256::Hash) -> bool {
     let message = hash_to_message(&ct.encrypted_preimage, &ct.pk.0, commitment);
 
