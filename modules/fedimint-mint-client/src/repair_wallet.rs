@@ -72,6 +72,9 @@ impl MintClientModule {
                             dbtx.remove_entry(&note_key).await;
                         }
 
+                        let sender = self.balance_update_sender.clone();
+                        dbtx.on_commit(move || sender.send_replace(()));
+
                         let next_indices: BTreeMap<_, _> = {
                             let mut db_next_indexes = dbtx
                                 .find_by_prefix_sorted_descending(&NextECashNoteIndexKeyPrefix)

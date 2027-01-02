@@ -1179,6 +1179,15 @@ async fn repair_wallet() -> anyhow::Result<()> {
                 Account::Primary,
             )
             .await;
+        let mut balance_changes = client
+            .subscribe_balance_changes(AmountUnit::BITCOIN, Account::Primary)
+            .await;
+        assert_eq!(balance_changes.next().await, Some(initial_balance));
+        // The stream re-reads the balance once after the initial one, even without a
+        // notification. Get that out of the way so that only the repair can wake it.
+        fedimint_core::runtime::timeout(Duration::from_secs(1), balance_changes.next())
+            .await
+            .expect_err("Balance should not change before the repair");
 
         let repair_summary = client_mint
             .try_repair_wallet(100)
@@ -1208,6 +1217,12 @@ async fn repair_wallet() -> anyhow::Result<()> {
                 .expect("Can't underflow"),
             new_balance,
             "Balance should go down after repair"
+        );
+        assert_eq!(
+            fedimint_core::runtime::timeout(TIMEOUT, balance_changes.next())
+                .await
+                .expect("Repair should notify balance subscribers"),
+            Some(new_balance)
         );
     }
 
