@@ -49,6 +49,14 @@ pub trait PeerHandleOps {
 
     async fn run_dkg_g2(&self) -> anyhow::Result<(Vec<G2Projective>, Scalar)>;
 
+    /// Runs `count` independent G2 DKGs in a single batch, which takes the
+    /// same number of p2p rounds as a single DKG. Returns one `(polynomial,
+    /// secret key share)` per key, in the same order for all peers.
+    async fn run_dkg_g2_batch(
+        &self,
+        count: usize,
+    ) -> anyhow::Result<Vec<(Vec<G2Projective>, Scalar)>>;
+
     /// Exchanges a `DkgPeerMsg::Module(Vec<u8>)` with all peers. All peers are
     /// required to be online and submit a response for this to return
     /// properly. The caller's message will be included in the returned
