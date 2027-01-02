@@ -262,9 +262,9 @@ impl ClientModuleInit for MintClientInit {
 
         dbtx.insert_entry(&RecoveryStateKey, &state).await;
 
-        dbtx.commit_tx().await;
-
-        Ok(())
+        dbtx.commit_tx_result()
+            .await
+            .map_err(ClientModuleError::other)
     }
 
     async fn recover(
@@ -448,12 +448,16 @@ impl ClientModuleInit for MintClientInit {
                     .await
                     .expect("state machine is valid");
 
-                dbtx.commit_tx().await;
+                dbtx.commit_tx_result()
+                    .await
+                    .map_err(ClientModuleError::other)?;
 
                 return Ok(Some(recovered_amount));
             }
 
-            dbtx.commit_tx().await;
+            dbtx.commit_tx_result()
+                .await
+                .map_err(ClientModuleError::other)?;
 
             args.update_recovery_progress(RecoveryProgress {
                 complete: state.next_index.try_into().unwrap_or(u32::MAX),

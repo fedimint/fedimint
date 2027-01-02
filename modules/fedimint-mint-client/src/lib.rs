@@ -77,7 +77,7 @@ use fedimint_core::core::{
     Account, Decoder, IntoDynInstance, ModuleInstanceId, ModuleKind, OperationId,
 };
 use fedimint_core::db::{
-    AutocommitError, Database, DatabaseTransaction, DatabaseVersion,
+    AutocommitError, Database, DatabaseError, DatabaseTransaction, DatabaseVersion,
     IDatabaseTransactionOpsCoreTyped,
 };
 use fedimint_core::encoding::{Decodable, DecodeError, Encodable};
@@ -736,12 +736,12 @@ impl MintClientInit {
                         .await;
                 }
 
-                dbtx.commit_tx().await;
+                dbtx.commit_tx_result().await?;
 
                 return Ok(Some(recovered_amount));
             }
 
-            dbtx.commit_tx().await;
+            dbtx.commit_tx_result().await?;
 
             args.update_recovery_progress(RecoveryProgress {
                 complete: state.next_index.try_into().unwrap_or(u32::MAX),
@@ -766,6 +766,10 @@ enum RecoverFromSlicesError {
     /// added.
     #[error(transparent)]
     StateMachines(#[from] AddStateMachinesError),
+
+    /// The recovery state could not be saved.
+    #[error(transparent)]
+    Commit(#[from] DatabaseError),
 }
 
 impl ModuleInit for MintClientInit {
