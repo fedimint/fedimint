@@ -57,6 +57,8 @@ pub enum PublicGatewayError {
     ReceiveEcashError { failure_reason: String },
     #[error("Too many requests")]
     RateLimited,
+    #[error("The amount exceeds the gateway's routable Lightning capacity")]
+    AmountExceedsCapacity,
     #[error("Receiving payments is disabled for federation {federation_id_prefix}")]
     ReceiveDisabled {
         federation_id_prefix: FederationIdPrefix,
@@ -73,8 +75,12 @@ impl IntoResponse for PublicGatewayError {
         //
         // Rate limit rejections are the one error a flood of requests emits at
         // volume, so they are logged at debug level to keep them from spamming
-        // the log.
-        if matches!(self, PublicGatewayError::RateLimited) {
+        // the log. An amount over the capacity is a client error that anyone
+        // can trigger, so it is quiet as well.
+        if matches!(
+            self,
+            PublicGatewayError::RateLimited | PublicGatewayError::AmountExceedsCapacity
+        ) {
             debug!(target: LOG_GATEWAY, "{self}");
         } else {
             crit!(target: LOG_GATEWAY, "{self}");
@@ -110,6 +116,11 @@ impl IntoResponse for PublicGatewayError {
             // The policy is public: LNv2 clients learn it from `routing_info`
             // anyway, so naming the federation here reveals nothing new.
             PublicGatewayError::ReceiveDisabled { .. } => {
+                (self.to_string(), StatusCode::BAD_REQUEST)
+            }
+            // The capacity is already public in `routing_info`, and the client
+            // needs to tell this apart from a gateway failure to fail fast.
+            PublicGatewayError::AmountExceedsCapacity => {
                 (self.to_string(), StatusCode::BAD_REQUEST)
             }
             PublicGatewayError::Unexpected(e) => (e.to_string(), StatusCode::BAD_REQUEST),

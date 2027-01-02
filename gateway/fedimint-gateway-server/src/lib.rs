@@ -14,6 +14,7 @@
 #![allow(clippy::large_futures)]
 #![allow(clippy::struct_field_names)]
 
+mod capacity;
 pub mod client;
 pub mod config;
 pub mod envs;
@@ -401,6 +402,10 @@ pub struct Gateway {
 
     /// Rate limiter for the public invoice creation endpoint.
     invoice_rate_limiter: Arc<TokenBucketRateLimiter>,
+
+    /// Short-lived snapshot of how much the Lightning node can route, served
+    /// to LNv2 clients in `routing_info`.
+    routable_capacity: capacity::RoutableCapacityCache,
 
     /// Locks the payment hash of each HOLD invoice whose delivery is being
     /// handled, so that a duplicate delivery is dropped; see
@@ -882,6 +887,7 @@ impl Gateway {
                 gateway_parameters.invoice_rate_limit_burst,
                 gateway_parameters.invoice_rate_limit_per_second,
             )),
+            routable_capacity: capacity::RoutableCapacityCache::default(),
             lnv2_hold_invoice_lock_pool: Arc::new(lockable::LockPool::new()),
             payment_policy_lock: Arc::new(RwLock::new(())),
             mnemonic_source,
@@ -3661,6 +3667,16 @@ impl Gateway {
         &self,
         federation_id: &FederationId,
     ) -> Result<Option<RoutingInfo>> {
+        Ok(self
+            .routing_info_v2_with_capacity(federation_id)
+            .await?
+            .map(|(routing_info, _)| routing_info))
+    }
+
+    async fn routing_info_v2_with_capacity(
+        &self,
+        federation_id: &FederationId,
+    ) -> Result<Option<(RoutingInfo, Option<capacity::RoutableCapacity>)>> {
         let context = self.get_lightning_context().await?;
 
         let mut dbtx = self.gateway_db.begin_transaction_nc().await;
@@ -3682,24 +3698,36 @@ impl Gateway {
             ))
         })?;
 
+        // Unknown capacity is reported as such rather than as zero, so a
+        // Lightning node that cannot be queried does not make clients refuse
+        // every amount.
+        let capacity = self.routable_capacity.get(context.lnrpc.as_ref()).await;
+
         Ok(self
             .public_key_v2(federation_id)
             .await
-            .map(|module_public_key| RoutingInfo {
-                lightning_public_key: context.lightning_public_key,
-                lightning_alias: Some(context.lightning_alias.clone()),
-                module_public_key,
-                send_fee_default,
-                // The base fee ensures that the gateway does not loose sats sending the payment due
-                // to fees paid on the transaction claiming the outgoing contract or
-                // subsequent transactions spending the newly issued ecash
-                send_fee_minimum: transaction_fee,
-                expiration_delta_default: 1440,
-                expiration_delta_minimum: EXPIRATION_DELTA_MINIMUM_V2,
-                // The base fee ensures that the gateway does not loose sats receiving the payment
-                // due to fees paid on the transaction funding the incoming contract
-                receive_fee: transaction_fee,
-                receive_enabled,
+            .map(|module_public_key| {
+                (
+                    RoutingInfo {
+                        lightning_public_key: context.lightning_public_key,
+                        lightning_alias: Some(context.lightning_alias.clone()),
+                        module_public_key,
+                        send_fee_default,
+                        // The base fee ensures that the gateway does not loose sats sending the payment due
+                        // to fees paid on the transaction claiming the outgoing contract or
+                        // subsequent transactions spending the newly issued ecash
+                        send_fee_minimum: transaction_fee,
+                        expiration_delta_default: 1440,
+                        expiration_delta_minimum: EXPIRATION_DELTA_MINIMUM_V2,
+                        // The base fee ensures that the gateway does not loose sats receiving the payment
+                        // due to fees paid on the transaction funding the incoming contract
+                        receive_fee: transaction_fee,
+                        receive_enabled,
+                        max_receivable: capacity.map(|capacity| capacity.max_receivable),
+                        max_sendable: capacity.map(|capacity| capacity.max_sendable),
+                    },
+                    capacity,
+                )
             }))
     }
 
@@ -3748,17 +3776,24 @@ impl Gateway {
             )));
         }
 
-        let payment_info = self.routing_info_v2(&payload.federation_id).await?.ok_or(
-            LNv2Error::IncomingPayment(format!(
+        let (payment_info, capacity) = self
+            .routing_info_v2_with_capacity(&payload.federation_id)
+            .await?
+            .ok_or(LNv2Error::IncomingPayment(format!(
                 "Federation {} does not exist",
                 payload.federation_id
-            )),
-        )?;
+            )))?;
 
         if !payment_info.receive_enabled {
             return Err(PublicGatewayError::ReceiveDisabled {
                 federation_id_prefix: payload.federation_id.to_prefix(),
             });
+        }
+
+        // Fail before reserving anything, so the payer is told up front instead
+        // of paying an invoice the gateway cannot receive.
+        if capacity.is_some_and(|capacity| capacity.exceeds_receive_capacity(payload.amount)) {
+            return Err(PublicGatewayError::AmountExceedsCapacity);
         }
 
         if payload.contract.commitment.refund_pk != payment_info.module_public_key {
