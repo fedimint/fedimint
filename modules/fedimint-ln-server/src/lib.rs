@@ -52,12 +52,12 @@ use fedimint_ln_common::federation_endpoint_constants::{
     REMOVE_GATEWAY_ENDPOINT, SUPPORTED_MODULE_CONSENSUS_VERSION_ENDPOINT,
 };
 use fedimint_ln_common::{
-    CONTRACT_FUNDED_ONCE_MODULE_CONSENSUS_VERSION, ContractAccount, LightningCommonInit,
-    LightningConsensusItem, LightningGatewayAnnouncement, LightningGatewayRegistration,
-    LightningInput, LightningInputError, LightningModuleTypes, LightningOutput,
-    LightningOutputError, LightningOutputOutcome, LightningOutputOutcomeV0, LightningOutputV0,
-    MODULE_CONSENSUS_VERSION, RemoveGatewayRequest, create_gateway_registration_message,
-    create_gateway_remove_message,
+    BLOCK_COUNT_PEER_COUNT_MODULE_CONSENSUS_VERSION, CONTRACT_FUNDED_ONCE_MODULE_CONSENSUS_VERSION,
+    ContractAccount, LightningCommonInit, LightningConsensusItem, LightningGatewayAnnouncement,
+    LightningGatewayRegistration, LightningInput, LightningInputError, LightningModuleTypes,
+    LightningOutput, LightningOutputError, LightningOutputOutcome, LightningOutputOutcomeV0,
+    LightningOutputV0, MODULE_CONSENSUS_VERSION, RemoveGatewayRequest,
+    create_gateway_registration_message, create_gateway_remove_message,
 };
 use fedimint_logging::LOG_MODULE_LN;
 use fedimint_server_core::bitcoin_rpc::ServerBitcoinRpcMonitor;
@@ -1192,7 +1192,17 @@ impl Lightning {
     }
 
     async fn consensus_block_count(&self, dbtx: &mut DatabaseTransaction<'_>) -> u64 {
-        let peer_count = 3 * (self.cfg.consensus.threshold() / 2) + 1;
+        // Keep the historical median until the federation activates 2.2.
+        let legacy_count = 3 * (self.cfg.consensus.threshold() / 2) + 1;
+        let configured_count = self.num_peers.total();
+        let peer_count = if configured_count == legacy_count
+            || self.consensus_module_consensus_version(dbtx).await
+                >= BLOCK_COUNT_PEER_COUNT_MODULE_CONSENSUS_VERSION
+        {
+            configured_count
+        } else {
+            legacy_count
+        };
 
         let mut counts = dbtx
             .find_by_prefix(&BlockCountVotePrefix)
@@ -1649,6 +1659,8 @@ fn record_funded_contract_metric(updated_contract_account: &ContractAccount) {
 
 #[cfg(test)]
 mod tests {
+    mod block_count;
+
     use std::time::Duration;
 
     use assert_matches::assert_matches;
@@ -1745,7 +1757,11 @@ mod tests {
     const MINTS: u16 = 4;
 
     fn build_configs() -> (Vec<LightningConfig>, LightningClientConfig) {
-        let peers = (0..MINTS).map(PeerId::from).collect::<Vec<_>>();
+        build_configs_for(MINTS)
+    }
+
+    fn build_configs_for(peer_count: u16) -> (Vec<LightningConfig>, LightningClientConfig) {
+        let peers = (0..peer_count).map(PeerId::from).collect::<Vec<_>>();
         let args = fedimint_server_core::ConfigGenModuleArgs {
             network: Network::Regtest,
             disable_base_fees: false,
@@ -1840,7 +1856,7 @@ mod tests {
             our_peer_id: 0.into(),
             num_peers: NumPeers::from(usize::from(MINTS)),
             // No peer has reported a supported version, so no upgrade is ever
-            // proposed. None of these tests exercise version voting.
+            // proposed automatically.
             peer_supported_consensus_version: watch::channel(None).1,
             server_bitcoin_rpc_monitor: ServerBitcoinRpcMonitor::new(
                 MockBitcoinServerRpc.into_dyn(),
