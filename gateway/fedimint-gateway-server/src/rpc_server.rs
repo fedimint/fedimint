@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -107,7 +108,10 @@ pub async fn run_webserver(
     let handle = task_group.make_handle();
     let shutdown_rx = handle.make_shutdown_rx();
     let listener = TcpListener::bind(&gateway.listen).await?;
-    let serve = axum::serve(listener, api_v1.into_make_service());
+    let serve = axum::serve(
+        listener,
+        api_v1.into_make_service_with_connect_info::<SocketAddr>(),
+    );
     task_group.spawn("Gateway Webserver", |_| async {
         let graceful = serve.with_graceful_shutdown(async {
             shutdown_rx.await;

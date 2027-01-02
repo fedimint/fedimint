@@ -85,3 +85,12 @@ pub const FM_GATEWAY_INVOICE_RATE_LIMIT_BURST_ENV: &str = "FM_GATEWAY_INVOICE_RA
 /// limiting kicks in.
 pub const FM_GATEWAY_INVOICE_RATE_LIMIT_PER_SECOND_ENV: &str =
     "FM_GATEWAY_INVOICE_RATE_LIMIT_PER_SECOND";
+
+/// Environment variable that specifies the maximum burst of login attempts
+/// from a single IP accepted before rate limiting kicks in.
+pub const FM_GATEWAY_LOGIN_RATE_LIMIT_BURST_ENV: &str = "FM_GATEWAY_LOGIN_RATE_LIMIT_BURST";
+
+/// Environment variable that specifies the sustained number of login attempts
+/// per minute from a single IP accepted before rate limiting kicks in.
+pub const FM_GATEWAY_LOGIN_RATE_LIMIT_PER_MINUTE_ENV: &str =
+    "FM_GATEWAY_LOGIN_RATE_LIMIT_PER_MINUTE";

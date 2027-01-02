@@ -9,13 +9,14 @@ mod setup;
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ::bitcoin::{Address, Txid};
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::{Query, State};
-use axum::http::header;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router, middleware};
@@ -248,6 +249,10 @@ pub trait IAdminGateway {
 
     fn get_password_hash(&self) -> String;
 
+    /// Takes a token from the per-IP login rate limiter, returning whether
+    /// `ip` may attempt another login right now.
+    fn try_acquire_login_rate_limit(&self, ip: std::net::IpAddr) -> bool;
+
     fn gatewayd_version(&self) -> String;
 
     async fn get_chain_source(&self) -> (ChainSource, Network);
@@ -284,9 +289,21 @@ async fn login_form_handler<E>(
 // Dashboard login submit handler
 async fn login_submit<E>(
     State(state): State<UiState<DynGatewayApi<E>>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     jar: CookieJar,
     Form(input): Form<LoginInput>,
 ) -> impl IntoResponse {
+    if !state.api.try_acquire_login_rate_limit(addr.ip()) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Html(
+                render_login_form(Some("Too many login attempts. Please wait and try again."))
+                    .into_string(),
+            ),
+        )
+            .into_response();
+    }
+
     if let Ok(verify) = bcrypt::verify(&input.password, &state.api.get_password_hash())
         && verify
     {

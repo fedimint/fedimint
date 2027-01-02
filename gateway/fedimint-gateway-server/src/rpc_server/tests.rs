@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr as _;
 
 use axum::body::{Body, to_bytes};
@@ -196,6 +197,32 @@ async fn withdraw_preview_preserves_in_range_and_all_client_lookup() {
             crate::error::AdminGatewayError::FederationNotConnected(_)
         ));
     }
+}
+
+#[tokio::test]
+async fn login_rate_limit_throttles_one_ip_without_affecting_others() {
+    let fixture = test_gateway(GatewayState::Disconnected).await;
+    let gateway = &fixture.gateway;
+    let attacker = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let other_admin = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+    // The default burst is exhausted by repeated attempts from one IP...
+    let mut allowed = 0;
+    for _ in 0..1000 {
+        if gateway.try_acquire_login_rate_limit(attacker) {
+            allowed += 1;
+        } else {
+            break;
+        }
+    }
+    assert!(allowed > 0, "the burst must allow at least one attempt");
+    assert!(
+        !gateway.try_acquire_login_rate_limit(attacker),
+        "further attempts from the same IP must be throttled"
+    );
+
+    // ...but a legitimate admin logging in from a different IP is unaffected.
+    assert!(gateway.try_acquire_login_rate_limit(other_admin));
 }
 
 #[tokio::test]
