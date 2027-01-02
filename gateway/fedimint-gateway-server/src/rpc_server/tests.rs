@@ -10,7 +10,7 @@ use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::task::TaskGroup;
 use fedimint_core::util::SafeUrl;
 use fedimint_gateway_common::{
-    ChainSource, FederationStatusRequest, FederationStatusResponse, LightningMode,
+    ChainSource, FederationStatusRequest, FederationStatusResponse, LightningMode, STOP_ENDPOINT,
 };
 use fedimint_gateway_ui::IAdminGateway as _;
 use fedimint_testing_core::test_dir;
@@ -199,6 +199,32 @@ async fn withdraw_preview_preserves_in_range_and_all_client_lookup() {
 }
 
 #[tokio::test]
+async fn iroh_never_dispatches_admin_routes_even_with_the_correct_password() {
+    let fixture = test_gateway(GatewayState::Disconnected).await;
+    let gateway = fixture.gateway.clone();
+    let mut handlers = Handlers::new();
+    let _router = routes(gateway.clone(), TaskGroup::new(), &mut handlers);
+    let handlers = std::sync::Arc::new(handlers);
+
+    // The correct password would pass `bcrypt::verify` against the gateway's
+    // hash, but admin routes are rejected before that check ever runs.
+    for route in [GATEWAY_INFO_ENDPOINT.to_owned(), STOP_ENDPOINT.to_owned()] {
+        let (status_code, _) = handle_request(
+            &IrohGatewayRequest {
+                route,
+                params: None,
+                password: Some("password".to_owned()),
+            },
+            gateway.clone(),
+            handlers.clone(),
+        )
+        .await
+        .expect("Iroh dispatch succeeds");
+        assert_eq!(status_code, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
 async fn http_and_iroh_dispatch_status_publicly_but_protect_global_info() {
     let gateway_fixture = test_gateway(GatewayState::Disconnected).await;
     let gateway = gateway_fixture.gateway.clone();
@@ -246,7 +272,6 @@ async fn http_and_iroh_dispatch_status_publicly_but_protect_global_info() {
         },
         gateway.clone(),
         handlers.clone(),
-        TaskGroup::new(),
     )
     .await
     .expect("Iroh dispatch succeeds");
@@ -266,7 +291,6 @@ async fn http_and_iroh_dispatch_status_publicly_but_protect_global_info() {
         },
         gateway.clone(),
         handlers,
-        TaskGroup::new(),
     )
     .await
     .expect("Iroh dispatch succeeds");
@@ -311,7 +335,6 @@ async fn http_and_iroh_dispatch_status_publicly_but_protect_global_info() {
         },
         unconfigured_fixture.gateway,
         std::sync::Arc::new(unconfigured_handlers),
-        TaskGroup::new(),
     )
     .await
     .expect("Iroh dispatch succeeds");
