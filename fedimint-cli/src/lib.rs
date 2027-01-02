@@ -17,6 +17,7 @@ mod command_wait;
 mod db;
 pub mod envs;
 mod event_output;
+mod iroh_probe;
 mod secret_input;
 mod utils;
 mod visualize;
@@ -1683,6 +1684,7 @@ impl FedimintCli {
                     serde_json::to_value(report).expect("privacy report is serializable"),
                 ))
             }
+            DevCmd::IrohProbe(args) => iroh_probe::run_command(&cli, args).await,
             DevCmd::Config => {
                 let client = self.client_open(&cli).await?;
                 let config = client.get_config_json().await;

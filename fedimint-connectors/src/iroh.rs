@@ -1075,5 +1075,7 @@ impl IGatewayConnection for Connection {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub mod probe;
 #[cfg(test)]
 mod tests;
