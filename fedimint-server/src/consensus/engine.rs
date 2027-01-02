@@ -348,7 +348,7 @@ impl ConsensusEngine {
         let unordered_batches = UnorderedBatches::default();
 
         // Create channels for P2P session sync
-        let (signed_outcomes_sender, signed_outcomes_receiver) = async_channel::unbounded();
+        let (signed_outcomes_sender, signed_outcomes_receiver) = Network::signed_outcome_channel();
         let (signatures_sender, signatures_receiver) = async_channel::unbounded();
 
         let aleph_handle = spawn(
