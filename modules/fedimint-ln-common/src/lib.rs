@@ -75,7 +75,13 @@ use crate::contracts::{Contract, ContractId, ContractOutcome, Preimage, Preimage
 use crate::route_hints::RouteHint;
 
 pub const KIND: ModuleKind = ModuleKind::from_static_str("ln");
-pub const MODULE_CONSENSUS_VERSION: ModuleConsensusVersion = ModuleConsensusVersion::new(2, 1);
+
+/// Highest consensus version this binary can vote for at runtime.
+pub const MODULE_CONSENSUS_VERSION: ModuleConsensusVersion = ModuleConsensusVersion::new(2, 2);
+
+/// Use the configured number of guardians when padding block-count votes.
+pub const BLOCK_COUNT_PEER_COUNT_MODULE_CONSENSUS_VERSION: ModuleConsensusVersion =
+    ModuleConsensusVersion::new(2, 2);
 
 /// From this module consensus version on, a contract account is funded exactly
 /// once and no offer can be created for a payment hash whose incoming contract
@@ -542,7 +548,9 @@ impl std::fmt::Display for LightningConsensusItem {
 pub struct LightningCommonInit;
 
 impl CommonModuleInit for LightningCommonInit {
-    const CONSENSUS_VERSION: ModuleConsensusVersion = MODULE_CONSENSUS_VERSION;
+    // Keep generated configs identical across v0.12 patch releases so guardians
+    // can run setup together. Consensus votes activate 2.2 separately.
+    const CONSENSUS_VERSION: ModuleConsensusVersion = ModuleConsensusVersion::new(2, 1);
     const KIND: ModuleKind = KIND;
 
     type ClientConfig = LightningClientConfig;
