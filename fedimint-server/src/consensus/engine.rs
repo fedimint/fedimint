@@ -20,7 +20,7 @@ use fedimint_core::envs::is_running_in_test_env;
 use fedimint_core::module::audit::Audit;
 use fedimint_core::module::registry::ModuleDecoderRegistry;
 use fedimint_core::module::{ApiRequestErased, SerdeModuleEncoding};
-use fedimint_core::net::DynP2PConnections;
+use fedimint_core::net::{DynP2PConnections, Recipient};
 use fedimint_core::runtime::spawn;
 use fedimint_core::secp256k1::schnorr;
 use fedimint_core::session_outcome::{
@@ -341,7 +341,6 @@ impl ConsensusEngine {
         // we can use an unbounded channel here since the number and size of units
         // ordered in a single aleph session is bounded as described above
         let (unit_data_sender, unit_data_receiver) = async_channel::unbounded();
-        let (signature_sender, signature_receiver) = watch::channel(None);
         let (timestamp_sender, timestamp_receiver) = async_channel::unbounded();
         let (terminator_sender, terminator_receiver) = futures::channel::oneshot::channel();
 
@@ -358,7 +357,6 @@ impl ConsensusEngine {
                 aleph_bft::LocalIO::new(
                     DataProvider::new(
                         self.submission_receiver.clone(),
-                        signature_receiver,
                         timestamp_sender,
                         self.is_recovery().await,
                         unordered_batches.clone(),
@@ -387,7 +385,6 @@ impl ConsensusEngine {
             .complete_signed_session_outcome(
                 session_index,
                 unit_data_receiver,
-                signature_sender,
                 timestamp_receiver,
                 signed_outcomes_receiver,
                 signatures_receiver,
@@ -430,16 +427,14 @@ impl ConsensusEngine {
             .is_some()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn complete_signed_session_outcome(
         &self,
         session_index: u64,
         ordered_unit_receiver: Receiver<OrderedUnit>,
-        signature_sender: watch::Sender<Option<schnorr::Signature>>,
         timestamp_receiver: Receiver<Instant>,
         signed_outcomes_receiver: Receiver<(PeerId, SignedSessionOutcome)>,
         signatures_receiver: Receiver<(PeerId, schnorr::Signature)>,
-        _connections: DynP2PConnections<P2PMessage>,
+        connections: DynP2PConnections<P2PMessage>,
     ) -> Option<SignedSessionOutcome> {
         // It is guaranteed that aleph bft will always replay all previously processed
         // items from the current session from index zero
@@ -448,6 +443,9 @@ impl ConsensusEngine {
         // We request the signed session outcome every three seconds from a random peer
         let mut index_broadcast_interval = tokio::time::interval(Duration::from_secs(3));
 
+        // P2P messages are capped at `MAX_P2P_MESSAGE_SIZE`, while a session outcome
+        // is not, so peers only answer a session index whose outcome fits. Larger
+        // outcomes are recovered through the federation API, which runs alongside.
         let mut request_signed_session_outcome = Box::pin(async {
             self.request_signed_session_outcome(&self.federation_api, session_index)
                 .await
@@ -514,7 +512,6 @@ impl ConsensusEngine {
                         }
                     }
                 },
-                // TODO: remove this branch in 0.11.0
                 signed_session_outcome = &mut request_signed_session_outcome => {
                     info!(
                         target: LOG_CONSENSUS,
@@ -625,11 +622,10 @@ impl ConsensusEngine {
                     );
                 }
                 _ = index_broadcast_interval.tick() => {
-                    // TODO: start sending the new messages in 0.11.0
-                    // connections.send(
-                    //     Recipient::Peer(self.random_peer()),
-                    //     P2PMessage::SessionIndex(session_index),
-                    // );
+                    connections.send(
+                        Recipient::Peer(self.random_peer()),
+                        P2PMessage::SessionIndex(session_index),
+                    );
                 }
             }
         }
@@ -654,10 +650,6 @@ impl ConsensusEngine {
 
         let our_signature = keychain.sign_schnorr(&header);
 
-        // Send our own signature to the data provider to be submitted to AlephBFT
-        #[allow(clippy::disallowed_methods)]
-        signature_sender.send(Some(our_signature)).ok()?;
-
         let mut signatures = BTreeMap::from_iter([(self.identity(), our_signature)]);
 
         let items_dump = tokio::sync::OnceCell::new();
@@ -669,7 +661,9 @@ impl ConsensusEngine {
         // signature or a signed session outcome arrives from our peers
         while signatures.len() < self.num_peers().threshold() {
             tokio::select! {
-                // TODO: remove this branch in 0.11.0
+                // Peers that predate p2p signature broadcasts still attach
+                // their signature to a unit.
+                // TODO: remove this branch in 0.15.0
                 result = ordered_unit_receiver.recv() => {
                     let ordered_unit = result.ok()?;
 
@@ -720,7 +714,6 @@ impl ConsensusEngine {
                         "Invalid P2P signature from peer"
                     );
                 }
-                // TODO: remove this branch in 0.11.0
                 signed_session_outcome = &mut request_signed_session_outcome => {
                     info!(
                         target: LOG_CONSENSUS,
@@ -763,18 +756,16 @@ impl ConsensusEngine {
                     );
                 }
                 _ = signature_broadcast_interval.tick() => {
-                    // TODO: start sending the new messages in 0.11.0
-                    // connections.send(
-                    //     Recipient::Everyone,
-                    //     P2PMessage::SessionSignature(our_signature),
-                    // );
+                    connections.send(
+                        Recipient::Everyone,
+                        P2PMessage::SessionSignature(our_signature),
+                    );
                 }
                 _ = index_broadcast_interval.tick() => {
-                    // TODO: start sending the new messages in 0.11.0
-                    // connections.send(
-                    //     Recipient::Peer(self.random_peer()),
-                    //     P2PMessage::SessionIndex(session_index),
-                    // );
+                    connections.send(
+                        Recipient::Peer(self.random_peer()),
+                        P2PMessage::SessionIndex(session_index),
+                    );
                 }
             }
         }
@@ -792,7 +783,6 @@ impl ConsensusEngine {
     }
 
     /// Returns a random peer ID excluding ourselves
-    #[allow(unused)]
     fn random_peer(&self) -> PeerId {
         self.num_peers()
             .peer_ids()
